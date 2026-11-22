@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -820,15 +820,32 @@ impl<'a> Parser<'a> {
 
     fn parse_file_list(&mut self) -> Result<Arc<HashSet<String>>> {
         self.pos += 1;
+        let quote = self.peek_char().filter(|ch| matches!(ch, '\'' | '"'));
+        if quote.is_some() {
+            self.pos += 1;
+        }
         let start = self.pos;
         while let Some(ch) = self.peek_char() {
-            if ch.is_whitespace() || ch == ')' || ch == ']' || ch == '=' || ch == '!' {
+            if let Some(quote) = quote {
+                if ch == quote {
+                    break;
+                }
+            } else if ch.is_whitespace()
+                || matches!(ch, ')' | ']' | '=')
+                || (ch == '!' && matches!(self.chars.get(self.pos + 1), Some('=' | '~')))
+            {
                 break;
             }
             self.pos += 1;
         }
         let path: String = self.chars[start..self.pos].iter().collect();
-        let content = fs::read_to_string(path)?;
+        if let Some(quote) = quote
+            && !self.consume_char(quote)
+        {
+            return Err(anyhow!("Missing closing quote for file list"));
+        }
+        let content =
+            fs::read_to_string(&path).with_context(|| format!("read file list {path:?}"))?;
         let mut set = HashSet::new();
         for line in content.lines() {
             let v = line.trim();

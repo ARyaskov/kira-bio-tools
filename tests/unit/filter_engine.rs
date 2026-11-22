@@ -65,7 +65,7 @@ fn exclude_inverts_the_site_result() {
 #[test]
 fn file_lists_preserve_exact_scalar_membership_after_loading() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("whitelist.txt");
+    let path = dir.path().join("white!list.txt");
     let mut listed = vec![
         "hit".to_string(),
         "hit suffix".to_string(),
@@ -126,7 +126,7 @@ fn file_lists_preserve_exact_scalar_membership_after_loading() {
 #[test]
 fn file_lists_preserve_sample_masks_and_missing_values() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sample-list.txt");
+    let path = dir.path().join("sample ! list.txt");
     std::fs::write(&path, " hit \nhit\nmarker_λ\n\n").unwrap();
     let hdr = vec![
         "##fileformat=VCFv4.2".into(),
@@ -148,7 +148,7 @@ fn file_lists_preserve_sample_masks_and_missing_values() {
         let borrowed = VcfRecordRef::parse(&line).unwrap();
         for (op, expected) in [("=", equal), ("!=", unequal)] {
             for reverse in [false, true] {
-                let list = format!("@{}", path.display());
+                let list = format!("@\"{}\"", path.display());
                 let expression = if reverse {
                     format!("{list}{op}FMT/LABEL")
                 } else {
@@ -168,7 +168,7 @@ fn file_lists_preserve_sample_masks_and_missing_values() {
                 }
             }
         }
-        let expression = format!("FMT/LABEL[1]=@{}", path.display());
+        let expression = format!("FMT/LABEL[1]=@\"{}\"", path.display());
         let engine = FilterEngine::new(&hdr, Some(&expression), false).unwrap();
         let result = engine.eval_ref(&borrowed).unwrap();
         assert_eq!(result.pass_samples, Some(vec![false, equal[1], false]));
