@@ -889,3 +889,33 @@ fn index_count_distinguishes_missing_metadata_from_empty_input() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn tabix_reheader_streams_bgzf_without_reindexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.vcf");
+    vcf(&input, &["1"], "1\t7\t.\tA\tC\t.\tPASS\t.\n");
+    let input = packed(&input);
+    let new_header = dir.path().join("header.txt");
+    std::fs::write(
+        &new_header,
+        "##fileformat=VCFv4.2\n##source=reheader\n##contig=<ID=1,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+    )
+    .unwrap();
+    let opts = ["-r", new_header.to_str().unwrap(), input.to_str().unwrap()];
+    let expected = run(&tool("bcftools"), &["reheader", "-h", opts[1], opts[2]]);
+    let actual = run(&kira(), &["tabix", opts[0], opts[1], opts[2]]);
+    use std::io::Read as _;
+    let decode_bgzf = |bytes: &[u8]| {
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(bytes)
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    assert_eq!(decode_bgzf(&actual.stdout), decode_bgzf(&expected.stdout));
+    assert!(decode_bgzf(&actual.stdout).contains("##source=reheader"));
+    assert!(!input.with_extension("gz.tbi").exists());
+}

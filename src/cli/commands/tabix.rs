@@ -19,9 +19,35 @@ pub fn cmd_tabix(args: TabixArgs) -> Result<()> {
         return print_header_lines(&args.input, header_conf(&args)?);
     }
     if args.regions.is_empty() && args.regions_file.is_none() && args.targets_file.is_none() {
+        if let Some(header) = &args.reheader {
+            return cmd_reheader_tabix(&args, header);
+        }
         return cmd_index_tabix(&args);
     }
     cmd_query_tabix(&args)
+}
+
+fn cmd_reheader_tabix(args: &TabixArgs, header: &Path) -> Result<()> {
+    let conf = header_conf(args)?;
+    let mut input = crate::util::open_text_maybe_gz(&args.input)?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 || line.first() != Some(&conf.meta) {
+            break;
+        }
+    }
+    let replacement = std::fs::read(header)?;
+    let stdout = std::io::stdout();
+    let mut output = noodles_bgzf::io::Writer::new(stdout.lock());
+    output.write_all(&replacement)?;
+    if !replacement.is_empty() && !replacement.ends_with(b"\n") {
+        output.write_all(b"\n")?;
+    }
+    output.write_all(&line)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.finish()?.flush()?;
+    Ok(())
 }
 
 fn index_path_for(input: &Path, kind: IndexKind) -> PathBuf {
