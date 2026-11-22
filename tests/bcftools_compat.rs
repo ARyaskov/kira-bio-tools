@@ -833,3 +833,19 @@ fn query_matches_region_overlap_modes_on_indexed_and_plain_inputs() {
         assert_eq!(data(&run(&kira(), &args).stdout), expected);
     }
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn query_can_disable_automatic_newlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("newline.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "1\t2\t.\tA\tC\t.\tPASS\t.\n1\t7\t.\tA\tT\t.\tPASS\t.\n",
+    );
+    let args = ["query", "-N", "-f", "%POS", input.to_str().unwrap()];
+    let expected = run(&tool("bcftools"), &args);
+    assert_eq!(expected.stdout, b"27");
+    assert_eq!(run(&kira(), &args).stdout, expected.stdout);
+}

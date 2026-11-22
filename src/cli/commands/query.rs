@@ -46,7 +46,6 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
         cfg.targets.as_deref(),
         cfg.targets_file.as_deref().map(Path::new),
     )?;
-    let no_nas = cfg.no_nas.clone();
     let exclude_uncalled = cfg.exclude_uncalled;
 
     let format = decode_escapes(&cfg.format);
@@ -89,14 +88,9 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
         if exclude_uncalled && record_all_missing(rec) {
             return Ok(());
         }
-        let mut s = fmt_ctx.render_record(rec, eval.pass_samples.as_deref())?;
-        if let Some(repl) = &no_nas {
-            s = s
-                .replace("\t.\t", &format!("\t{}\t", repl))
-                .replace("\t.\n", &format!("\t{}\n", repl));
-        }
+        let s = fmt_ctx.render_record(rec, eval.pass_samples.as_deref())?;
         out.write_all(s.as_bytes())?;
-        if !s.ends_with('\n') {
+        if !cfg.disable_automatic_newline && !s.ends_with('\n') {
             out.write_all(b"\n")?;
         }
         Ok(())
@@ -359,7 +353,7 @@ struct QueryConfig {
     targets_file: Option<String>,
     targets_overlap: u8,
     output: Option<String>,
-    no_nas: Option<String>,
+    disable_automatic_newline: bool,
     exclude_uncalled: bool,
     allow_undef_tags: bool,
     print_header: bool,
@@ -433,10 +427,7 @@ fn parse_query_args(args: &[String]) -> Result<QueryConfig> {
                 i += 1;
                 cfg.output = args.get(i).cloned();
             }
-            "-N" | "--no-NAs" => {
-                i += 1;
-                cfg.no_nas = args.get(i).cloned();
-            }
+            "-N" | "--disable-automatic-newline" => cfg.disable_automatic_newline = true,
             "-X" | "--exclude-uncalled" => cfg.exclude_uncalled = true,
             "-D" | "--allow-undef-tags" => cfg.allow_undef_tags = true,
             "--print-header" => cfg.print_header = true,
