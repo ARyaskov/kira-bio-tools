@@ -288,7 +288,7 @@ fn read_header_lines<R: BufRead + ?Sized>(
     reader: &mut R,
     buffer: &mut String,
     offset: &mut u64,
-) -> Result<(Vec<String>, ContigDict, Option<String>)> {
+) -> Result<(Vec<String>, ContigDict, Option<(String, u64)>)> {
     let mut headers = Vec::new();
     let mut first_data_line = None;
     loop {
@@ -302,7 +302,10 @@ fn read_header_lines<R: BufRead + ?Sized>(
             continue;
         }
         if !buffer.starts_with('#') {
-            first_data_line = Some(buffer.trim_end_matches(['\r', '\n']).to_string());
+            first_data_line = Some((
+                buffer.trim_end_matches(['\r', '\n']).to_string(),
+                *offset - n as u64,
+            ));
             break;
         }
         headers.push(buffer.trim_end_matches(['\r', '\n']).to_string());
@@ -318,7 +321,7 @@ pub struct TextReader {
     headers: Vec<String>,
     contigs: ContigDict,
     offset: u64,
-    first_data_line: Option<String>,
+    first_data_line: Option<(String, u64)>,
 }
 
 impl TextReader {
@@ -338,8 +341,7 @@ impl TextReader {
     }
 
     pub fn read_record(&mut self) -> Result<Option<VcfRecord>> {
-        if let Some(line) = self.first_data_line.take() {
-            let start = self.offset - (line.len() as u64 + 1);
+        if let Some((line, start)) = self.first_data_line.take() {
             return parse_vcf_record(&line, start, &mut self.contigs);
         }
         loop {
@@ -358,7 +360,7 @@ impl TextReader {
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>> {
-        if let Some(line) = self.first_data_line.take() {
+        if let Some((line, _)) = self.first_data_line.take() {
             return Ok(Some(line));
         }
         loop {

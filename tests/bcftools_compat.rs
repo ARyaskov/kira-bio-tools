@@ -745,3 +745,23 @@ fn kbi_reads_records_past_the_first_bgzf_block() {
         expected
     );
 }
+
+#[test]
+fn kbi_preserves_first_record_offsets_with_crlf_and_missing_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = "1\t7\tfirst\tA\tC\t.\tPASS\t.";
+    for (i, eol, suffix) in [(0, "\r\n", "\r\n"), (1, "\n", "")] {
+        let input = dir.path().join(format!("input{i}.vcf"));
+        std::fs::write(
+            &input,
+            format!("##fileformat=VCFv4.2{eol}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO{eol}{row}{suffix}"),
+        )
+        .unwrap();
+        let file = input.to_str().unwrap();
+        run(&kira(), &["region-index", file]);
+        assert_eq!(
+            data(&run(&kira(), &["region-query", file, "1:7"]).stdout),
+            [row]
+        );
+    }
+}
