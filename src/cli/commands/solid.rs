@@ -294,7 +294,11 @@ fn run_windowed(
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
-    let mut spiller = WindowSpiller::new(scratch.clone(), window_len);
+    let keep_mate_context = args.bam_markdup
+        || args.mpileup_max_depth > 0
+        || !matches!(args.mpileup_nm_weight.trim(), "" | "off" | "0");
+    let mut spiller =
+        WindowSpiller::with_mate_context(scratch.clone(), window_len, keep_mate_context);
     let mut batch_records: Vec<RecordBuf> = Vec::new();
     let mut total: u64 = 0;
     {
@@ -316,7 +320,7 @@ fn run_windowed(
             .context("alignment")?;
     }
     let unplaced = spiller.unplaced_records();
-    let windows = spiller.finish().context("finish window spill")?;
+    let windows = spiller.finish_covered().context("finish window spill")?;
     eprintln!(
         "[KIRA_SOLID] aligned {total} records into {} window(s) ({unplaced} unplaced) in {:.1}s",
         windows.len(),

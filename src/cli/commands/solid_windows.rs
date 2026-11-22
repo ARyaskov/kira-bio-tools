@@ -40,11 +40,18 @@ pub type WindowId = (usize, u32);
 pub struct WindowSpiller {
     dir: PathBuf,
     window_len: u32,
+    keep_mate_context: bool,
     writers: BTreeMap<WindowId, BamFileWriter>,
     order: VecDeque<WindowId>,
-    counts: BTreeMap<WindowId, u64>,
+    contents: BTreeMap<WindowId, WindowContents>,
     unplaced: Option<BamFileWriter>,
     unplaced_count: u64,
+}
+
+#[derive(Default)]
+struct WindowContents {
+    records: u64,
+    has_coverage: bool,
 }
 
 /// `bam::io::Writer` wraps the sink in a BGZF writer, so the concrete type is
@@ -66,12 +73,21 @@ fn finish_writer(writer: BamFileWriter) -> Result<()> {
 
 impl WindowSpiller {
     pub fn new(dir: PathBuf, window_len: u32) -> Self {
+        Self::with_mate_context(dir, window_len, true)
+    }
+
+    pub(super) fn with_mate_context(
+        dir: PathBuf,
+        window_len: u32,
+        keep_mate_context: bool,
+    ) -> Self {
         Self {
             dir,
             window_len,
+            keep_mate_context,
             writers: BTreeMap::new(),
             order: VecDeque::new(),
-            counts: BTreeMap::new(),
+            contents: BTreeMap::new(),
             unplaced: None,
             unplaced_count: 0,
         }
@@ -110,13 +126,15 @@ impl WindowSpiller {
 
         let wlen = self.window_len as usize;
         let first_covered = start / wlen;
+        let last_covered = (end - 1) / wlen;
         // `end` is exclusive, so a record ending exactly on a boundary does not
         // reach into the next window.
 
         // Keep both mates of a template together so the dedup pass ranks them
         // against the same population.
         let mut template = start;
-        if rec.mate_reference_sequence_id() == Some(ref_id)
+        if self.keep_mate_context
+            && rec.mate_reference_sequence_id() == Some(ref_id)
             && let Some(mp) = rec.mate_alignment_start()
         {
             let mate_start = usize::from(mp) - 1;
@@ -124,11 +142,10 @@ impl WindowSpiller {
             end = end.max(mate_start.saturating_add(end - start));
             end = end.max(template.saturating_add(rec.template_length().unsigned_abs() as usize));
         }
-        let last_covered = (end - 1) / wlen;
         let template_window = template / wlen;
 
         let lo = first_covered.min(template_window);
-        let hi = last_covered.max(template_window);
+        let hi = (end - 1) / wlen;
         for w in lo..=hi {
             let id = (ref_id, w as u32);
             if !self.writers.contains_key(&id) {
@@ -137,7 +154,7 @@ impl WindowSpiller {
                     finish_writer(self.writers.remove(&old).unwrap())?;
                 }
                 let path = window_path(&self.dir, id);
-                let existing = self.counts.contains_key(&id);
+                let existing = self.contents.contains_key(&id);
                 let mut file = OpenOptions::new()
                     .create(true)
                     .truncate(!existing)
@@ -175,7 +192,9 @@ impl WindowSpiller {
                 .expect("writer just inserted")
                 .write_alignment_record(header, rec as &dyn sam::alignment::Record)
                 .context("write window record")?;
-            *self.counts.entry(id).or_insert(0) += 1;
+            let window = self.contents.entry(id).or_default();
+            window.records += 1;
+            window.has_coverage |= (first_covered..=last_covered).contains(&w);
         }
         Ok(())
     }
@@ -204,7 +223,15 @@ impl WindowSpiller {
     }
 
     /// Flush every writer and return the populated windows in coordinate order.
-    pub fn finish(mut self) -> Result<Vec<SpilledWindow>> {
+    pub fn finish(self) -> Result<Vec<SpilledWindow>> {
+        self.finish_windows(false)
+    }
+
+    pub(super) fn finish_covered(self) -> Result<Vec<SpilledWindow>> {
+        self.finish_windows(true)
+    }
+
+    fn finish_windows(mut self, only_covered: bool) -> Result<Vec<SpilledWindow>> {
         for (_, w) in std::mem::take(&mut self.writers) {
             finish_writer(w)?;
         }
@@ -214,12 +241,13 @@ impl WindowSpiller {
         let dir = self.dir.clone();
         let window_len = self.window_len;
         Ok(self
-            .counts
+            .contents
             .iter()
-            .map(|(&id, &records)| SpilledWindow {
+            .filter(|(_, window)| !only_covered || window.has_coverage)
+            .map(|(&id, window)| SpilledWindow {
                 id,
                 path: window_path(&dir, id),
-                records,
+                records: window.records,
                 window_len,
             })
             .collect())
@@ -350,6 +378,39 @@ mod tests {
         assert_eq!(windows_touched(100, &rec(250, 20, Some(90))), [0, 1, 2]);
         // The mate itself sits in window 0 already.
         assert_eq!(windows_touched(100, &rec(90, 20, Some(250))), [0, 1, 2]);
+    }
+
+    #[test]
+    fn distant_mates_only_create_covered_windows_without_mate_context() {
+        let h = header();
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::with_mate_context(dir.path().to_path_buf(), 100, false);
+        spiller.push(&h, &rec(95, 10, Some(850))).unwrap();
+        spiller.push(&h, &rec(850, 20, Some(95))).unwrap();
+        let windows = spiller.finish_covered().unwrap();
+        let ids: Vec<_> = windows.iter().map(|w| (w.id.1, w.records)).collect();
+        assert_eq!(ids, [(0, 1), (1, 1), (8, 1)]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn processing_skips_padding_only_windows_but_retains_mates_in_covered_windows() {
+        let h = header();
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::new(dir.path().to_path_buf(), 100);
+        spiller.push(&h, &rec(95, 10, Some(850))).unwrap();
+        spiller.push(&h, &rec(850, 20, Some(95))).unwrap();
+        let windows = spiller.finish_covered().unwrap();
+        let ids: Vec<_> = windows.iter().map(|w| (w.id.1, w.records)).collect();
+        assert_eq!(ids, [(0, 2), (1, 2), (8, 2)]);
+        for window in windows {
+            let (_, records) = window.load().unwrap();
+            let starts: Vec<_> = records
+                .iter()
+                .map(|record| usize::from(record.alignment_start().unwrap()))
+                .collect();
+            assert_eq!(starts, [96, 851]);
+        }
     }
 
     #[test]

@@ -293,3 +293,30 @@ fn all_unmapped_windowed_input_still_emits_a_header() {
     assert!(output.contains("#CHROM\t"));
     assert!(data_lines(&output).is_empty());
 }
+
+#[test]
+fn windowed_solid_without_markdup_matches_the_unwindowed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reference, r1, r2) = make_fixture(dir.path());
+    let whole = dir.path().join("whole.vcf");
+    let windowed = dir.path().join("windowed.vcf");
+    run_solid(
+        &reference,
+        &r1,
+        &r2,
+        &whole,
+        &["--call", "--mpileup-nm-weight", "off"],
+    );
+    run_solid(
+        &reference,
+        &r1,
+        &r2,
+        &windowed,
+        &["--call", "--mpileup-nm-weight", "off", "--window-mb", "1"],
+    );
+    let whole = std::fs::read_to_string(whole).unwrap();
+    let windowed = std::fs::read_to_string(windowed).unwrap();
+    let expected = data_lines(&whole);
+    assert!(!expected.is_empty());
+    assert_eq!(data_lines(&windowed), expected);
+}
