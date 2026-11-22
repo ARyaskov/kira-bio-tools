@@ -157,7 +157,7 @@ pub fn process_vcf_line_multiallelic_simd(
             pos,
             parsed.ref_allele,
             alt_single,
-        );
+        )?;
     }
 
     Ok(alt_alleles.len())

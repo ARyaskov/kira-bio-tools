@@ -34,7 +34,7 @@ pub fn insert_or_update_entry(
     pos: u32,
     rf: &str,
     alt: &str,
-) {
+) -> anyhow::Result<()> {
     let mut ref_alt = Vec::with_capacity(rf.len() + 1 + alt.len());
     ref_alt.extend_from_slice(rf.as_bytes());
     ref_alt.push(0xFF);
@@ -49,15 +49,10 @@ pub fn insert_or_update_entry(
             if debug {
                 eprintln!("[ani-build] True duplicate skipped: {chr}:{pos} {rf}>{alt}");
             }
-            return;
-        } else {
-            collisions_detected.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "[ani-build] WARNING: hash collision on {key:016x}: \
-                 keeping previous entry, dropping ({chr}:{pos} {rf}>{alt})"
-            );
-            return;
+            return Ok(());
         }
+        collisions_detected.fetch_add(1, Ordering::Relaxed);
+        anyhow::bail!("ANI key collision {key:016x} at {chr}:{pos} {rf}>{alt}");
     }
 
     entries_map.insert(
@@ -69,6 +64,7 @@ pub fn insert_or_update_entry(
         },
     );
     *insertion_order += 1;
+    Ok(())
 }
 
 #[cfg(test)]

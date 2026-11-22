@@ -197,7 +197,7 @@ pub fn process_tab_line_multiallelic(
             pos,
             rf,
             alt_single,
-        );
+        )?;
     }
 
     Ok(alt_alleles.len())
