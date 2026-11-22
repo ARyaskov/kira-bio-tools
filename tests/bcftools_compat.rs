@@ -919,3 +919,24 @@ fn tabix_reheader_streams_bgzf_without_reindexing() {
     assert!(decode_bgzf(&actual.stdout).contains("##source=reheader"));
     assert!(!input.with_extension("gz.tbi").exists());
 }
+
+#[test]
+#[ignore = "requires bcftools and tabix"]
+fn tabix_query_coordinates_stay_one_based_with_zero_based_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "1\t7\tfirst\tA\tC\t.\tPASS\t.\n1\t8\tsecond\tA\tG\t.\tPASS\t.\n",
+    );
+    let input = packed(&input);
+    let file = input.to_str().unwrap();
+    let expected = data(&run(&tool("tabix"), &["-0", file, "1:7-7"]).stdout);
+    assert_eq!(expected.len(), 1);
+    assert!(expected[0].contains("\tfirst\t"));
+    assert_eq!(
+        data(&run(&kira(), &["tabix", "-0", file, "1:7-7"]).stdout),
+        expected
+    );
+}

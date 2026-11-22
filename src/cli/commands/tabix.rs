@@ -200,13 +200,7 @@ fn cmd_query_tabix(args: &TabixArgs) -> Result<()> {
     for s in &args.regions {
         let r =
             Region::parse_with(s, false).ok_or_else(|| anyhow::anyhow!("invalid region {s:?}"))?;
-        let (mut b, mut e) = r.bounds();
-        if args.zero_based && r.start.is_some() {
-            b += 1;
-            if e != u32::MAX {
-                e = e.max(b);
-            }
-        }
+        let (b, e) = r.bounds();
         regions.push((r.chr, b, e));
     }
     if let Some(p) = &args.regions_file {
