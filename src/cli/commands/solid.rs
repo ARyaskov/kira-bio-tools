@@ -10,7 +10,7 @@ use crate::bam::pileup::{LiveRead, build_live_from_cram};
 use crate::call::pedigree::parse_ploidy_file;
 use crate::call::stream::{CallConfig, CallMode, CallSink};
 use crate::cli::args::{MpileupArgs, SolidArgs};
-use crate::cli::commands::mpileup::run_mpileup_from_bams_with_mean;
+use crate::cli::commands::mpileup::{Fasta, load_fasta, run_mpileup_from_bams_with_reference};
 
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::{Index, IndexConfig};
@@ -157,10 +157,12 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     let mut out =
         BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let t = std::time::Instant::now();
+    let fasta = load_fasta(&args.aligner_ref)?;
     run_pileup(
         vec![bam],
         &mp_args,
         call_cfg.as_ref(),
+        &fasta,
         lengths.mean(),
         &mut out,
     )?;
@@ -179,15 +181,23 @@ fn run_pileup<W: std::io::Write>(
     bams: Vec<BamReader>,
     mp_args: &MpileupArgs,
     call_cfg: Option<&CallConfig>,
+    fasta: &Fasta,
     mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
     let Some(cfg) = call_cfg else {
-        return run_mpileup_from_bams_with_mean(bams, mp_args, mean_read_len, out)
-            .context("mpileup");
+        return run_mpileup_from_bams_with_reference(
+            bams,
+            mp_args,
+            Some(fasta),
+            mean_read_len,
+            out,
+        )
+        .context("mpileup");
     };
     let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
-    run_mpileup_from_bams_with_mean(bams, mp_args, mean_read_len, &mut sink).context("mpileup")?;
+    run_mpileup_from_bams_with_reference(bams, mp_args, Some(fasta), mean_read_len, &mut sink)
+        .context("mpileup")?;
     sink.finish().context("call stage")?;
     Ok(())
 }
@@ -396,6 +406,7 @@ fn run_windowed(
         BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let mut header_written = false;
     let t = std::time::Instant::now();
+    let mut fasta = load_fasta(&args.aligner_ref)?;
 
     if windows.is_empty() {
         let bam = BamReader::from_parts(
@@ -404,10 +415,26 @@ fn run_windowed(
             vec![sample.to_string()],
             ref_names.clone(),
         );
-        run_pileup(vec![bam], mp_args, call_cfg, mean_read_len, &mut out)?;
+        run_pileup(
+            vec![bam],
+            mp_args,
+            call_cfg,
+            &fasta,
+            mean_read_len,
+            &mut out,
+        )?;
     }
 
+    let mut previous_ref_id = None;
     for w in &windows {
+        let ref_id = w.id.0;
+        if previous_ref_id != Some(ref_id) {
+            let name = ref_names
+                .get(ref_id)
+                .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
+            fasta.evict_except(name);
+            previous_ref_id = Some(ref_id);
+        }
         let (_, records) = w.load().context("load window")?;
         let sorted = super::solid_sort::sort_and_markdup(records, args.bam_markdup)
             .context("sort/markdup")?;
@@ -424,7 +451,14 @@ fn run_windowed(
 
         // Sites are called independently, so calling per window changes nothing.
         let mut vcf: Vec<u8> = Vec::new();
-        run_pileup(vec![bam], mp_args, call_cfg, mean_read_len, &mut vcf)?;
+        run_pileup(
+            vec![bam],
+            mp_args,
+            call_cfg,
+            &fasta,
+            mean_read_len,
+            &mut vcf,
+        )?;
         append_window_vcf(&mut out, &vcf, w, &header, &mut header_written)?;
         w.remove();
     }

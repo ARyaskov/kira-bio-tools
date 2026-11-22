@@ -989,12 +989,14 @@ pub fn run_mpileup_from_bams<W: Write>(
     args: &MpileupArgs,
     out: &mut W,
 ) -> Result<()> {
-    run_mpileup_from_bams_with_mean(bams, args, None, out)
+    let fasta = args.fasta_ref.as_ref().map(|p| load_fasta(p)).transpose()?;
+    run_mpileup_from_bams_with_reference(bams, args, fasta.as_ref(), None, out)
 }
 
-pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
+pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
     mut bams: Vec<BamReader>,
     args: &MpileupArgs,
+    fasta: Option<&Fasta>,
     mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
@@ -1028,7 +1030,6 @@ pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
         .and_then(|p| p.gap_frac)
         .unwrap_or(args.gap_frac);
     let min_ireads = args.min_ireads;
-    let fasta = args.fasta_ref.as_ref().map(|p| load_fasta(p)).transpose()?;
     let timing = std::env::var("KIRA_BT_TIMING").is_ok();
 
     // In-memory inputs: one sample per reader, named from its read groups.
@@ -1047,7 +1048,7 @@ pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
     for bam in bams.iter().skip(1) {
         validate_reference_dictionary(&bams[0].header, &bam.header)?;
     }
-    if let Some(fasta) = &fasta {
+    if let Some(fasta) = fasta {
         for bam in &bams {
             let mut last_ref_id = None;
             for read in &bam.records_buf {
@@ -1070,7 +1071,7 @@ pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
         args,
         &flag_filters,
         baq_off,
-        fasta.as_ref(),
+        fasta,
         timing,
         mean_read_len,
     );
@@ -1078,7 +1079,7 @@ pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
         bams,
         args,
         combined_filter,
-        fasta.as_ref(),
+        fasta,
         &annotate,
         min_mq,
         min_bq,

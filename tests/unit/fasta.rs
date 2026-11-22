@@ -30,7 +30,10 @@ fn irregular_layout_is_kept_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let fa = dir.path().join("odd.fa");
     std::fs::write(&fa, ">c\nACG\nTACGTA\nC\n").unwrap();
-    let f = IndexedFasta::open(&fa).unwrap();
+    let mut f = IndexedFasta::open(&fa).unwrap();
+    assert_eq!(f.contig("c").unwrap(), b"ACGTACGTAC");
+    f.evict_except("other");
+    assert!(f.seqs[0].get().is_some());
     assert_eq!(f.contig("c").unwrap(), b"ACGTACGTAC");
 }
 

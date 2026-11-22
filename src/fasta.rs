@@ -118,8 +118,9 @@ fn build_fai(path: &Path) -> Result<(Vec<Contig>, Vec<Option<Box<[u8]>>>)> {
         contigs: &mut Vec<Contig>,
         preload: &mut Vec<Option<Box<[u8]>>>,
     ) {
-        if let Some((c, seq, irregular)) = cur {
+        if let Some((mut c, seq, irregular)) = cur {
             preload.push(if irregular || c.line_bases == 0 {
+                c.line_bases = 0;
                 Some(seq.into_boxed_slice())
             } else {
                 None
