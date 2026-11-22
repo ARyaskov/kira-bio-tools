@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write as _};
+use std::io::{BufWriter, Write};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -10,7 +10,10 @@ use crate::bam::pileup::{LiveRead, build_live_from_cram};
 use crate::call::pedigree::parse_ploidy_file;
 use crate::call::stream::{CallConfig, CallMode, CallSink};
 use crate::cli::args::{MpileupArgs, SolidArgs};
-use crate::cli::commands::mpileup::{Fasta, load_fasta, run_mpileup_from_bams_with_reference};
+use crate::cli::commands::mpileup::{
+    Fasta, WindowOutput, load_fasta, run_mpileup_from_bams_with_reference,
+};
+use crate::regions::RegionSet;
 
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::{Index, IndexConfig};
@@ -177,7 +180,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
 }
 
 /// Run the pileup, piping each site through the caller when one is configured.
-fn run_pileup<W: std::io::Write>(
+fn run_pileup<W: Write>(
     bams: Vec<BamReader>,
     mp_args: &MpileupArgs,
     call_cfg: Option<&CallConfig>,
@@ -191,13 +194,21 @@ fn run_pileup<W: std::io::Write>(
             mp_args,
             Some(fasta),
             mean_read_len,
+            None,
             out,
         )
         .context("mpileup");
     };
     let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
-    run_mpileup_from_bams_with_reference(bams, mp_args, Some(fasta), mean_read_len, &mut sink)
-        .context("mpileup")?;
+    run_mpileup_from_bams_with_reference(
+        bams,
+        mp_args,
+        Some(fasta),
+        mean_read_len,
+        None,
+        &mut sink,
+    )
+    .context("mpileup")?;
     sink.finish().context("call stage")?;
     Ok(())
 }
@@ -396,71 +407,31 @@ fn run_windowed(
         t.elapsed().as_secs_f64()
     );
 
-    // ── Phase 2: one window at a time ───────────────────────────────────────
-    let ref_names: Vec<String> = header
-        .reference_sequences()
-        .keys()
-        .map(|k| k.to_string())
-        .collect();
     let mut out =
         BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
-    let mut header_written = false;
     let t = std::time::Instant::now();
-    let mut fasta = load_fasta(&args.aligner_ref)?;
-
-    if windows.is_empty() {
-        let bam = BamReader::from_parts(
-            Vec::new(),
-            header.clone(),
-            vec![sample.to_string()],
-            ref_names.clone(),
-        );
-        run_pileup(
-            vec![bam],
+    if let Some(cfg) = call_cfg {
+        let mut sink = CallSink::new(&mut out, cfg.clone()).context("call stage")?;
+        run_windowed_pileup(
+            args,
             mp_args,
-            call_cfg,
-            &fasta,
+            &header,
+            sample,
+            &windows,
+            mean_read_len,
+            &mut sink,
+        )?;
+        sink.finish().context("call stage")?;
+    } else {
+        run_windowed_pileup(
+            args,
+            mp_args,
+            &header,
+            sample,
+            &windows,
             mean_read_len,
             &mut out,
         )?;
-    }
-
-    let mut previous_ref_id = None;
-    for w in &windows {
-        let ref_id = w.id.0;
-        if previous_ref_id != Some(ref_id) {
-            let name = ref_names
-                .get(ref_id)
-                .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
-            fasta.evict_except(name);
-            previous_ref_id = Some(ref_id);
-        }
-        let (_, records) = w.load().context("load window")?;
-        let sorted = super::solid_sort::sort_and_markdup(records, args.bam_markdup)
-            .context("sort/markdup")?;
-        let live: Vec<LiveRead> = sorted
-            .into_iter()
-            .filter_map(|rb| build_live_from_cram(&rb, 0))
-            .collect();
-        let bam = BamReader::from_parts(
-            live,
-            header.clone(),
-            vec![sample.to_string()],
-            ref_names.clone(),
-        );
-
-        // Sites are called independently, so calling per window changes nothing.
-        let mut vcf: Vec<u8> = Vec::new();
-        run_pileup(
-            vec![bam],
-            mp_args,
-            call_cfg,
-            &fasta,
-            mean_read_len,
-            &mut vcf,
-        )?;
-        append_window_vcf(&mut out, &vcf, w, &header, &mut header_written)?;
-        w.remove();
     }
     out.flush().context("flush VCF")?;
     eprintln!(
@@ -472,56 +443,87 @@ fn run_windowed(
     Ok(())
 }
 
-/// Append one window's VCF to the output, writing the header once and keeping
-/// only the calls that belong to this window.
-///
-/// A window's spill deliberately contains reads starting before it, so its pileup
-/// also produces calls in the preceding window's territory. Those are dropped
-/// here; the window that owns them emits them from its own complete pileup.
-fn append_window_vcf<W: std::io::Write>(
-    out: &mut W,
-    vcf: &[u8],
-    window: &super::solid_windows::SpilledWindow,
+fn run_windowed_pileup<W: Write>(
+    args: &SolidArgs,
+    mp_args: &MpileupArgs,
     header: &sam::Header,
-    header_written: &mut bool,
+    sample: &str,
+    windows: &[super::solid_windows::SpilledWindow],
+    mean_read_len: Option<usize>,
+    out: &mut W,
 ) -> Result<()> {
-    let (ref_id, widx) = window.id;
-    let Some((name, seq)) = header.reference_sequences().get_index(ref_id) else {
-        return Ok(());
+    let ref_names: Vec<String> = header
+        .reference_sequences()
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+    let make_bam = |records| {
+        BamReader::from_parts(
+            records,
+            header.clone(),
+            vec![sample.to_string()],
+            ref_names.clone(),
+        )
     };
-    let contig = String::from_utf8_lossy(name.as_ref()).into_owned();
-    let len = usize::from(seq.length());
-    let win_len = window.window_len();
-    let lo = widx as usize * win_len + 1; // 1-based inclusive
-    let hi = ((widx as usize + 1) * win_len).min(len); // 1-based inclusive
-
-    for line in vcf.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if line[0] == b'#' {
-            if !*header_written {
-                out.write_all(line)?;
-                out.write_all(b"\n")?;
-            }
-            continue;
-        }
-        let mut fields = line.splitn(3, |&b| b == b'\t');
-        let (Some(chrom), Some(pos)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if chrom != contig.as_bytes() {
-            continue;
-        }
-        let Ok(pos) = std::str::from_utf8(pos).unwrap_or("").parse::<usize>() else {
-            continue;
-        };
-        if pos < lo || pos > hi {
-            continue;
-        }
-        out.write_all(line)?;
-        out.write_all(b"\n")?;
+    let mut fasta = load_fasta(&args.aligner_ref)?;
+    if windows.is_empty() {
+        return run_mpileup_from_bams_with_reference(
+            vec![make_bam(Vec::new())],
+            mp_args,
+            Some(&fasta),
+            mean_read_len,
+            None,
+            out,
+        )
+        .context("mpileup");
     }
-    *header_written = true;
+
+    let mut previous_ref_id = None;
+    for (i, window) in windows.iter().enumerate() {
+        let (ref_id, window_id) = window.id;
+        let name = ref_names
+            .get(ref_id)
+            .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
+        if previous_ref_id != Some(ref_id) {
+            fasta.evict_except(name);
+            previous_ref_id = Some(ref_id);
+        }
+
+        let seq = header
+            .reference_sequences()
+            .get_index(ref_id)
+            .with_context(|| format!("unknown reference sequence ID {ref_id}"))?
+            .1;
+        let width = window.window_len() as u64;
+        let lo = u64::from(window_id) * width + 1;
+        let hi = ((u64::from(window_id) + 1) * width)
+            .min(usize::from(seq.length()) as u64)
+            .min(u64::from(u32::MAX));
+        anyhow::ensure!(lo <= hi, "window starts beyond the end of {name}");
+        let mut region = RegionSet::default();
+        region.add(name, lo as u32, hi as u32);
+
+        let (_, records) = window.load().context("load window")?;
+        let sorted = super::solid_sort::sort_and_markdup(records, args.bam_markdup)
+            .context("sort/markdup")?;
+        let live = sorted
+            .into_iter()
+            .filter_map(|rb| build_live_from_cram(&rb, 0))
+            .collect();
+
+        run_mpileup_from_bams_with_reference(
+            vec![make_bam(live)],
+            mp_args,
+            Some(&fasta),
+            mean_read_len,
+            Some(WindowOutput {
+                region: &region,
+                write_header: i == 0,
+            }),
+            out,
+        )
+        .context("mpileup")?;
+        window.remove();
+    }
     Ok(())
 }

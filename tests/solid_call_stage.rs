@@ -279,6 +279,82 @@ fn windowed_mode_runs_the_call_stage_too() {
         assert_eq!(sample_col(call).split(':').next(), Some("1"));
     }
     assert_eq!(data_lines(&windowed_text), calls);
+    assert_eq!(windowed_text, whole_text);
+}
+
+#[test]
+fn windowed_call_emits_a_boundary_insertion_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dna(2000, 0x7C45AD);
+    let prefix = 999_000;
+    let reference_path = dir.path().join("ref.fa");
+    let mut fasta = std::io::BufWriter::new(std::fs::File::create(&reference_path).unwrap());
+    writeln!(fasta, ">chrT").unwrap();
+    let mut bases = vec![b'N'; prefix];
+    bases.extend_from_slice(&reference);
+    for line in bases.chunks(80) {
+        fasta.write_all(line).unwrap();
+        fasta.write_all(b"\n").unwrap();
+    }
+    fasta.flush().unwrap();
+    drop(fasta);
+
+    let insertion = [substitute(reference[999]); 3];
+    let mut donor = reference.clone();
+    donor.splice(1000..1000, insertion);
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let mut first = std::fs::File::create(&r1).unwrap();
+    let mut second = std::fs::File::create(&r2).unwrap();
+    let quality = "I".repeat(150);
+    for i in 0..32 {
+        let start = 900 + i;
+        let forward = &donor[start..start + 150];
+        let reverse: Vec<u8> = donor[start + 50..start + 200]
+            .iter()
+            .rev()
+            .map(|&base| complement(base))
+            .collect();
+        writeln!(
+            first,
+            "@p{i}/1\n{}\n+\n{quality}",
+            std::str::from_utf8(forward).unwrap()
+        )
+        .unwrap();
+        writeln!(
+            second,
+            "@p{i}/2\n{}\n+\n{quality}",
+            std::str::from_utf8(&reverse).unwrap()
+        )
+        .unwrap();
+    }
+    drop((first, second));
+
+    let whole = dir.path().join("whole.vcf");
+    run_solid(&reference_path, &r1, &r2, &whole, &["--call"]);
+    let windowed = dir.path().join("windowed.vcf");
+    run_solid(
+        &reference_path,
+        &r1,
+        &r2,
+        &windowed,
+        &["--call", "--window-mb", "1"],
+    );
+    let whole = std::fs::read_to_string(whole).unwrap();
+    let windowed = std::fs::read_to_string(windowed).unwrap();
+    assert_eq!(windowed, whole);
+    let matching_calls = data_lines(&windowed)
+        .into_iter()
+        .filter(|line| {
+            let mut columns = line.split('\t');
+            columns.nth(1) == Some("1000000")
+                && columns.nth(1).is_some_and(|allele| allele.len() == 1)
+                && columns.next().is_some_and(|allele| {
+                    allele.ends_with(std::str::from_utf8(&insertion).unwrap())
+                })
+        })
+        .count();
+    assert_eq!(matching_calls, 1, "{windowed}");
 }
 
 #[test]

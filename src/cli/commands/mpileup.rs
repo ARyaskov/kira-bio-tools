@@ -990,7 +990,14 @@ pub fn run_mpileup_from_bams<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     let fasta = args.fasta_ref.as_ref().map(|p| load_fasta(p)).transpose()?;
-    run_mpileup_from_bams_with_reference(bams, args, fasta.as_ref(), None, out)
+    run_mpileup_from_bams_with_reference(bams, args, fasta.as_ref(), None, None, out)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(super) struct WindowOutput<'a> {
+    pub(super) region: &'a RegionSet,
+    pub(super) write_header: bool,
 }
 
 pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
@@ -998,6 +1005,7 @@ pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
     args: &MpileupArgs,
     fasta: Option<&Fasta>,
     mean_read_len: Option<usize>,
+    window: Option<WindowOutput<'_>>,
     out: &mut W,
 ) -> Result<()> {
     if bams.is_empty() {
@@ -1087,14 +1095,12 @@ pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
         min_ireads,
         gap_frac,
         &samples,
+        window.as_ref().map(|w| w.region),
         None,
-        None,
-        true,
+        window.is_none_or(|w| w.write_header),
         timing,
         out,
-    )?;
-    out.flush()?;
-    Ok(())
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
