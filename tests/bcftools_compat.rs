@@ -85,6 +85,42 @@ fn packed(path: &Path) -> PathBuf {
 
 #[test]
 #[ignore = "requires bcftools"]
+fn query_resolves_numeric_sample_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("samples.vcf");
+    std::fs::write(
+        &input,
+        "##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t1\t2\n1\t1\t.\tA\tC\t.\tPASS\t.\tGT\t0/0\t1/1\n",
+    )
+    .unwrap();
+    let args = [
+        "query",
+        "-s",
+        "1",
+        "-f",
+        "[%SAMPLE=%GT\\n]",
+        input.to_str().unwrap(),
+    ];
+    let actual = run(&kira(), &args);
+    let expected = run(&tool("bcftools"), &args);
+    assert_eq!(data(&actual.stdout), ["1=0/0"]);
+    assert_eq!(data(&actual.stdout), data(&expected.stdout));
+    for executable in [kira(), tool("bcftools")] {
+        let mut unknown = args;
+        unknown[2] = "1,0";
+        assert!(
+            !Command::new(executable)
+                .args(unknown)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires bcftools"]
 fn annotation_contigs_stdout_and_all_formats_match_bcftools() {
     let dir = tempfile::tempdir().unwrap();
     for (i, names, db_name, input_name) in [

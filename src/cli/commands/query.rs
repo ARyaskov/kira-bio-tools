@@ -471,15 +471,11 @@ fn parse_sample_selector(s: &str, names: &[String]) -> Result<Vec<usize>> {
         if t.is_empty() {
             continue;
         }
-        if let Ok(i) = t.parse::<usize>() {
-            if i < names.len() {
-                out.push(i);
-            }
-            continue;
-        }
-        if let Some(i) = names.iter().position(|n| n == t) {
-            out.push(i);
-        }
+        let index = names
+            .iter()
+            .position(|name| name == t)
+            .ok_or_else(|| anyhow::anyhow!("query: unknown sample {t:?}"))?;
+        out.push(index);
     }
     if out.is_empty() {
         return Err(anyhow::anyhow!("query: empty sample selection"));
