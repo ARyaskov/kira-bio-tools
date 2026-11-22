@@ -181,27 +181,29 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Option<RecordBuf> {
 
     // SAM stores the sequence as it aligns to the forward strand; the clip
     // range indexes that oriented sequence, so it is applied after flipping.
+    let bases = read.sequence_for_output();
     let seq: Vec<u8> = if aln.is_rev {
-        read.sequence_for_output()
+        bases[bases.len() - keep_end..bases.len() - keep_start]
             .iter()
             .rev()
             .map(|&b| complement(b))
             .collect()
     } else {
-        read.sequence_for_output().to_vec()
+        bases[keep_start..keep_end].to_vec()
     };
-    let seq = seq[keep_start..keep_end].to_vec();
     // FASTQ carries Phred+33 ASCII; `RecordBuf` stores raw Phred values. Passing
     // the ASCII through unchanged silently inflates every base quality.
-    let qual: Vec<u8> = match read.qual.as_ref() {
-        Some(q) if aln.is_rev => q.iter().rev().map(|&c| phred_from_ascii(c)).collect(),
-        Some(q) => q.iter().map(|&c| phred_from_ascii(c)).collect(),
+    let qual: Vec<u8> = match read.qual.as_deref().filter(|q| !q.is_empty()) {
+        Some(q) if aln.is_rev => q[q.len() - keep_end..q.len() - keep_start]
+            .iter()
+            .rev()
+            .map(|&c| phred_from_ascii(c))
+            .collect(),
+        Some(q) => q[keep_start..keep_end]
+            .iter()
+            .map(|&c| phred_from_ascii(c))
+            .collect(),
         None => Vec::new(),
-    };
-    let qual = if qual.is_empty() {
-        qual
-    } else {
-        qual[keep_start..keep_end].to_vec()
     };
 
     let last_op = aln.cigar.len().saturating_sub(1);

@@ -310,6 +310,71 @@ fn unmapped_records_preserve_iupac_sequence() {
     assert_eq!(records[0].sequence().as_ref(), sam_seq);
 }
 
+#[test]
+fn asymmetric_hard_clips_keep_oriented_bases_and_qualities() {
+    use kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch;
+    use kira_ls_aligner::types::{Alignment, AlignmentKind, CigarKind, CigarOp, ReadRecord};
+
+    for (is_rev, sequence, qualities) in [
+        (false, b"CGTT", [1, 2, 3, 4]),
+        (true, b"GCAA", [6, 5, 4, 3]),
+    ] {
+        let read = ReadRecord::new_unpaired(
+            "clipped".to_string(),
+            b"ACGTTGCA".to_vec(),
+            Some((33..41).collect()),
+        );
+        let alignment = Alignment {
+            kind: AlignmentKind::DpAligned,
+            ref_id: 0,
+            ref_start: 0,
+            ref_end: 4,
+            read_start: 1,
+            read_end: 5,
+            cigar: vec![
+                CigarOp {
+                    len: 1,
+                    op: CigarKind::SoftClip,
+                },
+                CigarOp {
+                    len: 4,
+                    op: CigarKind::Match,
+                },
+                CigarOp {
+                    len: 3,
+                    op: CigarKind::SoftClip,
+                },
+            ],
+            score: 4,
+            mapq: 60,
+            is_rev,
+            is_secondary: false,
+            is_supplementary: true,
+            nm: 0,
+            md: "4".to_string(),
+            as_score: 4,
+            xs_score: None,
+            xs_strand: None,
+            mate: Default::default(),
+        };
+        let mut records = Vec::new();
+        append_batch(
+            ScoredBatch {
+                reads: vec![read],
+                alignments: vec![vec![alignment]],
+                xa_has_alt: vec![false],
+                unmapped_mate_info: vec![None],
+                stats: Default::default(),
+            },
+            1,
+            &mut records,
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].sequence().as_ref(), sequence);
+        assert_eq!(records[0].quality_scores().as_ref(), qualities);
+    }
+}
+
 /// The bridge deliberately drops tags nothing downstream reads, but `NM` feeds
 /// the NM-aware quality weighting and must survive.
 #[test]
