@@ -68,21 +68,22 @@ pub fn reg2bin(beg: u64, end: u64, min_shift: u8, depth: u8) -> u32 {
 /// All bins overlapping `[beg, end)` (0-based, half-open). htslib `hts_reg2bins`.
 pub fn reg2bins(beg: u64, end: u64, min_shift: u8, depth: u8, out: &mut Vec<u32>) {
     out.clear();
-    if end <= beg {
-        return;
-    }
-    let end = end - 1;
-    let mut t: u64 = 0;
-    let mut s = min_shift as u64 + 3 * depth as u64;
-    for l in 0..=depth {
-        let b = t + (beg >> s);
-        let e = t + (end >> s);
-        for i in b..=e {
-            out.push(i as u32);
-        }
-        s = s.saturating_sub(3);
-        t += 1u64 << (3 * l as u64);
-    }
+    out.extend(overlapping_bin_ranges(beg, end, min_shift, depth).flatten());
+}
+
+pub(super) fn overlapping_bin_ranges(
+    beg: u64,
+    end: u64,
+    min_shift: u8,
+    depth: u8,
+) -> impl Iterator<Item = std::ops::RangeInclusive<u32>> {
+    (0..=depth)
+        .take(if beg < end { usize::from(depth) + 1 } else { 0 })
+        .map(move |level| {
+            let shift = u32::from(min_shift) + 3 * u32::from(depth - level);
+            let first = bin_first(level);
+            first + (beg >> shift) as u32..=first + ((end - 1) >> shift) as u32
+        })
 }
 
 /// Number of levels for a CSI of `min_shift` covering contigs up to `max_len`

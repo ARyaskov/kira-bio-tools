@@ -105,3 +105,21 @@ fn rejects_garbage() {
     assert!(BinIndex::parse(b"XYZ\x01").is_err());
     assert!(BinIndex::parse(b"CSI\x01\x0e\x00\x00").is_err());
 }
+
+#[test]
+fn sparse_csi_query_across_a_long_contig() {
+    let mut idx = sample();
+    idx.depth = 8;
+    let first = bin_first(8);
+    idx.refs[0].bins.clear();
+    for (bin, start) in [(first, B), (first + (4_000_000_000 >> 14), 4 * B)] {
+        idx.refs[0].bins.insert(
+            bin,
+            BinEntry {
+                loffset: start,
+                chunks: vec![(start, start + B)],
+            },
+        );
+    }
+    assert_eq!(idx.query(0, 0, 4_000_000_001), [(B, 2 * B), (4 * B, 5 * B)]);
+}

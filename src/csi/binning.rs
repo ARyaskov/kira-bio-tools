@@ -7,7 +7,7 @@ use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
 
-use super::utils::{bin_first, bin_parent, max_pos, metadata_bin, reg2bins};
+use super::utils::{bin_first, bin_parent, max_pos, metadata_bin, overlapping_bin_ranges};
 
 pub const CSI_MAGIC: [u8; 4] = *b"CSI\x01";
 pub const TBI_MAGIC: [u8; 4] = *b"TBI\x01";
@@ -499,11 +499,9 @@ impl BinIndex {
             }
         };
 
-        let mut bins = Vec::new();
-        reg2bins(beg0, end0, self.min_shift, self.depth, &mut bins);
         let mut chunks: Vec<(u64, u64)> = Vec::new();
-        for b in bins {
-            if let Some(e) = r.bins.get(&b) {
+        for range in overlapping_bin_ranges(beg0, end0, self.min_shift, self.depth) {
+            for (_, e) in r.bins.range(range) {
                 for &(s, en) in &e.chunks {
                     if en > min_off {
                         chunks.push((s.max(min_off), en));
