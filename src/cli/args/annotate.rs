@@ -58,6 +58,9 @@ pub struct AnnotateArgs {
     )]
     pub columns_file: Option<PathBuf>,
 
+    #[arg(short = 'l', long = "merge-logic", value_name = "TAG:METHOD")]
+    pub merge_logic: Vec<String>,
+
     #[arg(
         short = 'h',
         long = "header-lines",

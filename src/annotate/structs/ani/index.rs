@@ -199,14 +199,14 @@ pub struct IntervalEntry {
     pub entry_idx: usize,
 }
 
-struct IntervalIndex {
+pub(crate) struct IntervalIndex {
     entries: Vec<IntervalEntry>,
     max_ends: Vec<u32>,
     leaves: usize,
 }
 
 impl IntervalIndex {
-    fn new(entries: Vec<IntervalEntry>) -> Self {
+    pub(crate) fn new(entries: Vec<IntervalEntry>) -> Self {
         let leaves = entries.len().max(1).next_power_of_two();
         let mut max_ends = vec![0; leaves * 2];
         for (i, entry) in entries.iter().enumerate() {
@@ -244,6 +244,34 @@ impl IntervalIndex {
         let mid = (lo + hi) / 2;
         self.find_node(node * 2 + 1, mid, hi, limit, pos)
             .or_else(|| self.find_node(node * 2, lo, mid, limit, pos))
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn overlapping(&self, start: u32, end: u32, out: &mut Vec<usize>) {
+        let limit = self.entries.partition_point(|entry| entry.start <= end);
+        self.collect_node(1, 0, self.leaves, limit, start, out);
+    }
+
+    #[cfg(feature = "cli")]
+    fn collect_node(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        limit: usize,
+        start: u32,
+        out: &mut Vec<usize>,
+    ) {
+        if lo >= limit || self.max_ends[node] < start {
+            return;
+        }
+        if hi - lo == 1 {
+            out.push(self.entries[lo].entry_idx);
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        self.collect_node(node * 2, lo, mid, limit, start, out);
+        self.collect_node(node * 2 + 1, mid, hi, limit, start, out);
     }
 }
 

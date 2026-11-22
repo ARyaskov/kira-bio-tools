@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "gpu")]
 use std::time::Instant;
 
+#[path = "annotate_intervals.rs"]
+mod intervals;
+
 pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
     let mut input_path = resolve_input_path(&args.input, args.cache_plain)?;
     let mut extra_header_lines = read_header_lines(args.header_lines.as_deref())?;
@@ -44,6 +47,25 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
     };
     if args.write_index.is_some() && out == Path::new("-") {
         anyhow::bail!("--write-index requires an output file");
+    }
+    let file_columns = args
+        .columns_file
+        .as_deref()
+        .map(annotate::postproc::read_columns_file)
+        .transpose()?;
+    if !args.merge_logic.is_empty()
+        || file_columns
+            .as_ref()
+            .is_some_and(|(_, methods)| methods.iter().any(Option::is_some))
+    {
+        return intervals::annotate_intervals(
+            &args,
+            &input_path,
+            &out,
+            output_kind,
+            postproc,
+            file_columns,
+        );
     }
     let needs_postproc = !postproc_is_noop(&postproc)
         || args.include.is_some()
@@ -125,8 +147,7 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
     } else {
         Vec::new()
     };
-    if let Some(cf) = &args.columns_file {
-        let (file_cols, _types) = annotate::postproc::read_columns_file(cf)?;
+    if let Some((file_cols, _)) = file_columns {
         columns.extend(file_cols);
     }
     postproc.match_tags = columns
