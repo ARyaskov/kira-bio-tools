@@ -19,6 +19,8 @@
 //! (SAM spec 2.4 recommended practice, what the emitter writes since
 //! kira-ls-aligner 0.5.0), so the coordinate sort keeps it next to its mate.
 
+use std::fmt::Write as _;
+
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam::alignment::record::cigar::Op;
 use noodles_sam::alignment::record::cigar::op::Kind;
@@ -270,6 +272,15 @@ fn unmapped_record(read: &ReadRecord, mate: Option<&MateInfo>) -> RecordBuf {
 /// the SAM path's `retain_reported_alignments` does; supplementary records are
 /// never dropped.
 pub fn append_batch(batch: ScoredBatch, max_alignments: usize, out: &mut Vec<RecordBuf>) {
+    append_batch_with_markdup(batch, max_alignments, false, out);
+}
+
+pub(super) fn append_batch_with_markdup(
+    batch: ScoredBatch,
+    max_alignments: usize,
+    markdup: bool,
+    out: &mut Vec<RecordBuf>,
+) {
     let ScoredBatch {
         reads,
         alignments,
@@ -277,10 +288,11 @@ pub fn append_batch(batch: ScoredBatch, max_alignments: usize, out: &mut Vec<Rec
         ..
     } = batch;
 
-    for ((read, alns), mate) in reads
+    for (i, ((read, alns), mate)) in reads
         .iter()
         .zip(alignments.iter())
         .zip(unmapped_mate_info.iter())
+        .enumerate()
     {
         if alns.is_empty() {
             out.push(unmapped_record(read, mate.as_ref()));
@@ -294,9 +306,46 @@ pub fn append_batch(batch: ScoredBatch, max_alignments: usize, out: &mut Vec<Rec
                 }
                 reported += 1;
             }
-            if let Some(rec) = mapped_record(read, aln) {
+            if let Some(mut rec) = mapped_record(read, aln) {
+                if markdup
+                    && aln.mate.is_paired
+                    && !aln.mate.mate_is_unmapped
+                    && !aln.is_secondary
+                    && !aln.is_supplementary
+                    && let Some(mate_aln) = alignments.get(i ^ 1).and_then(|alns| {
+                        alns.iter().find(|a| !a.is_secondary && !a.is_supplementary)
+                    })
+                {
+                    add_duplicate_mate_tags(&mut rec, &reads[i ^ 1], mate_aln);
+                }
                 out.push(rec);
             }
         }
     }
+}
+
+fn add_duplicate_mate_tags(rec: &mut RecordBuf, mate_read: &ReadRecord, mate_aln: &Alignment) {
+    let mut cigar = String::new();
+    for op in &mate_aln.cigar {
+        let kind = match op.op {
+            CigarKind::Match => 'M',
+            CigarKind::Ins => 'I',
+            CigarKind::Del => 'D',
+            CigarKind::SoftClip => 'S',
+            CigarKind::Skipped => 'N',
+        };
+        write!(cigar, "{}{kind}", op.len).expect("writing to a String");
+    }
+    let score: u32 = mate_read.qual.as_deref().map_or(0, |qual| {
+        qual.iter()
+            .copied()
+            .map(phred_from_ascii)
+            .filter(|&q| q >= 15)
+            .map(u32::from)
+            .sum()
+    });
+    rec.data_mut()
+        .insert(Tag::MATE_CIGAR, Value::String(cigar.into()));
+    rec.data_mut()
+        .insert(Tag::new(b'm', b's'), Value::from(score));
 }

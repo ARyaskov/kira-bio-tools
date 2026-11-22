@@ -307,3 +307,117 @@ fn nm_tag_is_preserved() {
         "expected some non-zero NM values"
     );
 }
+
+#[test]
+#[ignore = "requires samtools"]
+fn solid_markdup_keeps_the_same_whole_template_as_samtools() {
+    use std::fs::OpenOptions;
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+
+    fn run(cmd: &mut Command) -> Output {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (reference_path, reads) = make_fixture(dir.path());
+    let reference = dna(200_000, 0xC0FFEE);
+    let r1 = std::str::from_utf8(&reference[70_000..70_150]).unwrap();
+    let r2: Vec<u8> = reference[70_200..70_350]
+        .iter()
+        .rev()
+        .map(|&base| complement(base))
+        .collect();
+    let r2 = std::str::from_utf8(&r2).unwrap();
+    let mut f1 = OpenOptions::new().append(true).open(&reads[0]).unwrap();
+    let mut f2 = OpenOptions::new().append(true).open(&reads[1]).unwrap();
+    for (name, q1, q2) in [("dupA", "I", "5"), ("dupB", "?", "D")] {
+        writeln!(f1, "@{name}/1\n{r1}\n+\n{}", q1.repeat(r1.len())).unwrap();
+        writeln!(f2, "@{name}/2\n{r2}\n+\n{}", q2.repeat(r2.len())).unwrap();
+    }
+    drop((f1, f2));
+
+    let dump = dir.path().join("solid.bam");
+    let unmarked = dir.path().join("unmarked.bam");
+    let run_solid = |bam: &std::path::Path, markdup: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
+        cmd.args(["solid", "--aligner-ref"])
+            .arg(&reference_path)
+            .arg("--aligner-r1")
+            .arg(&reads[0])
+            .arg("--aligner-r2")
+            .arg(&reads[1])
+            .args(["--aligner-insert-size", "0,1000,350,50", "--threads", "2"])
+            .arg("-o")
+            .arg(dir.path().join("out.vcf"))
+            .env("KIRA_SOLID_DUMP_BAM", bam)
+            .env("KIRA_BT_NO_PROGRESS", "1");
+        if markdup {
+            cmd.arg("--bam-markdup");
+        }
+        run(&mut cmd);
+    };
+    run_solid(&dump, true);
+    run_solid(&unmarked, false);
+
+    let samtools = std::env::var_os("SAMTOOLS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "samtools".into());
+    let names = dir.path().join("names.bam");
+    let mates = dir.path().join("mates.bam");
+    let coords = dir.path().join("coords.bam");
+    let expected = dir.path().join("expected.bam");
+    run(Command::new(&samtools)
+        .args(["sort", "-n", "-o"])
+        .arg(&names)
+        .arg(&unmarked));
+    run(Command::new(&samtools)
+        .args(["fixmate", "-m"])
+        .arg(&names)
+        .arg(&mates));
+    run(Command::new(&samtools)
+        .args(["sort", "-o"])
+        .arg(&coords)
+        .arg(&mates));
+    run(Command::new(&samtools)
+        .arg("markdup")
+        .arg(&coords)
+        .arg(&expected));
+
+    let duplicate_flags = |bam: &std::path::Path| -> Vec<(String, bool, bool)> {
+        let output = run(Command::new(&samtools).arg("view").arg(bam));
+        let sam = String::from_utf8(output.stdout).unwrap();
+        let mut flags: Vec<_> = sam
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                let name = fields.next()?;
+                if name != "dupA" && name != "dupB" {
+                    return None;
+                }
+                let bits: u16 = fields.next().unwrap().parse().unwrap();
+                assert_eq!(bits & 4, 0);
+                Some((name.to_owned(), bits & 64 != 0, bits & 1024 != 0))
+            })
+            .collect();
+        flags.sort();
+        flags
+    };
+    let oracle = duplicate_flags(&expected);
+    assert_eq!(
+        oracle,
+        [
+            ("dupA".to_string(), false, true),
+            ("dupA".to_string(), true, true),
+            ("dupB".to_string(), false, false),
+            ("dupB".to_string(), true, false),
+        ]
+    );
+    assert_eq!(duplicate_flags(&dump), oracle);
+}

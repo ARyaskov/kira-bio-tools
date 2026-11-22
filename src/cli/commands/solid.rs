@@ -89,7 +89,12 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     let mut records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
-            super::solid_records::append_batch(batch, MAX_ALIGNMENTS, &mut records);
+            super::solid_records::append_batch_with_markdup(
+                batch,
+                MAX_ALIGNMENTS,
+                args.bam_markdup,
+                &mut records,
+            );
             Ok(())
         })
         .context("alignment")?;
@@ -315,7 +320,12 @@ fn run_windowed(
             .align_streaming(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
-                super::solid_records::append_batch(batch, MAX_ALIGNMENTS, batch_buf);
+                super::solid_records::append_batch_with_markdup(
+                    batch,
+                    MAX_ALIGNMENTS,
+                    args.bam_markdup,
+                    batch_buf,
+                );
                 for rec in batch_buf.iter() {
                     spiller_ref.push(hdr, rec)?;
                 }
