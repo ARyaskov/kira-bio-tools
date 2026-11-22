@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::kbi::index::KbiIndex;
 use crate::kbi::structs::{KbiError, Result};
@@ -9,6 +10,7 @@ use crate::vcf::header::ContigDict;
 pub struct KbiBuilder {
     entries: Vec<(u64, u64)>,
     contigs: ContigDict,
+    lookback: BTreeMap<u32, u32>,
 }
 
 impl KbiBuilder {
@@ -16,6 +18,7 @@ impl KbiBuilder {
         Self {
             entries: Vec::new(),
             contigs: ContigDict::new(),
+            lookback: BTreeMap::new(),
         }
     }
 
@@ -46,6 +49,11 @@ impl KbiBuilder {
     #[inline]
     pub fn add_record(&mut self, record: &VcfRecord) {
         self.add(record.key(), record.offset);
+        let end = crate::regions::record_end(record.pos, record.ref_allele.len(), &record.info);
+        if end > record.pos {
+            let span = self.lookback.entry(record.chr_id).or_default();
+            *span = (*span).max(end - record.pos);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -65,7 +73,12 @@ impl KbiBuilder {
             return Err(KbiError::InvalidFormat("Too many entries".into()));
         }
         let (keys, offsets) = self.entries.into_iter().unzip();
-        Ok(KbiIndex::from_parts(keys, offsets, self.contigs))
+        Ok(KbiIndex::from_parts(
+            keys,
+            offsets,
+            self.contigs,
+            self.lookback,
+        ))
     }
 }
 

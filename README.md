@@ -196,7 +196,7 @@ Commands: `query`, `cnv`.
 - `db-build`  
   Build an ANI database from annotation data.  
   Args: `<input>`, `-o/--output`.
-  ANI v8 preserves symbolic extents and haploid FORMAT likelihoods.
+  ANI v9 preserves symbolic extents and polyploid FORMAT likelihoods. Rebuild ANI v8 from its source VCF to transfer polyploid likelihoods with correct allele ordering.
   Annotation source caches rebuild automatically; explicit older `.ani` files require rebuilding.
 
 - `tile`  
@@ -204,7 +204,7 @@ Commands: `query`, `cnv`.
   and per-line parse pass.  
   Subcommand: `kira-bt tile build -i/--input <input> [-o/--output <ktile>]`.
 
-Private index compatibility: current readers accept KBI v4 and v5 and KTILE v1 and v2. New KBI files use v5; large KTILE offset tables use v2 only when Elias–Fano saves space. Older binaries need rebuilt sidecars. KBI stores each sorted key once and removes the MPH slot table, trading expected O(1) point lookup for O(log N) exact lookup; region output remains O(log N + K). VCF, BCF, TBI and CSI layouts are unchanged.
+Current readers accept KBI v4 through v7 and KTILE v1 and v2. KBI v7 keeps all records at a position and stores how far an earlier record can overlap a query on each contig. Explicit point lookups still return the first record at the position. With a legacy KBI, `region-query` scans the original input to recover duplicate rows, record spans, and offsets. Run `region-index` again to restore indexed access. Large KTILE offset tables use v2 when Elias–Fano saves space.
 
 ### 3. Tabix, Regions and Headers
 

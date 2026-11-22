@@ -185,20 +185,47 @@ pub fn cmd_region_query(args: RegionQueryArgs) -> Result<()> {
             let region = Region::parse(region_str)
                 .ok_or_else(|| anyhow::anyhow!("Invalid region: {}", region_str))?;
             let (start, end) = region.bounds();
+            let mut filter = RegionSet::default();
+            filter.add(&region.chr, start, end);
+            filter.finalize();
+            let Some(lookback) = index.record_lookback(&region.chr) else {
+                let mut input = crate::vcf::UnifiedVcfReader::open(&args.file)?;
+                while let Some(line) = input.read_line()? {
+                    if filter.line_passes_mode(&line, 1) {
+                        total_count += 1;
+                        if !args.count {
+                            writeln!(out, "{line}")?;
+                        }
+                    }
+                }
+                continue;
+            };
+            let earliest = start.saturating_sub(lookback);
+            let query_end = if args.count {
+                end.min(start.saturating_sub(1))
+            } else {
+                end
+            };
             if args.count {
                 total_count += index.count_by_name(&region.chr, start, end);
-                continue;
+                if lookback == 0 || start == 0 {
+                    continue;
+                }
             }
-            let results = index.range_by_name(&region.chr, start, end);
-            total_count += results.len();
+            let results = index.range_by_name(&region.chr, earliest, query_end);
             if !results.is_empty() {
                 let fetcher = match fetcher.as_mut() {
                     Some(f) => f,
                     None => fetcher.insert(LineFetcher::open(&args.file)?),
                 };
-                for (_pos, offset) in results {
-                    out.write_all(fetcher.fetch(offset)?.as_bytes())?;
-                    out.write_all(b"\n")?;
+                for (pos, offset) in results {
+                    let line = fetcher.fetch(offset)?;
+                    if pos >= start || filter.line_passes_mode(line, 1) {
+                        total_count += 1;
+                        if !args.count {
+                            writeln!(out, "{line}")?;
+                        }
+                    }
                 }
             }
         }

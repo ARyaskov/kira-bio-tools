@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::mem;
@@ -137,6 +138,7 @@ pub struct KbiIndex {
     keys: KbiKeys,
     offsets: Vec<u64>,
     contigs: ContigDict,
+    lookback: Option<Vec<u32>>,
 }
 
 impl KbiIndex {
@@ -166,6 +168,16 @@ impl KbiIndex {
 
     pub fn contigs(&self) -> &ContigDict {
         &self.contigs
+    }
+
+    pub fn record_lookback(&self, chrom: &str) -> Option<u32> {
+        let spans = self.lookback.as_ref()?;
+        Some(
+            self.contigs
+                .id(chrom)
+                .and_then(|id| spans.get(id as usize).copied())
+                .unwrap_or(0),
+        )
     }
 
     pub fn get_batch(&self, keys: &[GenomicKey]) -> Vec<Option<u64>> {
@@ -241,7 +253,11 @@ impl KbiIndex {
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let key_bytes = self.keys.to_bytes();
-        let header = KbiHeader::new_compact(self.len(), key_bytes.len())?;
+        let mut header = KbiHeader::new_compact(self.len(), key_bytes.len())?;
+        if self.lookback.is_none() {
+            header.magic = *b"KBIV0006";
+            header.version = 6;
+        }
         let names = self.contigs.names();
         let count = u32::try_from(names.len())
             .map_err(|_| KbiError::InvalidFormat("Too many contigs".into()))?;
@@ -251,6 +267,11 @@ impl KbiIndex {
                 .map_err(|_| KbiError::InvalidFormat(format!("Contig name too long: {name}")))?;
             name_bytes.extend_from_slice(&len.to_le_bytes());
             name_bytes.extend_from_slice(name.as_bytes());
+        }
+        if let Some(lookback) = &self.lookback {
+            for span in lookback {
+                name_bytes.extend_from_slice(&span.to_le_bytes());
+            }
         }
         header
             .off_names
@@ -296,7 +317,7 @@ impl KbiIndex {
         let name_bytes = mmap
             .get(names_start..)
             .ok_or_else(|| KbiError::InvalidFormat("Contig table out of range".into()))?;
-        let contigs = read_contigs(name_bytes)?;
+        let (contigs, lookback) = read_contigs(name_bytes, header.version >= 7)?;
         let keys = if header.version == 4 {
             let key_bytes = section(mmap, header.off_keys, values_size)?;
             let keys: Vec<_> = key_bytes
@@ -358,6 +379,7 @@ impl KbiIndex {
             keys,
             offsets,
             contigs,
+            lookback,
         })
     }
 
@@ -371,11 +393,20 @@ impl KbiIndex {
         self.memory_usage() as f64 / self.len().max(1) as f64
     }
 
-    pub(crate) fn from_parts(keys: Vec<u64>, offsets: Vec<u64>, contigs: ContigDict) -> Self {
+    pub(crate) fn from_parts(
+        keys: Vec<u64>,
+        offsets: Vec<u64>,
+        contigs: ContigDict,
+        spans: BTreeMap<u32, u32>,
+    ) -> Self {
+        let lookback = (0..contigs.len())
+            .map(|id| spans.get(&(id as u32)).copied().unwrap_or(0))
+            .collect();
         Self {
             keys: KbiKeys::from_sorted(keys),
             offsets,
             contigs,
+            lookback: Some(lookback),
         }
     }
 
@@ -402,7 +433,7 @@ fn section(bytes: &[u8], start: u64, len: u64) -> Result<&[u8]> {
         .ok_or_else(|| KbiError::InvalidFormat("Section out of range".into()))
 }
 
-fn read_contigs(bytes: &[u8]) -> Result<ContigDict> {
+fn read_contigs(bytes: &[u8], has_spans: bool) -> Result<(ContigDict, Option<Vec<u32>>)> {
     let count_bytes = bytes
         .get(..4)
         .ok_or_else(|| KbiError::InvalidFormat("Contig table truncated".into()))?;
@@ -433,10 +464,22 @@ fn read_contigs(bytes: &[u8]) -> Result<ContigDict> {
         }
         position = end;
     }
-    if position != bytes.len() {
+    let trailing = &bytes[position..];
+    let lookback = if has_spans && trailing.len() / 4 == count && trailing.len().is_multiple_of(4) {
+        Some(
+            trailing
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b))
+                .collect(),
+        )
+    } else if !has_spans && trailing.is_empty() {
+        None
+    } else {
         return Err(KbiError::InvalidFormat("Trailing contig data".into()));
-    }
-    Ok(contigs)
+    };
+    Ok((contigs, lookback))
 }
 
 #[cfg(test)]

@@ -15,6 +15,14 @@ use crate::util::Region;
 /// 1 = the REF span overlaps, 2 = the REF or ALT span overlaps.
 pub type OverlapMode = u8;
 
+pub(crate) fn record_end(pos: u32, ref_len: usize, info: &str) -> u32 {
+    let ref_end = pos.saturating_add(ref_len.max(1) as u32 - 1);
+    info.split(';')
+        .find_map(|field| field.strip_prefix("END=")?.parse::<u32>().ok())
+        .unwrap_or(ref_end)
+        .max(ref_end)
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct RegionSet {
     /// Sorted, non-overlapping 1-based inclusive intervals per contig.
@@ -228,12 +236,7 @@ impl RegionSet {
         if mode == 0 {
             return self.contains(chrom, pos);
         }
-        let ref_end = pos.saturating_add(refa.len().max(1) as u32 - 1);
-        let end = info
-            .split(';')
-            .find_map(|field| field.strip_prefix("END=")?.parse::<u32>().ok())
-            .unwrap_or(ref_end)
-            .max(ref_end);
+        let end = record_end(pos, refa.len(), info);
         let start = if mode == 2 {
             let shared_prefix = alt
                 .split(',')

@@ -971,3 +971,44 @@ fn tabix_targets_stream_in_file_order_without_an_index() {
         expected[2..]
     );
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn kbi_queries_cover_records_beginning_outside_the_region() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("spans.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "1\t19\toutside\tA\tG\t.\tPASS\t.\n1\t20\tdel\tATCG\tA\t.\tPASS\t.\n1\t21\toutside2\tT\tA\t.\tPASS\t.\n1\t22\tinside\tC\tG\t.\tPASS\t.\n",
+    );
+    let packed = packed(&input);
+    let expected = data(
+        &run(
+            &tool("bcftools"),
+            &["view", "-H", "-r", "1:22", packed.to_str().unwrap()],
+        )
+        .stdout,
+    );
+    assert_eq!(expected.len(), 2);
+    let file = input.to_str().unwrap();
+    run(&kira(), &["region-index", file]);
+    let check = || {
+        assert_eq!(
+            data(&run(&kira(), &["region-query", file, "1:22"]).stdout),
+            expected
+        );
+        assert_eq!(
+            data(&run(&kira(), &["region-query", "--count", file, "1:22"]).stdout),
+            ["2"]
+        );
+    };
+    check();
+    let index = input.with_extension("kbi");
+    let mut legacy = std::fs::read(&index).unwrap();
+    legacy.truncate(legacy.len() - 4);
+    legacy[..8].copy_from_slice(b"KBIV0006");
+    legacy[8..12].copy_from_slice(&6u32.to_le_bytes());
+    std::fs::write(&index, legacy).unwrap();
+    check();
+}

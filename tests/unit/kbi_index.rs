@@ -153,7 +153,7 @@ fn kbi_compact_keys_omit_the_legacy_slot_table() {
     let bytes = saved_bytes(&index);
     assert!(matches!(&index.keys, KbiKeys::Compact(_)));
     assert_eq!(bytes[80], 1);
-    assert_eq!(&bytes[..8], b"KBIV0006");
+    assert_eq!(&bytes[..8], b"KBIV0007");
     assert_eq!(u64_at(&bytes, 40), u64_at(&bytes, 48));
     assert_eq!(u64_at(&bytes, 56), u64_at(&bytes, 72));
     assert_eq!(u64_at(&bytes, 64), 0);
@@ -179,7 +179,7 @@ fn kbi_compact_keys_omit_the_legacy_slot_table() {
 }
 
 #[test]
-fn kbi_v6_rejects_malformed_header_and_metadata() {
+fn kbi_v7_rejects_malformed_header_and_metadata() {
     let valid = saved_bytes(&build_index(&[(0, 10, 100), (1, 20, 3)]));
     for (offset, value) in [
         (16, 0),
@@ -327,7 +327,7 @@ fn kbi_v4_rejects_malformed_sections_keys_and_exact_slot_mapping() {
 }
 
 #[test]
-fn kbi_v6_rejects_invalid_raw_and_compact_key_payloads() {
+fn kbi_v7_rejects_invalid_raw_and_compact_key_payloads() {
     let valid = saved_bytes(&build_index(&[(0, 10, 100), (1, 20, 3)]));
     assert_eq!(valid[80], 0);
     let mut malformed = valid.clone();

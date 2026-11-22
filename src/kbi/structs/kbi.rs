@@ -5,8 +5,8 @@ use bytemuck::{Pod, Zeroable};
 use kira_kv_engine::IndexError;
 use thiserror::Error;
 
-pub const KBI_MAGIC: [u8; 8] = *b"KBIV0006";
-pub const KBI_VERSION: u32 = 6;
+pub const KBI_MAGIC: [u8; 8] = *b"KBIV0007";
+pub const KBI_VERSION: u32 = 7;
 pub const ENDIAN_TAG: u32 = 0x01020304;
 
 #[derive(Debug, Error)]
@@ -104,6 +104,7 @@ impl KbiHeader {
         let expected = match &self.magic {
             b"KBIV0004" => 4,
             b"KBIV0005" => 5,
+            b"KBIV0006" => 6,
             &KBI_MAGIC => KBI_VERSION,
             _ => return Err(KbiError::InvalidFormat("Invalid magic bytes".into())),
         };
