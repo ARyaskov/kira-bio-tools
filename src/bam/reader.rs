@@ -1,3 +1,4 @@
+use crate::bam::baq::{self, NmProfile};
 use crate::bam::pileup::{
     LiveRead, SampleResolver, build_live_from_bam_with, build_live_from_cram_with,
 };
@@ -7,6 +8,7 @@ use noodles_cram as cram;
 use noodles_fasta as fasta;
 use noodles_sam as sam;
 use std::fs::File;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 pub struct BamReader {
@@ -77,12 +79,9 @@ pub fn apply_hmm_baq_to_reads_masked(
         return;
     }
 
-    // The NM profile is chosen once from the observed read length (a platform proxy).
-    {
-        let n = reads.len().min(1000);
-        let sum: usize = reads.iter().take(n).map(|r| r.seq().len()).sum();
-        crate::bam::baq::init_nm_profile(nm_weight, sum.checked_div(n).unwrap_or(0));
-    }
+    let n = reads.len().min(1000);
+    let sum: usize = reads.iter().take(n).map(|r| r.seq().len()).sum();
+    let profile = baq::nm_profile(nm_weight, sum / n);
 
     let no_pb = std::env::var("KIRA_BT_NO_PROGRESS").is_ok();
     let pb = ProgressBar::new(total);
@@ -115,10 +114,9 @@ pub fn apply_hmm_baq_to_reads_masked(
     const BATCH: usize = 256;
     let needs = needs_baq;
 
-    reads
-        .par_chunks_mut(BATCH)
-        .enumerate()
-        .for_each(|(batch_idx, batch)| {
+    reads.par_chunks_mut(BATCH).enumerate().for_each_init(
+        || BaqSession::new(fasta, profile, redo),
+        |session, (batch_idx, batch)| {
             let batch_off = batch_idx * BATCH;
             for (i, lr) in batch.iter_mut().enumerate() {
                 let global = batch_off + i;
@@ -127,10 +125,11 @@ pub fn apply_hmm_baq_to_reads_masked(
                 {
                     continue;
                 }
-                baq_read(lr, ref_names, fasta, redo);
+                session.apply(lr, ref_names);
             }
             counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
-        });
+        },
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = ticker.join();
@@ -142,6 +141,51 @@ pub fn apply_hmm_baq_to_reads_masked(
 /// `redo` (`-E`). The reference window reaches a read length past both ends
 /// of the alignment, as `sam_prob_realn` may look that far.
 pub fn baq_read(lr: &mut LiveRead, ref_names: &[String], fasta: &impl FastaLike, redo: bool) {
+    apply_baq(lr, ref_names, fasta, redo, baq::NM_PROFILE.get(), None);
+}
+
+type BaqCache = crate::fx::FxHashMap<u64, Box<[u8]>>;
+
+pub(crate) struct BaqSession<F> {
+    fasta: F,
+    profile: Option<NmProfile>,
+    redo: bool,
+    cache: BaqCache,
+}
+
+impl<F: Deref> BaqSession<F>
+where
+    F::Target: FastaLike,
+{
+    pub(crate) fn new(fasta: F, profile: Option<NmProfile>, redo: bool) -> Self {
+        Self {
+            fasta,
+            profile,
+            redo,
+            cache: BaqCache::default(),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, read: &mut LiveRead, ref_names: &[String]) {
+        apply_baq(
+            read,
+            ref_names,
+            &*self.fasta,
+            self.redo,
+            self.profile,
+            Some(&mut self.cache),
+        );
+    }
+}
+
+fn apply_baq(
+    lr: &mut LiveRead,
+    ref_names: &[String],
+    fasta: &(impl FastaLike + ?Sized),
+    redo: bool,
+    profile: Option<NmProfile>,
+    cache: Option<&mut BaqCache>,
+) {
     let original_quality = lr.qual().to_vec();
     if let Some(tag) = lr.bq_tag.take()
         && !redo
@@ -160,25 +204,18 @@ pub fn baq_read(lr: &mut LiveRead, ref_names: &[String], fasta: &impl FastaLike,
     let pad = lr.seq().len() as u32 + 16;
     let lo = ref_start.saturating_sub(pad);
     let len = (ref_start - lo) as usize + span as usize + pad as usize;
-    let cigar = lr.cigar_pairs.clone();
-    // Identical reads (same placement, bases and qualities: unmarked
-    // duplicates, re-sequenced fragments) share one HMM result per thread.
-    let key = {
-        use std::hash::Hasher;
+    let key = cache.as_ref().map(|_| {
+        use std::hash::{Hash, Hasher};
         let mut h = crate::fx::FxHasher64::default();
-        h.write_usize(lr.ref_id);
-        h.write_u32(ref_start);
-        for &(k, l) in cigar.iter() {
-            h.write_u8(k as u8);
-            h.write_u32(l);
+        (chr, ref_start, lr.seq(), lr.qual()).hash(&mut h);
+        for &(kind, len) in &lr.cigar_pairs {
+            h.write_u8(kind as u8);
+            h.write_u32(len);
         }
-        h.write(lr.seq());
-        h.write(lr.qual());
         h.finish()
-    };
-    let cached = BAQ_CACHE.with(|c| c.borrow().get(&key).cloned());
+    });
     BAQ_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(q) = cached {
+    if let Some(q) = key.and_then(|key| cache.as_ref()?.get(&key)) {
         let (_, qual) = lr.seq_qual_mut();
         if q.len() == qual.len() {
             qual.copy_from_slice(&q);
@@ -188,19 +225,21 @@ pub fn baq_read(lr: &mut LiveRead, ref_names: &[String], fasta: &impl FastaLike,
         }
     }
     if let Some(window) = fasta.slice(chr, lo + 1, len) {
+        let cigar = lr.cigar_pairs.clone();
         let (seq, qual) = lr.seq_qual_mut();
-        crate::bam::baq::apply_baq_hmm(seq, qual, &cigar, window, lo, ref_start);
+        baq::apply_baq_hmm(seq, qual, &cigar, window, lo, ref_start);
         let off = (ref_start - lo) as usize;
-        if off < window.len() {
-            crate::bam::baq::nm_weight_qual(seq, qual, &cigar, &window[off..]);
+        if let Some(profile) = profile
+            && let Some(reference) = window.get(off..)
+        {
+            baq::nm_weight_with_profile(seq, qual, &cigar, reference, profile);
         }
-        BAQ_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() >= BAQ_CACHE_CAP {
-                c.clear();
+        if let (Some(cache), Some(key)) = (cache, key) {
+            if cache.len() >= BAQ_CACHE_CAP {
+                cache.clear();
             }
-            c.insert(key, qual.to_vec().into_boxed_slice());
-        });
+            cache.insert(key, qual.to_vec().into_boxed_slice());
+        }
         save_baq_delta(lr, &original_quality);
     }
 }
@@ -221,10 +260,6 @@ fn save_baq_delta(read: &mut LiveRead, original: &[u8]) {
 
 const BAQ_CACHE_CAP: usize = 4096;
 
-thread_local! {
-    static BAQ_CACHE: std::cell::RefCell<crate::fx::FxHashMap<u64, Box<[u8]>>> =
-        std::cell::RefCell::new(crate::fx::FxHashMap::default());
-}
 static BAQ_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BAQ_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

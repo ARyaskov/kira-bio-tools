@@ -2,6 +2,7 @@ use crate::bam::bcf_layout::{self, LayoutCtx};
 use crate::bam::errmod::{Drand48, pack_base};
 use crate::bam::pileup::{EngineOpts, IndelEvent, SiteHook, strand_bias_phred};
 use crate::bam::pos_filter::InterestingMap;
+use crate::bam::reader::BaqSession;
 use crate::bam::samples::{SampleMap, SampleOpts};
 use crate::bam::{
     AnnotateSpec, BamReader, ErrorModel, FlagFilters, LiveRead, PileupSite, PresetConfig,
@@ -585,9 +586,11 @@ fn bcftools_realn_hook<'a>(
     kept: Vec<bool>,
     max_read_len: usize,
     redo: bool,
+    nm_weight: &'a str,
     regions: Option<&'a RegionSet>,
     targets: Option<&'a RegionSet>,
 ) -> Box<SiteHook<'a>> {
+    let mut baq = None;
     Box::new(move |live: &mut [LiveRead], ref_id: usize, pos: u32| {
         let Some(chromosome) = ref_names.get(ref_id) else {
             return;
@@ -704,7 +707,11 @@ fn bcftools_realn_hook<'a>(
                     continue;
                 }
             }
-            crate::bam::reader::baq_read(lr, ref_names, fasta, redo);
+            baq.get_or_insert_with(|| {
+                let profile = crate::bam::baq::nm_profile(nm_weight, lr.seq().len());
+                BaqSession::new(fasta, profile, redo)
+            })
+            .apply(lr, ref_names);
         }
     })
 }
@@ -807,7 +814,7 @@ fn run_streaming<W: Write>(
         let flags = flag_filters.clone();
         let fa = fasta.clone();
         let nm_weight = args.nm_weight.clone();
-        let mut nm_ready = false;
+        let mut baq = None;
         let hook: ReadHook = Box::new(move |lr: &mut LiveRead, ref_names: &[String]| -> bool {
             if flags.is_active() && !flags.passes(lr.flags) {
                 return false;
@@ -816,12 +823,12 @@ fn run_streaming<W: Write>(
                 return true;
             }
             // Without a reference there is no BAQ, as in bcftools.
-            if let Some(fa) = fa.as_deref() {
-                if !nm_ready {
-                    crate::bam::baq::init_nm_profile(&nm_weight, lr.seq().len());
-                    nm_ready = true;
-                }
-                crate::bam::reader::baq_read(lr, ref_names, fa, redo_baq);
+            if let Some(fa) = &fa {
+                baq.get_or_insert_with(|| {
+                    let profile = crate::bam::baq::nm_profile(&nm_weight, lr.seq().len());
+                    BaqSession::new(fa.clone(), profile, redo_baq)
+                })
+                .apply(lr, ref_names);
             }
             true
         });
@@ -911,6 +918,7 @@ fn run_streaming<W: Write>(
                 sample_keep.clone(),
                 args.max_read_len,
                 args.redo_baq,
+                &args.nm_weight,
                 ctx.regions,
                 ctx.targets,
             )),
@@ -1184,6 +1192,7 @@ fn run_prepared<W: Write>(
                 sample_keep.clone(),
                 args.max_read_len,
                 args.redo_baq,
+                &args.nm_weight,
                 ctx.regions,
                 ctx.targets,
             )),
@@ -1207,7 +1216,7 @@ fn run_prepared<W: Write>(
     if timing {
         let (calls, hits) = crate::bam::reader::baq_cache_stats();
         eprintln!(
-            "[KIRA_BT] BAQ: {} reads through the HMM, {} served from the per-thread cache",
+            "[KIRA_BT] BAQ: {} reads evaluated, {} served from the cache",
             calls, hits
         );
         eprintln!(

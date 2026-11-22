@@ -103,3 +103,52 @@ fn reference_skip_and_missing_window_are_no_ops() {
     ));
     assert!(qual.iter().all(|&q| q == 40));
 }
+
+struct TestReference([u8; 80]);
+
+impl crate::bam::reader::FastaLike for TestReference {
+    fn slice(&self, chr: &str, pos: u32, len: usize) -> Option<&[u8]> {
+        let start = (pos - 1) as usize;
+        (chr == "chr1").then_some(&self.0[start..(start + len).min(self.0.len())])
+    }
+}
+
+#[test]
+fn repeated_baq_runs_isolate_reference_and_nm_profile() {
+    use crate::bam::LiveRead;
+    use crate::bam::reader::apply_hmm_baq_to_reads_masked;
+
+    let read = LiveRead::new(
+        &[b'A'; 20],
+        &[40; 20],
+        [(Kind::Match, 10), (Kind::Skip, 2), (Kind::Match, 10)]
+            .into_iter()
+            .collect(),
+        5,
+        0,
+        60,
+        0,
+        0,
+    );
+    let names = ["chr1".to_string()];
+    let matches = TestReference([b'A'; 80]);
+    let mismatches = TestReference([b'C'; 80]);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for (fasta, profile, quality) in [
+            (&matches, "0,0.5", 40),
+            (&mismatches, "0,0.5", 4),
+            (&mismatches, "off", 40),
+            (&mismatches, "0,0.5", 4),
+        ] {
+            let mut batch = [read.clone(), read.clone()];
+            apply_hmm_baq_to_reads_masked(&mut batch, &names, fasta, None, profile, false);
+            for actual in batch {
+                assert_eq!(actual.qual(), &[quality; 20], "{profile}");
+            }
+        }
+    });
+}

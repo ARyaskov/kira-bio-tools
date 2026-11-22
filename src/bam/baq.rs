@@ -188,16 +188,16 @@ pub struct NmProfile {
     pub floor: f32,
 }
 
-static NM_PROFILE: std::sync::OnceLock<Option<NmProfile>> = std::sync::OnceLock::new();
+thread_local! {
+    pub(super) static NM_PROFILE: std::cell::Cell<Option<NmProfile>> = const { std::cell::Cell::new(None) };
+}
 
-/// Select the NM-weighting profile once (`mpileup --nm-weight`), from the
-/// observed median read length:
-///   - "off" (default): disabled, bcftools behaviour;
-///   - "auto": short reads (<=320 bp) use the validated 2%-rate profile,
-///     long reads disable it (their NM is sequencing error, not a paralog signal);
-///   - "F,S": absolute full/slope (e.g. "3,0.12"), converted to a rate via `median_len`.
 pub fn init_nm_profile(spec: &str, median_len: usize) {
-    NM_PROFILE.get_or_init(|| match spec.trim() {
+    NM_PROFILE.set(nm_profile(spec, median_len));
+}
+
+pub(crate) fn nm_profile(spec: &str, median_len: usize) -> Option<NmProfile> {
+    match spec.trim() {
         "" | "off" | "0" => None,
         s if s != "auto" && s.contains(',') => {
             let mut it = s.split(',');
@@ -224,17 +224,26 @@ pub fn init_nm_profile(spec: &str, median_len: usize) {
                 })
             }
         }
-    });
+    }
 }
 
 /// NM-aware quality down-weighting (rate-based). Reads whose mismatch rate vs the local reference
 /// exceeds the active profile threshold are likely paralog mismaps; scaling their base qualities down
-/// suppresses their spurious variant evidence. No-op until `init_nm_profile` selects a profile.
+/// suppresses their spurious variant evidence. Uses the profile selected by `init_nm_profile`.
 /// `ref_seq` must start at the read's first reference base.
 pub fn nm_weight_qual(seq: &[u8], qual: &mut [u8], cigar: &[(Kind, u32)], ref_seq: &[u8]) {
-    let Some(prof) = NM_PROFILE.get().copied().flatten() else {
-        return;
-    };
+    if let Some(profile) = NM_PROFILE.get() {
+        nm_weight_with_profile(seq, qual, cigar, ref_seq, profile);
+    }
+}
+
+pub(super) fn nm_weight_with_profile(
+    seq: &[u8],
+    qual: &mut [u8],
+    cigar: &[(Kind, u32)],
+    ref_seq: &[u8],
+    prof: NmProfile,
+) {
     if qual.is_empty() || ref_seq.is_empty() {
         return;
     }
