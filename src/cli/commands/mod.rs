@@ -20,6 +20,7 @@ pub mod roh;
 pub mod samview;
 pub mod solid;
 pub mod solid_records;
+mod solid_sort;
 pub mod solid_windows;
 pub mod sort;
 pub mod stats;

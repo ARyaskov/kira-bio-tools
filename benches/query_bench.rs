@@ -9,8 +9,8 @@ fn create_test_index(size: usize) -> KbiIndex {
     let mut builder = KbiBuilder::with_capacity(size);
 
     for i in 0..size {
-        let chr = rng.gen_range(1..=22);
-        let pos = rng.gen_range(1..=250_000_000);
+        let chr = rng.random_range(1..=22);
+        let pos = rng.random_range(1..=250_000_000);
         builder.add(GenomicKey::new(chr, pos), i as u64 * 100);
     }
 
@@ -26,8 +26,8 @@ fn bench_kbi_point_query(c: &mut Criterion) {
         let mut rng = StdRng::seed_from_u64(123);
         let queries: Vec<GenomicKey> = (0..10_000)
             .map(|_| {
-                let chr = rng.gen_range(1..=22);
-                let pos = rng.gen_range(1..=250_000_000);
+                let chr = rng.random_range(1..=22);
+                let pos = rng.random_range(1..=250_000_000);
                 GenomicKey::new(chr, pos)
             })
             .collect();
@@ -66,9 +66,9 @@ fn bench_kbi_range_query(c: &mut Criterion) {
 
                 b.iter(|| {
                     for _ in 0..1000 {
-                        let chr = rng.gen_range(1..=22);
-                        let start = rng.gen_range(1..=240_000_000);
-                        let end = start + rng.gen_range(1000..100_000);
+                        let chr = rng.random_range(1..=22);
+                        let start = rng.random_range(1..=240_000_000);
+                        let end = start + rng.random_range(1000..100_000);
                         black_box(index.range(chr, start, end));
                     }
                 });
@@ -89,8 +89,8 @@ fn bench_kbi_batch_query(c: &mut Criterion) {
         let mut rng = StdRng::seed_from_u64(789);
         let queries: Vec<GenomicKey> = (0..*batch_size)
             .map(|_| {
-                let chr = rng.gen_range(1..=22);
-                let pos = rng.gen_range(1..=250_000_000);
+                let chr = rng.random_range(1..=22);
+                let pos = rng.random_range(1..=250_000_000);
                 GenomicKey::new(chr, pos)
             })
             .collect();

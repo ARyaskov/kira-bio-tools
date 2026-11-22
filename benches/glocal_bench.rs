@@ -2,7 +2,8 @@
 //! rewrite, on 150-base reads against a 200-base reference window with
 //! mismatches and one indel, i.e. the BAQ workload of `mpileup`.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 #[path = "glocal_old.rs"]
 mod glocal_old;

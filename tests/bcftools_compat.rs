@@ -333,6 +333,45 @@ fn pileup_stdout_formats_parallelism_and_bam_validation() {
     );
     let expected_fields = genotype_fields(&expected.stdout);
     assert!(!expected_fields.is_empty());
+    let cram = dir.path().join("s1.cram");
+    run(
+        &tool("samtools"),
+        &[
+            "view",
+            "-C",
+            "-T",
+            reference.to_str().unwrap(),
+            "-o",
+            cram.to_str().unwrap(),
+            bam.to_str().unwrap(),
+        ],
+    );
+    run(&tool("samtools"), &["index", cram.to_str().unwrap()]);
+    let variant = expected_fields
+        .iter()
+        .find(|row| row[0] == "chr1" && row[1] == "110")
+        .unwrap();
+    for (region, rows) in [
+        ("chr1:110-110", std::slice::from_ref(variant)),
+        ("chr2:1-10", &[][..]),
+    ] {
+        let actual = run(
+            &kira(),
+            &[
+                "mpileup",
+                "--bcftools-layout",
+                "-B",
+                "-f",
+                reference.to_str().unwrap(),
+                "-a",
+                "FORMAT/AD,FORMAT/DP",
+                "-r",
+                region,
+                cram.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(genotype_fields(&actual.stdout), rows, "{region}");
+    }
     for (threads, mode, kind) in [
         ("1", false, "v"),
         ("2", false, "b"),

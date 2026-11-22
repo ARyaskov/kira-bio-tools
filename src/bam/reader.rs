@@ -440,14 +440,18 @@ impl BamReader {
                         format!("open indexed CRAM {:?} (needs {:?}.crai)", path, path)
                     })?;
                 let header = ir.read_header().context("read CRAM header")?;
+                let mut record = sam::alignment::RecordBuf::default();
                 for (chrom, beg, end) in regions {
                     let reg = make_region(chrom, *beg, *end);
-                    let query = ir
+                    let mut query = ir
                         .query(&header, &reg)
                         .with_context(|| format!("query CRAM region {chrom}:{beg}-{end}"))?;
-                    for r in query {
-                        let rb = r.context("read CRAM record")?;
-                        if let Some(lr) = build_live_from_cram_with(&rb, resolve) {
+                    while query
+                        .read_record_buf(&mut record)
+                        .context("read CRAM record")?
+                        != 0
+                    {
+                        if let Some(lr) = build_live_from_cram_with(&record, resolve) {
                             records_buf.push(lr);
                         }
                     }

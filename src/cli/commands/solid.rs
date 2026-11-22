@@ -101,8 +101,8 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
 
     // ── 4. Coordinate sort (+markdup) in RAM ────────────────────────────────
     let t = std::time::Instant::now();
-    let sorted = kira_bam::sort::sort_and_markdup_in_memory(records, args.bam_markdup)
-        .context("sort/markdup")?;
+    let sorted =
+        super::solid_sort::sort_and_markdup(records, args.bam_markdup).context("sort/markdup")?;
     eprintln!(
         "[KIRA_SOLID] sorted{} {} records in {:.1}s",
         if args.bam_markdup { "+markdup" } else { "" },
@@ -346,7 +346,7 @@ fn run_windowed(
 
     for w in &windows {
         let (_, records) = w.load().context("load window")?;
-        let sorted = kira_bam::sort::sort_and_markdup_in_memory(records, args.bam_markdup)
+        let sorted = super::solid_sort::sort_and_markdup(records, args.bam_markdup)
             .context("sort/markdup")?;
         let live: Vec<LiveRead> = sorted
             .into_iter()

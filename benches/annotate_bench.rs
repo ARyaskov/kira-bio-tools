@@ -1,6 +1,7 @@
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use kira_bio_tools::annotate::{annotate_vcf_ani_v2, build_ani_index_auto_v2};
 use std::fs;
+use std::hint::black_box;
 use tempfile::TempDir;
 
 fn bench_bgzf_annotation(c: &mut Criterion) {

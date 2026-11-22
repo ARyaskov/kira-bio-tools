@@ -1,12 +1,18 @@
 use super::*;
-use kira_kv_engine::{IndexBuilder, IndexConfig};
+use kira_kv_engine::{Index, IndexBuilder, IndexConfig};
 
-fn build(keys: &[u64]) -> kira_kv_engine::Index {
+fn build_export(keys: &[u64]) -> (Index, GpuExport) {
     let key_bytes: Vec<[u8; 8]> = keys.iter().map(|k| k.to_le_bytes()).collect();
-    IndexBuilder::new()
-        .with_config(IndexConfig::default())
+    let mut config = IndexConfig::default();
+    config.mph_config.use_aes_hash = false;
+    let index = IndexBuilder::new()
+        .with_config(config)
         .build_index_ref(&key_bytes)
-        .expect("build index")
+        .expect("build index");
+    let index = Index::from_bytes(&index.to_bytes().expect("serialize index"))
+        .expect("reload serialized index");
+    let export = index.gpu_export().expect("export non-AES MPH");
+    (index, export)
 }
 
 /// Cross-validation: simulator's `Found(idx)` must equal `Index::lookup_u64`.
@@ -17,12 +23,7 @@ fn simulator_matches_cpu_index_on_built_keys() {
         .collect();
     keys.sort_unstable();
     keys.dedup();
-    let index = build(&keys);
-
-    let export = match index.gpu_export() {
-        Some(e) => e,
-        None => return,
-    };
+    let (index, export) = build_export(&keys);
 
     for &key in &keys {
         let cpu = index.lookup_u64(key).expect("cpu lookup");
@@ -44,12 +45,7 @@ fn simulator_matches_cpu_index_across_partitions() {
         .collect();
     keys.sort_unstable();
     keys.dedup();
-    let index = build(&keys);
-
-    let export = match index.gpu_export() {
-        Some(e) => e,
-        None => return,
-    };
+    let (index, export) = build_export(&keys);
     assert!(
         export.parts.len() > 1,
         "expected a multi-part index, got {} part(s)",
@@ -72,10 +68,7 @@ fn simulator_matches_cpu_index_across_partitions() {
 #[test]
 fn simulator_rejects_foreign_keys() {
     let keys: Vec<u64> = (0..512u64).map(|i| i * 2).collect();
-    let index = build(&keys);
-    let Some(export) = index.gpu_export() else {
-        return;
-    };
+    let (_, export) = build_export(&keys);
 
     let mut found = 0;
     for k in (1..512u64).step_by(2).take(256) {
@@ -96,13 +89,8 @@ fn bloom_uses_the_exported_bit_shift() {
     let keys: Vec<u64> = (0..4096u64)
         .map(|i| i.wrapping_mul(0xD6E8_FEB8_6659_FD93))
         .collect();
-    let index = build(&keys);
-    let Some(export) = index.gpu_export() else {
-        return;
-    };
-    let Some(bloom) = export.bloom.as_ref() else {
-        return;
-    };
+    let (_, export) = build_export(&keys);
+    let bloom = export.bloom.as_ref().expect("export Bloom prefilter");
     assert_eq!(bloom.bit_shift, 26, "0.6.3 builds a 6-bit lane index");
     for &key in &keys {
         assert!(

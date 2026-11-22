@@ -14,8 +14,8 @@ fn bench_kbi_build(c: &mut Criterion) {
             let mut rng = StdRng::seed_from_u64(42);
             let entries: Vec<(GenomicKey, u64)> = (0..size)
                 .map(|i| {
-                    let chr = rng.gen_range(1..=22);
-                    let pos = rng.gen_range(1..=250_000_000);
+                    let chr = rng.random_range(1..=22);
+                    let pos = rng.random_range(1..=250_000_000);
                     (GenomicKey::new(chr, pos), i as u64 * 100)
                 })
                 .collect();
@@ -43,8 +43,8 @@ fn bench_kbi_build_parallel(c: &mut Criterion) {
             let mut rng = StdRng::seed_from_u64(42);
             let entries: Vec<(GenomicKey, u64)> = (0..size)
                 .map(|i| {
-                    let chr = rng.gen_range(1..=22);
-                    let pos = rng.gen_range(1..=250_000_000);
+                    let chr = rng.random_range(1..=22);
+                    let pos = rng.random_range(1..=250_000_000);
                     (GenomicKey::new(chr, pos), i as u64 * 100)
                 })
                 .collect();
