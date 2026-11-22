@@ -940,3 +940,34 @@ fn tabix_query_coordinates_stay_one_based_with_zero_based_preset() {
         expected
     );
 }
+
+#[test]
+#[ignore = "requires bcftools and tabix"]
+fn tabix_targets_stream_in_file_order_without_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "1\t2\tfirst\tA\tC\t.\tPASS\t.\n1\t5\tsecond\tA\tG\t.\tPASS\t.\n1\t8\tthird\tA\tT\t.\tPASS\t.\n1\t9\tfourth\tA\tG\t.\tPASS\t.\n",
+    );
+    let input = packed(&input);
+    let file = input.to_str().unwrap();
+    let targets = dir.path().join("targets.bed");
+    std::fs::write(&targets, "1\t7\t8\n1\t1\t6\n1\t4\t5\n").unwrap();
+    let targets = targets.to_str().unwrap();
+    let expected = data(&run(&tool("tabix"), &["-T", targets, file]).stdout);
+    assert_eq!(expected.len(), 3);
+    assert!(expected[0].contains("\tfirst\t"));
+    assert!(expected[1].contains("\tsecond\t"));
+    assert!(expected[2].contains("\tthird\t"));
+    std::fs::remove_file(format!("{file}.csi")).unwrap();
+    assert_eq!(
+        data(&run(&kira(), &["tabix", "-T", targets, file]).stdout),
+        expected
+    );
+    assert_eq!(
+        data(&run(&kira(), &["tabix", "-T", targets, file, "1:7-9"]).stdout),
+        expected[2..]
+    );
+}

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::cli::args::TabixArgs;
 use crate::csi::{
     BinIndex, IndexKind, IndexedVcfReader, TabixConf, build_index, build_tabix_index,
-    find_index_for,
+    find_index_for, tabix_line_interval,
 };
+use crate::regions::RegionSet;
 use crate::util::Region;
 use crate::vcf::VcfReader;
 
@@ -193,9 +194,6 @@ pub fn read_region_file(path: &Path) -> Result<Vec<(String, u32, u32)>> {
 }
 
 fn cmd_query_tabix(args: &TabixArgs) -> Result<()> {
-    let mut reader = IndexedVcfReader::open(&args.input)
-        .with_context(|| format!("[tabix] could not load index for {}", args.input.display()))?;
-
     let mut regions: Vec<(String, u32, u32)> = Vec::new();
     for s in &args.regions {
         let r =
@@ -207,12 +205,14 @@ fn cmd_query_tabix(args: &TabixArgs) -> Result<()> {
         regions.extend(read_region_file(p)?);
     }
     if let Some(p) = &args.targets_file {
-        regions.extend(read_region_file(p)?);
+        return stream_tabix_targets(args, regions, p);
     }
     if regions.is_empty() {
         bail!("No regions specified");
     }
 
+    let mut reader = IndexedVcfReader::open(&args.input)
+        .with_context(|| format!("[tabix] could not load index for {}", args.input.display()))?;
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     if let Some(reheader_file) = &args.reheader {
@@ -243,6 +243,62 @@ fn cmd_query_tabix(args: &TabixArgs) -> Result<()> {
             out.write_all(b"\n")?;
             Ok(true)
         })?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn stream_tabix_targets(
+    args: &TabixArgs,
+    regions: Vec<(String, u32, u32)>,
+    targets: &Path,
+) -> Result<()> {
+    fn as_set(regions: Vec<(String, u32, u32)>) -> RegionSet {
+        let mut set = RegionSet::default();
+        for (chrom, start, end) in regions {
+            set.add(&chrom, start, end);
+        }
+        set.finalize();
+        set
+    }
+    let regions = (!regions.is_empty()).then(|| as_set(regions));
+    let targets = as_set(read_region_file(targets)?);
+    let conf = header_conf(args)?;
+    let mut input = crate::util::open_text_maybe_gz(&args.input)?;
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let mut line = String::new();
+    let mut header = true;
+    let skip = conf.skip.max(0) as usize;
+    let mut line_number = 0;
+    while input.read_line(&mut line)? != 0 {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if line_number < skip || text.as_bytes().first() == Some(&conf.meta) {
+            if header && args.print_header && args.reheader.is_none() {
+                writeln!(out, "{text}")?;
+            }
+        } else if !text.is_empty() {
+            if header && let Some(path) = &args.reheader {
+                let replacement = std::fs::read_to_string(path)?;
+                out.write_all(replacement.as_bytes())?;
+                if !replacement.ends_with('\n') {
+                    out.write_all(b"\n")?;
+                }
+            }
+            header = false;
+            if let Some((chrom, beg, end)) = tabix_line_interval(&conf, text)
+                && let (Ok(start), Ok(end)) =
+                    (u32::try_from(beg.saturating_add(1)), u32::try_from(end))
+                && targets.overlaps_range(chrom, start, end)
+                && regions
+                    .as_ref()
+                    .is_none_or(|set| set.overlaps_range(chrom, start, end))
+            {
+                writeln!(out, "{text}")?;
+            }
+        }
+        line_number += 1;
+        line.clear();
     }
     out.flush()?;
     Ok(())

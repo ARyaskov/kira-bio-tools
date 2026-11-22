@@ -98,7 +98,12 @@ pub struct TabixArgs {
     )]
     pub regions_file: Option<PathBuf>,
 
-    #[arg(short = 't', long = "targets", help = "Similar to -R but sequential")]
+    #[arg(
+        short = 'T',
+        short_alias = 't',
+        long = "targets",
+        help = "Similar to -R but sequential"
+    )]
     pub targets_file: Option<PathBuf>,
 
     #[arg(
