@@ -478,83 +478,107 @@ impl LiveRead {
 /// by a bit of the read-name hash, as htslib does. The fragment then counts
 /// once in depth and likelihoods.
 pub fn tweak_overlap_quality(a: &mut LiveRead, b: &mut LiveRead) {
-    let pa = a.aligned_positions();
-    let pb = b.aligned_positions();
-    let (la, lb) = (a.len as usize, b.len as usize);
+    let la = a.len as usize;
+    let lb = b.len as usize;
     let a_keeps = a.qname_hash & 1 == 1;
-    let deleted = |read: &LiveRead, position: u32| {
-        let mut reference = read.ref_start;
-        for &(kind, length) in &read.cigar_pairs {
-            if kind == Kind::Deletion && (reference..reference + length).contains(&position) {
-                return true;
+    let mut a_runs = overlap_runs(&a.cigar_pairs, a.ref_start).peekable();
+    let mut b_runs = overlap_runs(&b.cigar_pairs, b.ref_start).peekable();
+    while let (Some((ka, ra, qa)), Some((kb, rb, qb))) = (a_runs.peek(), b_runs.peek()) {
+        let start = ra.start.max(rb.start);
+        let end = ra.end.min(rb.end);
+
+        if start < end {
+            let n = (end - start) as usize;
+            let qa = (qa + (start - ra.start)) as usize;
+            let qb = (qb + (start - rb.start)) as usize;
+            match (is_aligned(*ka), is_aligned(*kb)) {
+                (true, true) => {
+                    let n_valid = n.min(la.saturating_sub(qa)).min(lb.saturating_sub(qb));
+                    if n_valid == 0 {
+                        return;
+                    }
+                    let ad = std::sync::Arc::make_mut(&mut a.data);
+                    let bd = std::sync::Arc::make_mut(&mut b.data);
+                    for i in 0..n_valid {
+                        let (qa, qb) = (qa + i, qb + i);
+                        let (qual_a, qual_b) = (ad[la + qa], bd[lb + qb]);
+                        let (out_a, out_b) = if ad[qa].eq_ignore_ascii_case(&bd[qb]) {
+                            let pooled = qual_a.saturating_add(qual_b).min(200);
+                            if a_keeps { (pooled, 0) } else { (0, pooled) }
+                        } else if qual_a > qual_b || (qual_a == qual_b && a_keeps) {
+                            (overlap_penalty(qual_a), 0)
+                        } else {
+                            (0, overlap_penalty(qual_b))
+                        };
+                        ad[la + qa] = out_a;
+                        bd[lb + qb] = out_b;
+                    }
+                    if n_valid < n {
+                        return;
+                    }
+                }
+                (true, false) if *kb == Kind::Deletion => {
+                    let data = std::sync::Arc::make_mut(&mut a.data);
+                    for quality in &mut data[la + qa..la + qa + n] {
+                        *quality = if a_keeps {
+                            overlap_penalty(*quality)
+                        } else {
+                            0
+                        };
+                    }
+                }
+                (false, true) if *ka == Kind::Deletion => {
+                    let data = std::sync::Arc::make_mut(&mut b.data);
+                    for quality in &mut data[lb + qb..lb + qb + n] {
+                        *quality = if a_keeps {
+                            0
+                        } else {
+                            overlap_penalty(*quality)
+                        };
+                    }
+                }
+                _ => {}
             }
-            if is_aligned(kind) || matches!(kind, Kind::Deletion | Kind::Skip) {
-                reference += length;
-            }
         }
-        false
-    };
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < pa.len() && j < pb.len() {
-        let (ra, qa) = pa[i];
-        let (rb, qb) = pb[j];
-        if ra < rb {
-            if deleted(b, ra) {
-                let data = std::sync::Arc::make_mut(&mut a.data);
-                data[la + qa as usize] = if a_keeps {
-                    (0.8 * data[la + qa as usize] as f64) as u8
-                } else {
-                    0
-                };
-            }
-            i += 1;
-            continue;
+
+        let advance_a = ra.end <= rb.end;
+        let advance_b = rb.end <= ra.end;
+        if advance_a {
+            a_runs.next();
         }
-        if rb < ra {
-            if deleted(a, rb) {
-                let data = std::sync::Arc::make_mut(&mut b.data);
-                data[lb + qb as usize] = if a_keeps {
-                    0
-                } else {
-                    (0.8 * data[lb + qb as usize] as f64) as u8
-                };
-            }
-            j += 1;
-            continue;
+        if advance_b {
+            b_runs.next();
         }
-        let (qa, qb) = (qa as usize, qb as usize);
-        if qa >= la || qb >= lb {
-            return;
-        }
-        let (ba, bb) = (a.data[qa], b.data[qb]);
-        let (qual_a, qual_b) = (a.data[la + qa], b.data[lb + qb]);
-        let ad = std::sync::Arc::make_mut(&mut a.data);
-        let bd = std::sync::Arc::make_mut(&mut b.data);
-        if ba.eq_ignore_ascii_case(&bb) {
-            let pooled = (qual_a as u32 + qual_b as u32).min(200) as u8;
-            ad[la + qa] = if a_keeps { pooled } else { 0 };
-            bd[lb + qb] = if a_keeps { 0 } else { pooled };
-        } else if qual_a > qual_b {
-            ad[la + qa] = (0.8 * qual_a as f64) as u8;
-            bd[lb + qb] = 0;
-        } else if qual_a < qual_b {
-            bd[lb + qb] = (0.8 * qual_b as f64) as u8;
-            ad[la + qa] = 0;
-        } else {
-            ad[la + qa] = if a_keeps {
-                (0.8 * qual_a as f64) as u8
-            } else {
-                0
-            };
-            bd[lb + qb] = if a_keeps {
-                0
-            } else {
-                (0.8 * qual_b as f64) as u8
-            };
-        }
-        i += 1;
-        j += 1;
     }
+}
+
+fn overlap_penalty(quality: u8) -> u8 {
+    (0.8 * f64::from(quality)) as u8
+}
+
+fn overlap_runs(
+    cigar: &CigarOps,
+    ref_start: u32,
+) -> impl Iterator<Item = (Kind, std::ops::Range<u32>, u32)> {
+    let last_aligned = cigar
+        .iter()
+        .rposition(|&(kind, len)| is_aligned(kind) && len != 0);
+    let (mut reference, mut query) = (ref_start, 0);
+    cigar
+        .iter()
+        .take(last_aligned.map_or(0, |i| i + 1))
+        .filter_map(move |&(kind, len)| {
+            let query_start = query;
+            if is_aligned(kind) || matches!(kind, Kind::Insertion | Kind::SoftClip) {
+                query += len;
+            }
+            if !is_aligned(kind) && !matches!(kind, Kind::Deletion | Kind::Skip) {
+                return None;
+            }
+            let start = reference;
+            reference += len;
+            (len != 0).then_some((kind, start..reference, query_start))
+        })
 }
 
 /// Add a read to the live set, first folding it into an overlapping mate

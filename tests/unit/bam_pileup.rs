@@ -295,6 +295,66 @@ fn overlapping_deletion_downweights_unpaired_bases() {
 }
 
 #[test]
+fn overlapping_runs_preserve_qualities_across_mixed_cigars() {
+    let a = LiveRead::new(
+        b"AAAAAAAA",
+        &[40; 8],
+        CigarOps::from_slice(&[
+            (Kind::SoftClip, 1),
+            (Kind::SequenceMatch, 2),
+            (Kind::Insertion, 1),
+            (Kind::SequenceMismatch, 1),
+            (Kind::Deletion, 1),
+            (Kind::Match, 2),
+            (Kind::Skip, 1),
+            (Kind::Match, 1),
+            (Kind::Deletion, 1),
+        ]),
+        0,
+        0,
+        60,
+        0,
+        0,
+    );
+    let b = LiveRead::new(
+        b"AAAAACAA",
+        &[30; 8],
+        CigarOps::from_slice(&[
+            (Kind::SoftClip, 1),
+            (Kind::Match, 1),
+            (Kind::Deletion, 1),
+            (Kind::Match, 2),
+            (Kind::Skip, 1),
+            (Kind::Match, 3),
+            (Kind::SoftClip, 1),
+        ]),
+        1,
+        0,
+        60,
+        0,
+        0,
+    );
+    for (hash, expected_a, expected_b) in [
+        (
+            1,
+            [40, 40, 70, 40, 32, 70, 40, 32],
+            [30, 0, 0, 0, 30, 0, 30, 30],
+        ),
+        (
+            0,
+            [40, 40, 0, 40, 0, 0, 40, 32],
+            [30, 70, 24, 70, 30, 0, 30, 30],
+        ),
+    ] {
+        let (mut a, mut b) = (a.clone(), b.clone());
+        a.qname_hash = hash;
+        tweak_overlap_quality(&mut a, &mut b);
+        assert_eq!(a.qual(), expected_a);
+        assert_eq!(b.qual(), expected_b);
+    }
+}
+
+#[test]
 fn tweak_overlap_quality_pools_agreeing_bases() {
     // qname hash bit 1 set: `a` keeps the pooled quality.
     let mut a = mk(0, 0x1, vec![(Kind::Match, 8)]).with_mate(1, 4);
