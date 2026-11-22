@@ -970,6 +970,15 @@ fn tabix_targets_stream_in_file_order_without_an_index() {
         data(&run(&kira(), &["tabix", "-T", targets, file, "1:7-9"]).stdout),
         expected[2..]
     );
+    let bcf = dir.path().join("source.bcf");
+    let bcf = bcf.to_str().unwrap();
+    run(&tool("bcftools"), &["view", "-Ob", "-o", bcf, file]);
+    let bcf_oracle = run(&tool("bcftools"), &["view", "-H", "-T", targets, bcf]);
+    assert_eq!(data(&bcf_oracle.stdout), expected);
+    assert_eq!(
+        data(&run(&kira(), &["tabix", "-T", targets, bcf]).stdout),
+        expected
+    );
 }
 
 #[test]

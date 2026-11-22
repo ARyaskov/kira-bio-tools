@@ -29,6 +29,14 @@ pub fn cmd_tabix(args: TabixArgs) -> Result<()> {
 }
 
 fn cmd_reheader_tabix(args: &TabixArgs, header: &Path) -> Result<()> {
+    if args
+        .input
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "bcf" | "bam" | "cram"))
+    {
+        bail!("tabix --reheader requires a text input");
+    }
     let conf = header_conf(args)?;
     let mut input = crate::util::open_text_maybe_gz(&args.input)?;
     let mut line = Vec::new();
@@ -264,9 +272,40 @@ fn stream_tabix_targets(
     let regions = (!regions.is_empty()).then(|| as_set(regions));
     let targets = as_set(read_region_file(targets)?);
     let conf = header_conf(args)?;
-    let mut input = crate::util::open_text_maybe_gz(&args.input)?;
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let matches = |text: &str| {
+        tabix_line_interval(&conf, text).is_some_and(|(chrom, beg, end)| {
+            let (Ok(start), Ok(end)) = (u32::try_from(beg.saturating_add(1)), u32::try_from(end))
+            else {
+                return false;
+            };
+            targets.overlaps_range(chrom, start, end)
+                && regions
+                    .as_ref()
+                    .is_none_or(|set| set.overlaps_range(chrom, start, end))
+        })
+    };
+    if args
+        .input
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bcf"))
+    {
+        let mut input = crate::vcf::UnifiedVcfReader::open(&args.input)?;
+        if args.print_header {
+            for line in input.header()? {
+                writeln!(out, "{line}")?;
+            }
+        }
+        while let Some(line) = input.read_line()? {
+            if matches(&line) {
+                writeln!(out, "{line}")?;
+            }
+        }
+        out.flush()?;
+        return Ok(());
+    }
+    let mut input = crate::util::open_text_maybe_gz(&args.input)?;
     let mut line = String::new();
     let mut header = true;
     let skip = conf.skip.max(0) as usize;
@@ -286,14 +325,7 @@ fn stream_tabix_targets(
                 }
             }
             header = false;
-            if let Some((chrom, beg, end)) = tabix_line_interval(&conf, text)
-                && let (Ok(start), Ok(end)) =
-                    (u32::try_from(beg.saturating_add(1)), u32::try_from(end))
-                && targets.overlaps_range(chrom, start, end)
-                && regions
-                    .as_ref()
-                    .is_none_or(|set| set.overlaps_range(chrom, start, end))
-            {
+            if matches(text) {
                 writeln!(out, "{text}")?;
             }
         }
