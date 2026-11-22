@@ -75,11 +75,12 @@ pub fn cmd_consensus(args: ConsensusArgs) -> Result<()> {
             bail!("cannot parse VCF line: {line}")
         };
         if let Some(rf) = &regions
-            && !rf.record_passes(
+            && !rf.record_passes_with_info(
                 &rec.chrom,
                 rec.pos,
                 &rec.ref_allele,
                 &rec.alt,
+                &rec.info,
                 args.regions_overlap,
             )
         {

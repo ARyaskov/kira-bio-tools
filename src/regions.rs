@@ -213,22 +213,43 @@ impl RegionSet {
         alt: &str,
         mode: OverlapMode,
     ) -> bool {
+        self.record_passes_with_info(chrom, pos, refa, alt, "", mode)
+    }
+
+    pub fn record_passes_with_info(
+        &self,
+        chrom: &str,
+        pos: u32,
+        refa: &str,
+        alt: &str,
+        info: &str,
+        mode: OverlapMode,
+    ) -> bool {
         if mode == 0 {
             return self.contains(chrom, pos);
         }
-        let span = if mode == 2 {
-            let max_alt = alt
+        let ref_end = pos.saturating_add(refa.len().max(1) as u32 - 1);
+        let end = info
+            .split(';')
+            .find_map(|field| field.strip_prefix("END=")?.parse::<u32>().ok())
+            .unwrap_or(ref_end)
+            .max(ref_end);
+        let start = if mode == 2 {
+            let shared_prefix = alt
                 .split(',')
-                .filter(|a| !a.starts_with('<'))
-                .map(str::len)
-                .max()
-                .unwrap_or(refa.len());
-            refa.len().max(max_alt)
+                .map(|allele| {
+                    refa.bytes()
+                        .zip(allele.bytes())
+                        .take_while(|(r, a)| r == a)
+                        .count()
+                })
+                .min()
+                .unwrap_or(0);
+            pos.saturating_add(shared_prefix as u32)
         } else {
-            refa.len()
+            pos
         };
-        let end = pos + (span.max(1) as u32) - 1;
-        self.overlaps_range(chrom, pos, end)
+        self.overlaps_range(chrom, start, end)
     }
 
     pub fn line_passes(&self, line: &str) -> bool {
@@ -257,17 +278,8 @@ impl RegionSet {
         let (Some(refa), Some(alt)) = (cols.next(), cols.next()) else {
             return self.contains(chr, pos);
         };
-        if mode == 1 {
-            let _qual = cols.next();
-            let _filter = cols.next();
-            let end = cols.next().and_then(|info| {
-                info.split(';')
-                    .find_map(|field| field.strip_prefix("END=")?.parse::<u32>().ok())
-            });
-            let ref_end = pos.saturating_add(refa.len().max(1) as u32 - 1);
-            return self.overlaps_range(chr, pos, end.unwrap_or(ref_end).max(ref_end));
-        }
-        self.record_passes(chr, pos, refa, alt, mode)
+        let info = cols.nth(2).unwrap_or("");
+        self.record_passes_with_info(chr, pos, refa, alt, info, mode)
     }
 
     /// Stream records overlapping the set through `cb`, reading only the

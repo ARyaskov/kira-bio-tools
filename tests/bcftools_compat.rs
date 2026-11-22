@@ -796,3 +796,40 @@ fn kbi_preserves_every_record_at_a_shared_position() {
         ["2"]
     );
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn query_matches_region_overlap_modes_on_indexed_and_plain_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlap.vcf");
+    vcf(
+        &path,
+        &["1"],
+        "1\t20\tdel\tATC\tA\t.\tPASS\t.\n1\t21\tsnp\tT\tG\t.\tPASS\t.\n1\t40\tins\tA\tAT\t.\tPASS\t.\n",
+    );
+    let indexed = packed(&path);
+    for (mode, region, ids) in [
+        ("0", "1:21", &["snp"][..]),
+        ("1", "1:21", &["del", "snp"][..]),
+        ("2", "1:20", &[][..]),
+        ("2", "1:21", &["del", "snp"][..]),
+        ("2", "1:40", &[][..]),
+        ("2", "1:40-41", &["ins"][..]),
+    ] {
+        let mut args = [
+            "query",
+            "-r",
+            region,
+            "--regions-overlap",
+            mode,
+            "-f",
+            "%ID\\n",
+            indexed.to_str().unwrap(),
+        ];
+        let expected = data(&run(&tool("bcftools"), &args).stdout);
+        assert_eq!(expected, ids, "{mode} {region}");
+        assert_eq!(data(&run(&kira(), &args).stdout), expected);
+        args[7] = path.to_str().unwrap();
+        assert_eq!(data(&run(&kira(), &args).stdout), expected);
+    }
+}

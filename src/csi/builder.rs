@@ -277,7 +277,7 @@ pub fn vcf_line_interval(line: &str) -> Option<(&str, u64, u64)> {
         for kv in info.split(';') {
             if let Some(v) = kv.strip_prefix("END=") {
                 if let Ok(e) = v.parse::<u64>() {
-                    end0 = e;
+                    end0 = end0.max(e);
                 }
                 break;
             }

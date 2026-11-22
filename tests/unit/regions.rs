@@ -42,7 +42,9 @@ fn overlap_modes_on_lines() {
     let ins = "1\t100\t.\tA\tACGTACGTAC\t.\t.\t.";
     assert!(!r.line_passes_mode(ins, 0));
     assert!(!r.line_passes_mode(ins, 1));
-    assert!(r.line_passes_mode(ins, 2));
+    assert!(!r.line_passes_mode(ins, 2));
+    let across_insertion = RegionSet::from_cli("1:100-101").unwrap();
+    assert!(across_insertion.line_passes_mode(ins, 2));
     let sym = "1\t100\t.\tA\t<DEL>\t.\t.\t.";
     assert!(!r.line_passes_mode(sym, 2));
     assert!(!r.line_passes("garbage"));

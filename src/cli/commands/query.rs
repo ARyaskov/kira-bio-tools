@@ -64,7 +64,14 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
 
     let mut handle = |rec: &crate::vcf::VcfRecord| -> Result<()> {
         if let Some(tf) = &target_filter
-            && !tf.record_passes(&rec.chrom, rec.pos, &rec.ref_allele, &rec.alt, 0)
+            && !tf.record_passes_with_info(
+                &rec.chrom,
+                rec.pos,
+                &rec.ref_allele,
+                &rec.alt,
+                &rec.info,
+                cfg.targets_overlap,
+            )
         {
             return Ok(());
         }
@@ -102,7 +109,7 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
         && find_index_for(&cfg.input).is_some();
     if use_index {
         let rf = region_filter.as_ref().unwrap();
-        rf.stream_with_index(&cfg.input, 1, |line| {
+        rf.stream_with_index(&cfg.input, cfg.regions_overlap, |line| {
             if let Some(rec) = crate::vcf::parse_vcf_line(line) {
                 handle(&rec)?;
             }
@@ -111,7 +118,14 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
     } else {
         while let Some(rec) = reader.next_record()? {
             if let Some(rf) = &region_filter
-                && !rf.record_passes(&rec.chrom, rec.pos, &rec.ref_allele, &rec.alt, 1)
+                && !rf.record_passes_with_info(
+                    &rec.chrom,
+                    rec.pos,
+                    &rec.ref_allele,
+                    &rec.alt,
+                    &rec.info,
+                    cfg.regions_overlap,
+                )
             {
                 continue;
             }
@@ -339,6 +353,7 @@ struct QueryConfig {
     regions_overlap: u8,
     targets: Option<String>,
     targets_file: Option<String>,
+    targets_overlap: u8,
     output: Option<String>,
     no_nas: Option<String>,
     exclude_uncalled: bool,
@@ -396,9 +411,19 @@ fn parse_query_args(args: &[String]) -> Result<QueryConfig> {
                 i += 1;
                 cfg.targets_file = args.get(i).cloned();
             }
-            "--regions-overlap" => {
+            option @ ("--regions-overlap" | "--targets-overlap") => {
                 i += 1;
-                cfg.regions_overlap = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                let mode = match args.get(i).map(String::as_str) {
+                    Some("0" | "pos") => 0,
+                    Some("1" | "record") => 1,
+                    Some("2" | "variant") => 2,
+                    _ => anyhow::bail!("query: invalid value for {option}"),
+                };
+                if option == "--regions-overlap" {
+                    cfg.regions_overlap = mode;
+                } else {
+                    cfg.targets_overlap = mode;
+                }
             }
             "-o" | "--output" => {
                 i += 1;
