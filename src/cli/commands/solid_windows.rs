@@ -21,7 +21,7 @@
 //!   therefore also written to the window of their *leftmost* mate, keeping a
 //!   template's records together for the dedup pass.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -40,14 +40,16 @@ use noodles_sam::{self as sam, Header};
 /// Identifies one reference window: `(reference id, window index)`.
 pub type WindowId = (usize, u32);
 
+const MAX_OPEN_SPILL_WRITERS: usize = 128;
+
 /// Writes alignment records into per-window temporary BAMs. Writers are opened
 /// lazily, so only windows that receive reads get a file.
 pub struct WindowSpiller {
     dir: PathBuf,
     window_len: u32,
     mode: SpillMode,
-    writers: BTreeMap<WindowId, BamFileWriter>,
-    order: VecDeque<WindowId>,
+    writers: BTreeMap<WindowId, OpenWindow>,
+    write_order: u64,
     contents: BTreeMap<WindowId, WindowContents>,
     unplaced_count: u64,
 }
@@ -62,6 +64,11 @@ enum SpillMode {
 struct WindowContents {
     records: u64,
     has_coverage: bool,
+}
+
+struct OpenWindow {
+    writer: BamFileWriter,
+    last_write: u64,
 }
 
 /// `bam::io::Writer` wraps the sink in a BGZF writer, so the concrete type is
@@ -162,7 +169,7 @@ impl WindowSpiller {
             window_len,
             mode: SpillMode::Coverage { keep_mate_context },
             writers: BTreeMap::new(),
-            order: VecDeque::new(),
+            write_order: 0,
             contents: BTreeMap::new(),
             unplaced_count: 0,
         }
@@ -251,9 +258,13 @@ impl WindowSpiller {
         has_coverage: bool,
     ) -> Result<()> {
         if !self.writers.contains_key(&id) {
-            if self.writers.len() >= 16 {
-                let old = self.order.pop_front().unwrap();
-                finish_writer(self.writers.remove(&old).unwrap())?;
+            if self.writers.len() >= MAX_OPEN_SPILL_WRITERS {
+                let (&old, _) = self
+                    .writers
+                    .iter()
+                    .min_by_key(|(_, window)| window.last_write)
+                    .unwrap();
+                finish_writer(self.writers.remove(&old).unwrap().writer)?;
             }
             let path = window_path(&self.dir, id);
             let existing = self.contents.contains_key(&id);
@@ -283,15 +294,21 @@ impl WindowSpiller {
             if !existing {
                 writer.write_header(header).context("write spill header")?;
             }
-            self.writers.insert(id, writer);
+            self.writers.insert(
+                id,
+                OpenWindow {
+                    writer,
+                    last_write: 0,
+                },
+            );
         }
-        if let Some(i) = self.order.iter().position(|old| *old == id) {
-            self.order.remove(i);
-        }
-        self.order.push_back(id);
-        self.writers
+        let open = self
+            .writers
             .get_mut(&id)
-            .expect("writer just inserted")
+            .expect("window has an open writer");
+        open.last_write = self.write_order;
+        self.write_order += 1;
+        open.writer
             .write_alignment_record(header, rec as &dyn sam::alignment::Record)
             .context("write window record")?;
         let window = self.contents.entry(id).or_default();
@@ -315,7 +332,7 @@ impl WindowSpiller {
 
     fn finish_windows(mut self, only_covered: bool) -> Result<Vec<SpilledWindow>> {
         for (_, w) in std::mem::take(&mut self.writers) {
-            finish_writer(w)?;
+            finish_writer(w.writer)?;
         }
         let dir = self.dir.clone();
         let window_len = self.window_len;
@@ -585,22 +602,40 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_chromosome_windows_keep_their_writers_open() {
+        let h = header();
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::with_start_positions(dir.path().to_path_buf(), 10);
+        for pass in 0..2 {
+            for i in 0..65 {
+                spiller.push(&h, &rec(i * 10 + pass, 1, None)).unwrap();
+            }
+            assert_eq!(spiller.writers.len(), 65);
+        }
+        for window in spiller.finish().unwrap() {
+            let (_, records) = window.load().unwrap();
+            assert_eq!(records.len(), 2);
+        }
+    }
+
+    #[test]
     fn evicted_windows_reopen_without_losing_or_duplicating_records() {
         let h = header();
         let dir = tempfile::tempdir().unwrap();
-        let mut spiller = WindowSpiller::new(dir.path().to_path_buf(), 10);
+        let mut spiller = WindowSpiller::new(dir.path().to_path_buf(), 4);
+        let count = MAX_OPEN_SPILL_WRITERS + 2;
         for pass in 0..2 {
-            for i in 0..40 {
-                spiller.push(&h, &rec(i * 20 + pass, 1, None)).unwrap();
-                assert!(spiller.writers.len() <= 16);
+            for i in 0..count {
+                spiller.push(&h, &rec(i * 4 + pass, 1, None)).unwrap();
+                assert!(spiller.writers.len() <= MAX_OPEN_SPILL_WRITERS);
             }
         }
         let windows = spiller.finish().unwrap();
-        assert_eq!(windows.len(), 40);
+        assert_eq!(windows.len(), count);
         for window in windows {
             let (_, records) = window.load().unwrap();
             assert_eq!(records.len(), 2);
-            let start = window.id.1 as usize * 10;
+            let start = window.id.1 as usize * 4;
             assert_eq!(
                 usize::from(records[0].alignment_start().unwrap()) - 1,
                 start
