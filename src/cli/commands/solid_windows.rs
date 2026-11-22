@@ -30,6 +30,11 @@ use anyhow::{Context, Result};
 use noodles_bam as bam;
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam::alignment::io::Write as _;
+use noodles_sam::alignment::record::{
+    cigar::{Op, op::Kind},
+    data::field::Tag,
+};
+use noodles_sam::alignment::record_buf::data::field::Value;
 use noodles_sam::{self as sam, Header};
 
 /// Identifies one reference window: `(reference id, window index)`.
@@ -40,11 +45,17 @@ pub type WindowId = (usize, u32);
 pub struct WindowSpiller {
     dir: PathBuf,
     window_len: u32,
-    keep_mate_context: bool,
+    mode: SpillMode,
     writers: BTreeMap<WindowId, BamFileWriter>,
     order: VecDeque<WindowId>,
     contents: BTreeMap<WindowId, WindowContents>,
     unplaced_count: u64,
+}
+
+enum SpillMode {
+    Coverage { keep_mate_context: bool },
+    DuplicateAnchors,
+    StartPositions,
 }
 
 #[derive(Default)]
@@ -70,6 +81,72 @@ fn finish_writer(writer: BamFileWriter) -> Result<()> {
     Ok(())
 }
 
+fn unclipped_end<E>(
+    start: i32,
+    reverse: bool,
+    cigar: impl Iterator<Item = std::result::Result<Op, E>>,
+) -> std::result::Result<i32, E> {
+    let mut reference_span = 0;
+    let mut trailing = 0;
+    let mut leading = 0;
+    let mut leading_clips = true;
+    for op in cigar {
+        let op = op?;
+        let len = op.len() as i32;
+        if matches!(op.kind(), Kind::SoftClip | Kind::HardClip) {
+            if leading_clips {
+                leading += len;
+            }
+            trailing += len;
+        } else {
+            leading_clips = false;
+            trailing = 0;
+            if op.kind().consumes_reference() {
+                reference_span += len;
+            }
+        }
+    }
+    Ok(if reverse {
+        start + reference_span - 1 + trailing
+    } else {
+        start - leading
+    })
+}
+
+fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32) {
+    let flags = rec.flags();
+    let own_end = unclipped_end(
+        (start + 1) as i32,
+        flags.is_reverse_complemented(),
+        rec.cigar()
+            .as_ref()
+            .iter()
+            .copied()
+            .map(Ok::<_, std::convert::Infallible>),
+    )
+    .unwrap();
+    let own = (ref_id, own_end);
+    if flags.is_segmented()
+        && !flags.is_mate_unmapped()
+        && let (Some(mate_ref_id), Some(mate_start)) =
+            (rec.mate_reference_sequence_id(), rec.mate_alignment_start())
+    {
+        let mate_start = usize::from(mate_start) as i32;
+        let mate_end = match rec.data().get(&Tag::MATE_CIGAR) {
+            Some(Value::String(mc)) if !mc.is_empty() => unclipped_end(
+                mate_start,
+                flags.is_mate_reverse_complemented(),
+                sam::record::Cigar::new(mc.as_ref()).iter(),
+            )
+            .unwrap_or(mate_start),
+            _ => mate_start,
+        };
+        own.min((mate_ref_id, mate_end))
+    } else {
+        own
+    }
+}
+
 impl WindowSpiller {
     pub fn new(dir: PathBuf, window_len: u32) -> Self {
         Self::with_mate_context(dir, window_len, true)
@@ -83,7 +160,7 @@ impl WindowSpiller {
         Self {
             dir,
             window_len,
-            keep_mate_context,
+            mode: SpillMode::Coverage { keep_mate_context },
             writers: BTreeMap::new(),
             order: VecDeque::new(),
             contents: BTreeMap::new(),
@@ -91,39 +168,49 @@ impl WindowSpiller {
         }
     }
 
-    /// Reference span of a record as `(ref_id, start, end)`, 0-based half-open.
-    /// `None` for records with no placement.
-    fn span(rec: &RecordBuf) -> Option<(usize, usize, usize)> {
-        use noodles_sam::alignment::record::cigar::op::Kind;
-        let ref_id = rec.reference_sequence_id()?;
-        let start = usize::from(rec.alignment_start()?) - 1;
-        let span: usize = rec
-            .cigar()
-            .as_ref()
-            .iter()
-            .filter(|op| {
-                matches!(
-                    op.kind(),
-                    Kind::Match
-                        | Kind::Deletion
-                        | Kind::Skip
-                        | Kind::SequenceMatch
-                        | Kind::SequenceMismatch
-                )
-            })
-            .map(|op| op.len())
-            .sum();
-        Some((ref_id, start, start + span.max(1)))
+    pub(super) fn with_duplicate_anchors(dir: PathBuf, window_len: u32) -> Self {
+        Self {
+            mode: SpillMode::DuplicateAnchors,
+            ..Self::with_mate_context(dir, window_len, false)
+        }
+    }
+
+    pub(super) fn with_start_positions(dir: PathBuf, window_len: u32) -> Self {
+        Self {
+            mode: SpillMode::StartPositions,
+            ..Self::with_mate_context(dir, window_len, false)
+        }
     }
 
     /// Spill one record into every window that needs it.
     pub fn push(&mut self, header: &Header, rec: &RecordBuf) -> Result<()> {
-        let Some((ref_id, start, mut end)) = Self::span(rec) else {
+        let (Some(ref_id), Some(start)) = (rec.reference_sequence_id(), rec.alignment_start())
+        else {
             self.unplaced_count += 1;
             return Ok(());
         };
 
+        let start = usize::from(start) - 1;
         let wlen = self.window_len as usize;
+        let keep_mate_context = match self.mode {
+            SpillMode::Coverage { keep_mate_context } => keep_mate_context,
+            SpillMode::DuplicateAnchors => {
+                let (ref_id, pos) = duplicate_anchor(rec, ref_id, start);
+                let window = pos.saturating_sub(1).max(0) as usize / wlen;
+                return self.write_to_window(header, rec, (ref_id, window as u32), true);
+            }
+            SpillMode::StartPositions => {
+                return self.write_to_window(header, rec, (ref_id, (start / wlen) as u32), true);
+            }
+        };
+        let span = rec
+            .cigar()
+            .as_ref()
+            .iter()
+            .filter(|op| op.kind().consumes_reference())
+            .map(|op| op.len())
+            .sum::<usize>();
+        let mut end = start + span.max(1);
         let first_covered = start / wlen;
         let last_covered = (end - 1) / wlen;
         // `end` is exclusive, so a record ending exactly on a boundary does not
@@ -132,7 +219,7 @@ impl WindowSpiller {
         // Keep both mates of a template together so the dedup pass ranks them
         // against the same population.
         let mut template = start;
-        if self.keep_mate_context
+        if keep_mate_context
             && rec.mate_reference_sequence_id() == Some(ref_id)
             && let Some(mp) = rec.mate_alignment_start()
         {
@@ -146,55 +233,70 @@ impl WindowSpiller {
         let lo = first_covered.min(template_window);
         let hi = (end - 1) / wlen;
         for w in lo..=hi {
-            let id = (ref_id, w as u32);
-            if !self.writers.contains_key(&id) {
-                if self.writers.len() >= 16 {
-                    let old = self.order.pop_front().unwrap();
-                    finish_writer(self.writers.remove(&old).unwrap())?;
-                }
-                let path = window_path(&self.dir, id);
-                let existing = self.contents.contains_key(&id);
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .truncate(!existing)
-                    .read(true)
-                    .write(true)
-                    .open(&path)?;
-                if existing {
-                    let len = file.metadata()?.len();
-                    let mut eof = [0; 28];
-                    file.seek(SeekFrom::End(-28))?;
-                    file.read_exact(&mut eof)?;
-                    if eof
-                        != [
-                            31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0,
-                        ]
-                    {
-                        anyhow::bail!("window spill has no BGZF terminator");
-                    }
-                    file.set_len(len - 28)?;
-                    file.seek(SeekFrom::End(0))?;
-                }
-                let mut writer = bam::io::Writer::new(BufWriter::with_capacity(1 << 16, file));
-                if !existing {
-                    writer.write_header(header).context("write spill header")?;
-                }
-                self.writers.insert(id, writer);
-            }
-            if let Some(i) = self.order.iter().position(|old| *old == id) {
-                self.order.remove(i);
-            }
-            self.order.push_back(id);
-            self.writers
-                .get_mut(&id)
-                .expect("writer just inserted")
-                .write_alignment_record(header, rec as &dyn sam::alignment::Record)
-                .context("write window record")?;
-            let window = self.contents.entry(id).or_default();
-            window.records += 1;
-            window.has_coverage |= (first_covered..=last_covered).contains(&w);
+            self.write_to_window(
+                header,
+                rec,
+                (ref_id, w as u32),
+                (first_covered..=last_covered).contains(&w),
+            )?;
         }
+        Ok(())
+    }
+
+    fn write_to_window(
+        &mut self,
+        header: &Header,
+        rec: &RecordBuf,
+        id: WindowId,
+        has_coverage: bool,
+    ) -> Result<()> {
+        if !self.writers.contains_key(&id) {
+            if self.writers.len() >= 16 {
+                let old = self.order.pop_front().unwrap();
+                finish_writer(self.writers.remove(&old).unwrap())?;
+            }
+            let path = window_path(&self.dir, id);
+            let existing = self.contents.contains_key(&id);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(!existing)
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            if existing {
+                let len = file.metadata()?.len();
+                let mut eof = [0; 28];
+                file.seek(SeekFrom::End(-28))?;
+                file.read_exact(&mut eof)?;
+                if eof
+                    != [
+                        31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0,
+                    ]
+                {
+                    anyhow::bail!("window spill has no BGZF terminator");
+                }
+                file.set_len(len - 28)?;
+                file.seek(SeekFrom::End(0))?;
+            }
+            let mut writer = bam::io::Writer::new(BufWriter::with_capacity(1 << 16, file));
+            if !existing {
+                writer.write_header(header).context("write spill header")?;
+            }
+            self.writers.insert(id, writer);
+        }
+        if let Some(i) = self.order.iter().position(|old| *old == id) {
+            self.order.remove(i);
+        }
+        self.order.push_back(id);
+        self.writers
+            .get_mut(&id)
+            .expect("writer just inserted")
+            .write_alignment_record(header, rec as &dyn sam::alignment::Record)
+            .context("write window record")?;
+        let window = self.contents.entry(id).or_default();
+        window.records += 1;
+        window.has_coverage |= has_coverage;
         Ok(())
     }
 
@@ -338,6 +440,55 @@ mod tests {
     #[test]
     fn a_read_spanning_a_boundary_reaches_both_windows() {
         assert_eq!(windows_touched(100, &rec(90, 20, None)), [0, 1]);
+    }
+
+    #[test]
+    fn start_spill_stores_a_crossing_read_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::with_start_positions(dir.path().to_path_buf(), 100);
+        spiller.push(&header(), &rec(90, 20, None)).unwrap();
+        let windows = spiller.finish_covered().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!((windows[0].id, windows[0].records), ((0, 0), 1));
+    }
+
+    #[test]
+    fn duplicate_anchors_group_differently_clipped_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::with_duplicate_anchors(dir.path().to_path_buf(), 100);
+        let unclipped = rec(95, 30, None);
+        let mut clipped = rec(105, 20, None);
+        *clipped.cigar_mut() =
+            Cigar::from(vec![Op::new(Kind::SoftClip, 10), Op::new(Kind::Match, 20)]);
+        spiller.push(&header(), &unclipped).unwrap();
+        spiller.push(&header(), &clipped).unwrap();
+        let windows = spiller.finish_covered().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!((windows[0].id, windows[0].records), ((0, 0), 2));
+    }
+
+    #[test]
+    fn duplicate_anchors_use_mate_cigar_and_reference() {
+        use noodles_sam::alignment::record::Flags;
+
+        let mut forward = rec(400, 36, Some(75));
+        *forward.reference_sequence_id_mut() = Some(1);
+        *forward.flags_mut() = Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED;
+        forward
+            .data_mut()
+            .insert(Tag::MATE_CIGAR, Value::String("23M8D2H".into()));
+
+        let mut reverse = rec(75, 23, Some(400));
+        *reverse.mate_reference_sequence_id_mut() = Some(1);
+        *reverse.flags_mut() = Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED;
+        *reverse.cigar_mut() = Cigar::from(vec![
+            Op::new(Kind::Match, 23),
+            Op::new(Kind::Deletion, 8),
+            Op::new(Kind::HardClip, 2),
+        ]);
+
+        assert_eq!(duplicate_anchor(&forward, 1, 400), (0, 108));
+        assert_eq!(duplicate_anchor(&reverse, 0, 75), (0, 108));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::io::{BufWriter, Write};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use noodles_sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
 use noodles_sam::{self as sam, alignment::RecordBuf};
 
 use crate::bam::BamReader;
@@ -14,6 +15,8 @@ use crate::cli::commands::mpileup::{
     Fasta, WindowOutput, load_fasta, run_mpileup_from_bams_with_reference,
 };
 use crate::regions::RegionSet;
+
+use super::solid_windows::{SpilledWindow, WindowSpiller};
 
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::{Index, IndexConfig};
@@ -341,14 +344,9 @@ fn run_windowed(
     sample: &str,
     call_cfg: Option<&CallConfig>,
 ) -> Result<()> {
-    use super::solid_windows::{WindowSpiller, resolve_tmpdir};
+    use super::solid_windows::resolve_tmpdir;
 
-    let window_len = if args.mpileup_max_depth > 0 {
-        eprintln!("[KIRA_SOLID] finite depth limit: keeping each contig in one window");
-        u32::MAX
-    } else {
-        args.window_mb.saturating_mul(1_000_000).max(1_000_000)
-    };
+    let window_len = args.window_mb.saturating_mul(1_000_000).max(1_000_000);
     let tmp_root = resolve_tmpdir(args.window_tmpdir.as_deref(), &args.output);
     std::fs::create_dir_all(&tmp_root).context("create window scratch root")?;
     let scratch_guard = tempfile::Builder::new()
@@ -364,11 +362,16 @@ fn run_windowed(
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
-    let keep_mate_context = args.bam_markdup || args.mpileup_max_depth > 0;
+    let mark_before_pileup = args.bam_markdup && args.mpileup_max_depth > 0;
     let measure_lengths = nm_weight_enabled(args);
     let mut lengths = ReadLengths::default();
-    let mut spiller =
-        WindowSpiller::with_mate_context(scratch.clone(), window_len, keep_mate_context);
+    let mut spiller = if mark_before_pileup {
+        WindowSpiller::with_duplicate_anchors(scratch.clone(), window_len)
+    } else if args.mpileup_max_depth > 0 {
+        WindowSpiller::with_start_positions(scratch.clone(), window_len)
+    } else {
+        WindowSpiller::with_mate_context(scratch.clone(), window_len, args.bam_markdup)
+    };
     let mut batch_records: Vec<RecordBuf> = Vec::new();
     let mut total: u64 = 0;
     {
@@ -390,17 +393,32 @@ fn run_windowed(
                 if measure_lengths {
                     lengths_ref.observe(batch_buf);
                 }
-                for rec in batch_buf.iter() {
+                for rec in batch_buf.iter_mut() {
+                    if mark_before_pileup {
+                        let order = *total_ref;
+                        rec.data_mut()
+                            .insert(SPILL_ORDER_LOW, Value::from(order as u32));
+                        rec.data_mut()
+                            .insert(SPILL_ORDER_HIGH, Value::from((order >> 32) as u32));
+                    }
                     spiller_ref.push(hdr, rec)?;
+                    *total_ref += 1;
                 }
-                *total_ref += batch_buf.len() as u64;
                 Ok(())
             })
             .context("alignment")?;
     }
+    drop(batch_records);
     let unplaced = spiller.unplaced_records();
     let mean_read_len = lengths.mean();
     let windows = spiller.finish_covered().context("finish window spill")?;
+    let windows = if mark_before_pileup {
+        let ordered = scratch.join("coordinate");
+        std::fs::create_dir(&ordered).context("create coordinate spill directory")?;
+        mark_duplicates_and_rebucket(&header, &windows, ordered, window_len)?
+    } else {
+        windows
+    };
     eprintln!(
         "[KIRA_SOLID] aligned {total} records into {} window(s) ({unplaced} unplaced) in {:.1}s",
         windows.len(),
@@ -443,12 +461,40 @@ fn run_windowed(
     Ok(())
 }
 
+const SPILL_ORDER_LOW: Tag = Tag::new(b'z', b'l');
+const SPILL_ORDER_HIGH: Tag = Tag::new(b'z', b'h');
+
+fn mark_duplicates_and_rebucket(
+    header: &sam::Header,
+    windows: &[SpilledWindow],
+    directory: std::path::PathBuf,
+    window_len: u32,
+) -> Result<Vec<SpilledWindow>> {
+    let mut spiller = WindowSpiller::with_start_positions(directory, window_len);
+    for window in windows {
+        let (_, records) = window.load().context("load duplicate window")?;
+        let records =
+            super::solid_sort::sort_and_markdup(records, true).context("mark duplicates")?;
+        for record in &records {
+            spiller.push(header, record)?;
+        }
+        window.remove();
+    }
+    spiller.finish_covered().context("finish coordinate spill")
+}
+
+fn spill_order(record: &RecordBuf) -> u64 {
+    let data = record.data();
+    let part = |tag| data.get(&tag).and_then(Value::as_int).unwrap_or_default() as u64;
+    (part(SPILL_ORDER_HIGH) << 32) | part(SPILL_ORDER_LOW)
+}
+
 fn run_windowed_pileup<W: Write>(
     args: &SolidArgs,
     mp_args: &MpileupArgs,
     header: &sam::Header,
     sample: &str,
-    windows: &[super::solid_windows::SpilledWindow],
+    windows: &[SpilledWindow],
     mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
@@ -476,6 +522,41 @@ fn run_windowed_pileup<W: Write>(
             out,
         )
         .context("mpileup");
+    }
+
+    if args.mpileup_max_depth > 0 {
+        for (i, contig_windows) in windows.chunk_by(|a, b| a.id.0 == b.id.0).enumerate() {
+            let ref_id = contig_windows[0].id.0;
+            let name = ref_names
+                .get(ref_id)
+                .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
+            fasta.evict_except(name);
+            let mut reads = contig_windows.iter().map(|window| {
+                let (_, mut records) = window.load().context("load window")?;
+                if args.bam_markdup {
+                    records.sort_unstable_by_key(spill_order);
+                }
+                let sorted = super::solid_sort::sort_and_markdup(records, false).context("sort")?;
+                window.remove();
+                Ok(sorted
+                    .into_iter()
+                    .filter_map(|rb| build_live_from_cram(&rb, 0))
+                    .collect())
+            });
+            run_mpileup_from_bams_with_reference(
+                vec![make_bam(Vec::new())],
+                mp_args,
+                Some(&fasta),
+                mean_read_len,
+                Some(WindowOutput::Batches {
+                    reads: &mut reads,
+                    write_header: i == 0,
+                }),
+                out,
+            )
+            .context("mpileup")?;
+        }
+        return Ok(());
     }
 
     let mut previous_ref_id = None;
@@ -516,7 +597,7 @@ fn run_windowed_pileup<W: Write>(
             mp_args,
             Some(&fasta),
             mean_read_len,
-            Some(WindowOutput {
+            Some(WindowOutput::Region {
                 region: &region,
                 write_header: i == 0,
             }),

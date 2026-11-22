@@ -593,6 +593,7 @@ fn fold_overlap(live: &mut VecDeque<LiveRead>, lr: &mut LiveRead) {
     {
         let mate = live.iter_mut().rev().find(|m| {
             m.sample_idx == lr.sample_idx
+                && m.ref_id == lr.ref_id
                 && m.qname_hash == lr.qname_hash
                 && m.qname == lr.qname
                 && m.ref_start == lr.mate_pos
@@ -800,6 +801,12 @@ fn observe(
 pub trait ReadSource {
     /// Next read passing the flag and MAPQ filters, tagged with `sample_idx`.
     fn next_read(&mut self, opts: &EngineOpts, sample_idx: usize) -> Option<LiveRead>;
+}
+
+impl ReadSource for &mut dyn ReadSource {
+    fn next_read(&mut self, opts: &EngineOpts, sample_idx: usize) -> Option<LiveRead> {
+        (**self).next_read(opts, sample_idx)
+    }
 }
 
 /// Read-level filters (`mplp_func`): flags, MAPQ and the orphan rule.

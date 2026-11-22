@@ -1,6 +1,8 @@
 use crate::bam::bcf_layout::{self, LayoutCtx};
 use crate::bam::errmod::{Drand48, pack_base};
-use crate::bam::pileup::{EngineOpts, IndelEvent, SiteHook, strand_bias_phred};
+use crate::bam::pileup::{
+    EngineOpts, IndelEvent, ReadSource, SiteHook, run_engine, strand_bias_phred,
+};
 use crate::bam::pos_filter::InterestingMap;
 use crate::bam::reader::BaqSession;
 use crate::bam::samples::{SampleMap, SampleOpts};
@@ -306,6 +308,7 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
                 Some(&one),
                 targets.as_ref(),
                 !header_written,
+                None,
                 timing,
                 &mut out,
             )?;
@@ -361,6 +364,7 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
         regions.as_ref(),
         None,
         true,
+        None,
         timing,
         &mut out,
     )?;
@@ -995,9 +999,37 @@ pub fn run_mpileup_from_bams<W: Write>(
     Ok(())
 }
 
-pub(super) struct WindowOutput<'a> {
-    pub(super) region: &'a RegionSet,
-    pub(super) write_header: bool,
+pub(super) enum WindowOutput<'a> {
+    Region {
+        region: &'a RegionSet,
+        write_header: bool,
+    },
+    Batches {
+        reads: &'a mut dyn Iterator<Item = Result<Vec<LiveRead>>>,
+        write_header: bool,
+    },
+}
+
+struct BatchedReads<F> {
+    load: F,
+    current: std::vec::IntoIter<LiveRead>,
+    error: Option<anyhow::Error>,
+}
+
+impl<F: FnMut() -> Option<Result<Vec<LiveRead>>>> ReadSource for BatchedReads<F> {
+    fn next_read(&mut self, opts: &EngineOpts, sample_idx: usize) -> Option<LiveRead> {
+        while self.error.is_none() {
+            if let Some(read) = self.current.next_read(opts, sample_idx) {
+                return Some(read);
+            }
+            self.current = Vec::new().into_iter();
+            match (self.load)()? {
+                Ok(reads) => self.current = reads.into_iter(),
+                Err(error) => self.error = Some(error),
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
@@ -1083,7 +1115,51 @@ pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
         timing,
         mean_read_len,
     );
-    run_prepared(
+    let (region, write_header, batches) = match window {
+        Some(WindowOutput::Region {
+            region,
+            write_header,
+        }) => (Some(region), write_header, None),
+        Some(WindowOutput::Batches {
+            reads,
+            write_header,
+        }) => (None, write_header, Some(reads)),
+        None => (None, true, None),
+    };
+    let mut batch_source = batches.map(|reads| {
+        let mut bam = BamReader::from_parts(
+            Vec::new(),
+            bams[0].header.clone(),
+            Vec::new(),
+            bams[0].ref_names.clone(),
+        );
+        BatchedReads {
+            load: move || {
+                reads.next().map(|batch| {
+                    bam.records_buf = batch?;
+                    if let (Some(fasta), Some(first)) = (fasta, bam.records_buf.first()) {
+                        let contig = &bam.ref_names[first.ref_id];
+                        if fasta.try_contig(contig)?.is_none() {
+                            bail!("reference contig {contig} is missing");
+                        }
+                    }
+                    prepare_bams(
+                        std::slice::from_mut(&mut bam),
+                        args,
+                        &flag_filters,
+                        baq_off,
+                        fasta,
+                        timing,
+                        mean_read_len,
+                    );
+                    Ok(std::mem::take(&mut bam.records_buf))
+                })
+            },
+            current: Vec::new().into_iter(),
+            error: None,
+        }
+    });
+    let result = run_prepared(
         bams,
         args,
         combined_filter,
@@ -1095,12 +1171,19 @@ pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
         min_ireads,
         gap_frac,
         &samples,
-        window.as_ref().map(|w| w.region),
+        region,
         None,
-        window.is_none_or(|w| w.write_header),
+        write_header,
+        batch_source
+            .as_mut()
+            .map(|source| source as &mut dyn ReadSource),
         timing,
         out,
-    )
+    );
+    if let Some(error) = batch_source.and_then(|source| source.error) {
+        return Err(error);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1119,6 +1202,7 @@ fn run_prepared<W: Write>(
     regions: Option<&RegionSet>,
     targets: Option<&RegionSet>,
     write_header: bool,
+    read_source: Option<&mut dyn ReadSource>,
     timing: bool,
     out: &mut W,
 ) -> Result<()> {
@@ -1170,7 +1254,8 @@ fn run_prepared<W: Write>(
     // Lazy per-site BAQ makes the bcftools layout order-dependent, so it
     // always runs sequentially.
     let engine = engine_opts(args, min_mq, min_bq, skip_indels);
-    let parallel_eligible = n_chunks > 1
+    let parallel_eligible = read_source.is_none()
+        && n_chunks > 1
         && gvcf_blocker.is_none()
         && !args.bcftools_layout()
         && engine.max_depth.is_none();
@@ -1250,6 +1335,7 @@ fn run_prepared<W: Write>(
         };
         run_sequential(
             bams,
+            read_source,
             &ctx,
             min_mq,
             min_bq,
@@ -1555,7 +1641,8 @@ impl EmitCtx<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_sequential<W: Write>(
-    mut bams: Vec<BamReader>,
+    bams: Vec<BamReader>,
+    read_source: Option<&mut dyn ReadSource>,
     ctx: &EmitCtx,
     min_mq: u8,
     min_bq: u8,
@@ -1565,33 +1652,22 @@ fn run_sequential<W: Write>(
     gvcf_blocker: &mut Option<GvcfBlocker>,
     out: &mut W,
 ) -> Result<()> {
-    let records_per_sample: Vec<Vec<LiveRead>> = bams
-        .iter_mut()
-        .enumerate()
-        .map(|(i, b)| {
-            let mut v = std::mem::take(&mut b.records_buf);
-            for lr in v.iter_mut() {
-                lr.sample_idx = i;
-            }
-            v
-        })
-        .collect();
     let mut err: Option<anyhow::Error> = None;
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let eo = engine_opts(ctx.args, min_mq, min_bq, skip_indels);
-    mpileup_engine_from_records_opts(
-        records_per_sample,
-        &eo,
-        pos_filter,
-        hook,
-        &mut |site, overlapping| {
-            if err.is_none()
-                && let Err(e) = write_site(site, overlapping, ctx, gvcf_blocker, &mut buf, out)
-            {
-                err = Some(e);
-            }
-        },
-    )?;
+    let mut emit = |site: &PileupSite, overlapping: &[LiveRead]| {
+        if err.is_none()
+            && let Err(e) = write_site(site, overlapping, ctx, gvcf_blocker, &mut buf, out)
+        {
+            err = Some(e);
+        }
+    };
+    if let Some(source) = read_source {
+        run_engine(vec![source], &eo, pos_filter, hook, &mut emit)?;
+    } else {
+        let records = bams.into_iter().map(|b| b.records_buf).collect();
+        mpileup_engine_from_records_opts(records, &eo, pos_filter, hook, &mut emit)?;
+    }
     match err {
         Some(e) => Err(e),
         None => Ok(()),
