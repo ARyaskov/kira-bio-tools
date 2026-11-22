@@ -80,6 +80,10 @@ fn make_fixture(dir: &std::path::Path) -> (std::path::PathBuf, Vec<std::path::Pa
             r2.remove(70);
             r2.push(b'A');
         }
+        if i % 11 == 0 {
+            r1[45] = b'R';
+            r2[47] = b'Y';
+        }
         // Vary the qualities so an encoding mistake cannot hide behind a constant.
         let q1: String = (0..r1.len())
             .map(|j| (b'#' + ((j + i) % 40) as u8) as char)
@@ -212,6 +216,11 @@ fn streaming_records_match_the_sam_text_path() {
         supplementary > 0,
         "fixture produced no supplementary records, hard-clipping is untested"
     );
+    for reverse in [false, true] {
+        assert!(via_text.iter().any(|r| {
+            r.flags().is_reverse_complemented() == reverse && r.sequence().as_ref().contains(&b'R')
+        }));
+    }
 
     for (i, (t, r)) in via_text.iter().zip(via_records.iter()).enumerate() {
         assert_eq!(t.name(), r.name(), "record {i}: name");
@@ -266,6 +275,39 @@ fn streaming_records_match_the_sam_text_path() {
             describe(r)
         );
     }
+}
+
+#[test]
+fn unmapped_records_preserve_iupac_sequence() {
+    use kira_ls_aligner::io::SamFormatter;
+    use kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch;
+    use kira_ls_aligner::types::ReadRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ref.fa");
+    std::fs::write(&path, b">chrT\nACGT\n").unwrap();
+    let formatter = SamFormatter::new(read_reference(&path).unwrap().into());
+    let mut read = ReadRecord::new_unpaired("iupac".to_string(), b"NNNN".to_vec(), None);
+    read.original_seq = Some(b"RYKN".to_vec());
+    let mut sam = Vec::new();
+    formatter.append_unmapped(&mut sam, &read);
+    let sam_seq = sam.split(|&b| b == b'\t').nth(9).unwrap();
+    assert_eq!(sam_seq, b"RYKN");
+
+    let mut records = Vec::new();
+    append_batch(
+        ScoredBatch {
+            reads: vec![read],
+            alignments: vec![Vec::new()],
+            xa_has_alt: vec![false],
+            unmapped_mate_info: vec![None],
+            stats: Default::default(),
+        },
+        1,
+        &mut records,
+    );
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sequence().as_ref(), sam_seq);
 }
 
 /// The bridge deliberately drops tags nothing downstream reads, but `NM` feeds

@@ -42,10 +42,23 @@ fn phred_from_ascii(c: u8) -> u8 {
 #[inline]
 fn complement(b: u8) -> u8 {
     match b {
-        b'A' | b'a' => b'T',
-        b'C' | b'c' => b'G',
-        b'G' | b'g' => b'C',
-        b'T' | b't' => b'A',
+        b'A' => b'T',
+        b'a' => b't',
+        b'C' => b'G',
+        b'c' => b'g',
+        b'G' => b'C',
+        b'g' => b'c',
+        b'T' | b'U' => b'A',
+        b't' | b'u' => b'a',
+        b'R' => b'Y',
+        b'Y' => b'R',
+        b'S' | b'W' => b,
+        b'K' => b'M',
+        b'M' => b'K',
+        b'B' => b'V',
+        b'D' => b'H',
+        b'H' => b'D',
+        b'V' => b'B',
         _ => b'N',
     }
 }
@@ -169,9 +182,13 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Option<RecordBuf> {
     // SAM stores the sequence as it aligns to the forward strand; the clip
     // range indexes that oriented sequence, so it is applied after flipping.
     let seq: Vec<u8> = if aln.is_rev {
-        read.seq.iter().rev().map(|&b| complement(b)).collect()
+        read.sequence_for_output()
+            .iter()
+            .rev()
+            .map(|&b| complement(b))
+            .collect()
     } else {
-        read.seq.clone()
+        read.sequence_for_output().to_vec()
     };
     let seq = seq[keep_start..keep_end].to_vec();
     // FASTQ carries Phred+33 ASCII; `RecordBuf` stores raw Phred values. Passing
@@ -243,7 +260,7 @@ fn unmapped_record(read: &ReadRecord, mate: Option<&MateInfo>) -> RecordBuf {
     let mut builder = RecordBuf::builder()
         .set_name(read.id.as_bytes())
         .set_flags(Flags::from(unmapped_flags(mate)))
-        .set_sequence(Sequence::from(read.seq.clone()))
+        .set_sequence(Sequence::from(read.sequence_for_output().to_vec()))
         .set_quality_scores(QualityScores::from(
             read.qual
                 .as_ref()
