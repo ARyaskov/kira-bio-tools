@@ -1024,6 +1024,24 @@ pub fn run_mpileup_from_bams<W: Write>(
     for bam in bams.iter().skip(1) {
         validate_reference_dictionary(&bams[0].header, &bam.header)?;
     }
+    if let Some(fasta) = &fasta {
+        for bam in &bams {
+            let mut last_ref_id = None;
+            for read in &bam.records_buf {
+                if last_ref_id == Some(read.ref_id) {
+                    continue;
+                }
+                let contig = bam
+                    .ref_names
+                    .get(read.ref_id)
+                    .with_context(|| format!("unknown reference sequence ID {}", read.ref_id))?;
+                if fasta.try_contig(contig)?.is_none() {
+                    bail!("reference contig {contig} is missing");
+                }
+                last_ref_id = Some(read.ref_id);
+            }
+        }
+    }
     let combined_filter = prepare_bams(
         &mut bams,
         args,

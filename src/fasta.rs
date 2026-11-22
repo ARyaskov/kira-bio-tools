@@ -21,12 +21,13 @@ struct Contig {
     line_width: u64,
 }
 
+type CachedSequence = std::result::Result<Box<[u8]>, String>;
+
 pub struct IndexedFasta {
     path: PathBuf,
     contigs: Vec<Contig>,
     by_name: FxHashMap<String, usize>,
-    /// Uppercase sequence per contig; `None` once loading failed.
-    seqs: Vec<OnceLock<Option<Box<[u8]>>>>,
+    seqs: Vec<OnceLock<CachedSequence>>,
 }
 
 fn fai_path(path: &Path) -> PathBuf {
@@ -258,12 +259,12 @@ impl IndexedFasta {
             .enumerate()
             .map(|(i, c)| (c.name.clone(), i))
             .collect();
-        let mut seqs: Vec<OnceLock<Option<Box<[u8]>>>> =
+        let mut seqs: Vec<OnceLock<CachedSequence>> =
             (0..contigs.len()).map(|_| OnceLock::new()).collect();
         if let Some(pre) = preload {
             for (lock, seq) in seqs.iter_mut().zip(pre) {
                 if let Some(s) = seq {
-                    let _ = lock.set(Some(s));
+                    let _ = lock.set(Ok(s));
                 }
             }
         }
@@ -310,15 +311,28 @@ impl IndexedFasta {
     /// Whole contig, uppercase, loaded on first use.
     pub fn contig(&self, chr: &str) -> Option<&[u8]> {
         let i = *self.by_name.get(chr)?;
-        self.seqs[i]
-            .get_or_init(|| match self.read_contig(i) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("[fasta] {}: {e:#}", self.contigs[i].name);
-                    None
-                }
-            })
-            .as_deref()
+        self.cached_contig(i).as_ref().ok().map(Box::as_ref)
+    }
+
+    pub fn try_contig(&self, chr: &str) -> Result<Option<&[u8]>> {
+        let Some(&i) = self.by_name.get(chr) else {
+            return Ok(None);
+        };
+        self.cached_contig(i)
+            .as_ref()
+            .map(|seq| Some(seq.as_ref()))
+            .map_err(|reason| anyhow::anyhow!("{reason}"))
+    }
+
+    fn cached_contig(&self, i: usize) -> &CachedSequence {
+        self.seqs[i].get_or_init(|| match self.read_contig(i) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let reason = format!("{}: {}: {e:#}", self.path.display(), self.contigs[i].name);
+                eprintln!("[fasta] {reason}");
+                Err(reason)
+            }
+        })
     }
 
     pub fn base(&self, chr: &str, pos1: u32) -> Option<u8> {
@@ -345,8 +359,7 @@ impl IndexedFasta {
     /// Drop every cached contig except `keep` (for chromosome-sorted passes).
     pub fn evict_except(&mut self, keep: &str) {
         for (i, c) in self.contigs.iter().enumerate() {
-            if c.name != keep && c.line_bases > 0 && self.seqs[i].get().is_some_and(|s| s.is_some())
-            {
+            if c.name != keep && c.line_bases > 0 && self.seqs[i].get().is_some_and(Result::is_ok) {
                 self.seqs[i] = OnceLock::new();
             }
         }
