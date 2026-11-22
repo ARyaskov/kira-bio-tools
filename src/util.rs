@@ -505,7 +505,7 @@ pub fn choose_best_number(numbers: &[FieldNumber]) -> FieldNumber {
 
 pub struct MmapWriter {
     file: std::fs::File,
-    map: MmapMut,
+    map: Option<MmapMut>,
     map_size: usize,
     grow_step: usize,
     offset: usize,
@@ -526,7 +526,7 @@ impl MmapWriter {
         let map = unsafe { MmapMut::map_mut(&file)? };
         Ok(Self {
             file,
-            map,
+            map: Some(map),
             map_size: size,
             grow_step: size,
             offset: 0,
@@ -534,41 +534,49 @@ impl MmapWriter {
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.ensure_capacity(data.len())?;
-        let end = self.offset + data.len();
-        self.map[self.offset..end].copy_from_slice(data);
+        let start = self.offset;
+        let end = start
+            .checked_add(data.len())
+            .ok_or_else(|| std::io::Error::other("mapped output size overflow"))?;
+        self.ensure_capacity(end)?[start..end].copy_from_slice(data);
         self.offset = end;
         Ok(())
     }
 
     pub fn flush(&mut self) -> std::io::Result<()> {
-        self.map.flush()
+        self.map
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("output is not mapped"))?
+            .flush()
     }
 
     pub fn finish(mut self, flush: bool) -> std::io::Result<()> {
         if flush {
             self.flush()?;
         }
+        drop(self.map.take());
         self.file.set_len(self.offset as u64)?;
         Ok(())
     }
 
-    fn ensure_capacity(&mut self, additional: usize) -> std::io::Result<()> {
-        let needed = self.offset + additional;
-        if needed <= self.map_size {
-            return Ok(());
+    fn ensure_capacity(&mut self, needed: usize) -> std::io::Result<&mut MmapMut> {
+        if needed > self.map_size || self.map.is_none() {
+            let new_size = needed
+                .max(self.map_size)
+                .checked_next_multiple_of(self.grow_step)
+                .ok_or_else(|| std::io::Error::other("mapped output capacity overflow"))?;
+            if let Some(map) = &self.map {
+                map.flush()?;
+            }
+            drop(self.map.take());
+            self.file.set_len(new_size as u64)?;
+            // SAFETY: the writer owns the file and has unmapped its previous view.
+            self.map = Some(unsafe { MmapMut::map_mut(&self.file)? });
+            self.map_size = new_size;
         }
-        let mut new_size = self.map_size;
-        while new_size < needed {
-            new_size += self.grow_step;
-        }
-        self.map.flush()?;
-        self.file.set_len(new_size as u64)?;
-        // SAFETY: the previous map was flushed and is replaced here; the file is
-        // owned by this writer and not shared.
-        self.map = unsafe { MmapMut::map_mut(&self.file)? };
-        self.map_size = new_size;
-        Ok(())
+        self.map
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("output is not mapped"))
     }
 }
 

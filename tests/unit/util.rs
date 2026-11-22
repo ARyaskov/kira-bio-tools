@@ -53,3 +53,16 @@ fn fmt_g_matches_htslib_kputd() {
     assert_eq!(fmt_g(1e100), "1e+100");
     assert_eq!(fmt_g(0.5e-6), "5e-07");
 }
+#[test]
+fn mmap_writer_grows_and_truncates_after_unmapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output");
+    for flush in [true, false] {
+        let mut writer = super::MmapWriter::create(&path, 4).unwrap();
+        writer.write_all(b"ab").unwrap();
+        writer.write_all(b"cdefghi").unwrap();
+        writer.write_all(b"j").unwrap();
+        writer.finish(flush).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghij");
+    }
+}
