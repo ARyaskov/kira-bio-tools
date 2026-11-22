@@ -158,6 +158,7 @@ pub struct LiveRead {
     pub has_softclip: bool,
     /// Hash of the read name, for pairing overlapping mates.
     pub qname_hash: u64,
+    qname: Option<std::sync::Arc<[u8]>>,
     /// 0-based start of a mapped mate on the same contig, else `u32::MAX`.
     pub mate_pos: u32,
     /// BAQ has been applied (bcftools realigns a read once, lazily).
@@ -205,8 +206,20 @@ impl LiveRead {
 
     /// Attach mate information (see [`LiveRead::qname_hash`], [`LiveRead::mate_pos`]).
     pub fn with_mate(mut self, qname_hash: u64, mate_pos: u32) -> Self {
+        self.qname = None;
         self.qname_hash = qname_hash;
         self.mate_pos = mate_pos;
+        self
+    }
+
+    fn with_named_mate(mut self, name: Option<&[u8]>, mate_pos: u32) -> Self {
+        if let Some(name) = name.filter(|name| !name.is_empty() && *name != b"*") {
+            self.qname_hash = khash_qname_hash(name);
+            self.mate_pos = mate_pos;
+            if self.flags & 0x2 != 0 && mate_pos != u32::MAX {
+                self.qname = Some(name.into());
+            }
+        }
         self
     }
 
@@ -247,6 +260,7 @@ impl LiveRead {
             flags,
             has_softclip,
             qname_hash,
+            qname: None,
             mate_pos,
             realigned: false,
             overlap_processed: false,
@@ -556,6 +570,7 @@ fn fold_overlap(live: &mut VecDeque<LiveRead>, lr: &mut LiveRead) {
         let mate = live.iter_mut().rev().find(|m| {
             m.sample_idx == lr.sample_idx
                 && m.qname_hash == lr.qname_hash
+                && m.qname == lr.qname
                 && m.ref_start == lr.mate_pos
                 && m.mate_pos == lr.ref_start
         });
@@ -1137,10 +1152,6 @@ pub fn build_live_from_bam_with(
         let op = op.ok()?;
         cigar.push((op.kind(), op.len() as u32));
     }
-    let qname_hash = rec
-        .name()
-        .map(|n| khash_qname_hash(n.as_ref() as &[u8]))
-        .unwrap_or(0);
     let mate_ref = rec.mate_reference_sequence_id().transpose().ok().flatten();
     let mate_start = rec
         .mate_alignment_start()
@@ -1151,8 +1162,18 @@ pub fn build_live_from_bam_with(
     let mate_pos = mate_pos_of(flags, ref_id, mate_ref, mate_start);
     Some(
         LiveRead::from_parts(
-            data, n, cigar, start, ref_id, mapq, sample_idx, flags, qname_hash, mate_pos,
+            data,
+            n,
+            cigar,
+            start,
+            ref_id,
+            mapq,
+            sample_idx,
+            flags,
+            0,
+            u32::MAX,
         )
+        .with_named_mate(rec.name().map(AsRef::as_ref), mate_pos)
         .with_nm(nm)
         .with_bq_tag(bq),
     )
@@ -1202,10 +1223,6 @@ pub fn build_live_from_cram_with(
         .iter()
         .map(|op| (op.kind(), op.len() as u32))
         .collect();
-    let qname_hash = rb
-        .name()
-        .map(|n| khash_qname_hash(n.as_ref() as &[u8]))
-        .unwrap_or(0);
     let mate_pos = mate_pos_of(
         flags,
         ref_id,
@@ -1214,7 +1231,7 @@ pub fn build_live_from_cram_with(
     );
     Some(
         LiveRead::new(seq, qual, cigar, start, ref_id, mapq, sample_idx, flags)
-            .with_mate(qname_hash, mate_pos)
+            .with_named_mate(rb.name().map(AsRef::as_ref), mate_pos)
             .with_nm(nm)
             .with_bq_tag(bq),
     )

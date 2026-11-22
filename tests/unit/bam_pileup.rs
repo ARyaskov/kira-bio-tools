@@ -170,6 +170,52 @@ fn overlapping_mates_count_once() {
 }
 
 #[test]
+fn overlapping_mates_with_colliding_hashes_keep_their_own_qualities() {
+    use noodles_core::Position;
+    use noodles_sam::alignment::{
+        RecordBuf,
+        record::{Flags, MappingQuality, cigar::Op},
+    };
+
+    let read = |name: &str, base, start, mate, reverse| {
+        let record = RecordBuf::builder()
+            .set_name(name)
+            .set_flags(Flags::from(if reverse { 0x13 } else { 0x03 }))
+            .set_reference_sequence_id(0)
+            .set_mate_reference_sequence_id(0)
+            .set_alignment_start(Position::new(start).unwrap())
+            .set_mate_alignment_start(Position::new(mate).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(vec![Op::new(Kind::Match, 8)].into())
+            .set_sequence(vec![base; 8].into())
+            .set_quality_scores(vec![30; 8].into())
+            .build();
+        build_live_from_cram(&record, 0).unwrap()
+    };
+    let reads = vec![
+        read("Aa", b'A', 1, 5, false),
+        read("BB", b'C', 1, 5, false),
+        read("Aa", b'A', 5, 1, true),
+        read("BB", b'C', 5, 1, true),
+    ];
+    assert_eq!(reads[0].qname_hash, reads[1].qname_hash);
+    let mut observations = Vec::new();
+    mpileup_engine_from_records(vec![reads], 0, 1, true, true, None, &mut |site, _| {
+        if site.pos == 4 {
+            observations.extend(
+                site.per_sample[0]
+                    .obs
+                    .iter()
+                    .map(|&(base, q)| (base & 0xf, q)),
+            );
+        }
+    })
+    .unwrap();
+    observations.sort_unstable();
+    assert_eq!(observations, [(0, 60), (1, 60)]);
+}
+
+#[test]
 fn lookahead_pair_updates_neighbour_quality_before_emission() {
     let mut a = LiveRead::new(
         b"AAA",
