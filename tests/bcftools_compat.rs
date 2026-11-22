@@ -711,3 +711,37 @@ fn query_reports_truncated_vcf_records() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("3 columns, expected at least 8"));
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn kbi_reads_records_past_the_first_bgzf_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("all.vcf");
+    let rows: String = (1..=900)
+        .map(|i| {
+            format!(
+                "1\t{i}\trecord_{i}\tA\tC\t.\tPASS\tTAG={}\n",
+                "A".repeat(120)
+            )
+        })
+        .collect();
+    vcf(&path, &["1"], &rows);
+    let packed = packed(&path);
+    let file = packed.to_str().unwrap();
+    let expected = data(&run(&tool("bcftools"), &["view", "-H", "-r", "1:899-900", file]).stdout);
+    assert_eq!(expected.len(), 2);
+    run(
+        &kira(),
+        &[
+            "region-index",
+            "-o",
+            dir.path().join("alternate.csi").to_str().unwrap(),
+            file,
+        ],
+    );
+    std::fs::remove_file(format!("{file}.csi")).unwrap();
+    assert_eq!(
+        data(&run(&kira(), &["region-query", file, "1:899-900"]).stdout),
+        expected
+    );
+}

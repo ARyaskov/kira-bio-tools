@@ -3,7 +3,8 @@ use std::path::Path;
 use crate::kbi::bitmap::PosBitmap;
 use crate::kbi::builder::KbiBuilder;
 use crate::kbi::index::KbiIndex;
-use crate::kbi::structs::Result;
+use crate::kbi::structs::{KbiError, Result};
+use crate::util::{VcfFormat, detect_format};
 use crate::vcf::VcfReader;
 
 pub fn build_kbi_index<P: AsRef<Path>>(vcf_path: P, output_path: P) -> Result<KbiIndex> {
@@ -25,7 +26,15 @@ fn build<P: AsRef<Path>>(
     output_path: P,
     mut bitmap: Option<&mut PosBitmap>,
 ) -> Result<KbiIndex> {
-    let mut reader = VcfReader::open(vcf_path)?;
+    let mut reader = match detect_format(vcf_path.as_ref())? {
+        VcfFormat::Bgzf => VcfReader::open_for_indexing(vcf_path)?,
+        VcfFormat::Plain => VcfReader::open(vcf_path)?,
+        VcfFormat::Gzip => {
+            return Err(KbiError::InvalidFormat(
+                "KBI random access requires plain VCF or BGZF".into(),
+            ));
+        }
+    };
     reader.header()?;
 
     let estimated_capacity = 10_000_000;
