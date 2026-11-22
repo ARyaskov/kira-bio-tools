@@ -10,7 +10,7 @@ use crate::bam::pileup::{LiveRead, build_live_from_cram};
 use crate::call::pedigree::parse_ploidy_file;
 use crate::call::stream::{CallConfig, CallMode, CallSink};
 use crate::cli::args::{MpileupArgs, SolidArgs};
-use crate::cli::commands::mpileup::run_mpileup_from_bams;
+use crate::cli::commands::mpileup::run_mpileup_from_bams_with_mean;
 
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::{Index, IndexConfig};
@@ -86,6 +86,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     // ── 2. Align → records, batch by batch, no SAM text ─────────────────────
     let t = std::time::Instant::now();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
+    let measure_lengths = nm_weight_enabled(&args);
     let mut records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
@@ -98,6 +99,10 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             Ok(())
         })
         .context("alignment")?;
+    let mut lengths = ReadLengths::default();
+    if measure_lengths {
+        lengths.observe(&records);
+    }
     eprintln!(
         "[KIRA_SOLID] aligned {} records in {:.1}s (no SAM text)",
         records.len(),
@@ -152,7 +157,13 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     let mut out =
         BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let t = std::time::Instant::now();
-    run_pileup(vec![bam], &mp_args, call_cfg.as_ref(), &mut out)?;
+    run_pileup(
+        vec![bam],
+        &mp_args,
+        call_cfg.as_ref(),
+        lengths.mean(),
+        &mut out,
+    )?;
     out.flush().context("flush VCF")?;
     eprintln!(
         "[KIRA_SOLID] mpileup{} -> {} in {:.1}s",
@@ -168,15 +179,43 @@ fn run_pileup<W: std::io::Write>(
     bams: Vec<BamReader>,
     mp_args: &MpileupArgs,
     call_cfg: Option<&CallConfig>,
+    mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
     let Some(cfg) = call_cfg else {
-        return run_mpileup_from_bams(bams, mp_args, out).context("mpileup");
+        return run_mpileup_from_bams_with_mean(bams, mp_args, mean_read_len, out)
+            .context("mpileup");
     };
     let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
-    run_mpileup_from_bams(bams, mp_args, &mut sink).context("mpileup")?;
+    run_mpileup_from_bams_with_mean(bams, mp_args, mean_read_len, &mut sink).context("mpileup")?;
     sink.finish().context("call stage")?;
     Ok(())
+}
+
+fn nm_weight_enabled(args: &SolidArgs) -> bool {
+    !matches!(args.mpileup_nm_weight.trim(), "" | "off" | "0")
+}
+
+#[derive(Default)]
+struct ReadLengths {
+    bases: u64,
+    reads: u64,
+}
+
+impl ReadLengths {
+    fn observe(&mut self, records: &[RecordBuf]) {
+        for record in records {
+            let flags = record.flags();
+            if !flags.is_unmapped() && !flags.is_secondary() && !flags.is_supplementary() {
+                self.bases += record.sequence().len() as u64;
+                self.reads += 1;
+            }
+        }
+    }
+
+    fn mean(&self) -> Option<usize> {
+        self.bases.checked_div(self.reads).map(|mean| mean as usize)
+    }
 }
 
 /// Assemble the call-stage config, or `None` when `--call` is off.
@@ -304,9 +343,9 @@ fn run_windowed(
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
-    let keep_mate_context = args.bam_markdup
-        || args.mpileup_max_depth > 0
-        || !matches!(args.mpileup_nm_weight.trim(), "" | "off" | "0");
+    let keep_mate_context = args.bam_markdup || args.mpileup_max_depth > 0;
+    let measure_lengths = nm_weight_enabled(args);
+    let mut lengths = ReadLengths::default();
     let mut spiller =
         WindowSpiller::with_mate_context(scratch.clone(), window_len, keep_mate_context);
     let mut batch_records: Vec<RecordBuf> = Vec::new();
@@ -316,6 +355,7 @@ fn run_windowed(
         let spiller_ref = &mut spiller;
         let batch_buf = &mut batch_records;
         let total_ref = &mut total;
+        let lengths_ref = &mut lengths;
         aligner
             .align_streaming(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
@@ -326,6 +366,9 @@ fn run_windowed(
                     args.bam_markdup,
                     batch_buf,
                 );
+                if measure_lengths {
+                    lengths_ref.observe(batch_buf);
+                }
                 for rec in batch_buf.iter() {
                     spiller_ref.push(hdr, rec)?;
                 }
@@ -335,6 +378,7 @@ fn run_windowed(
             .context("alignment")?;
     }
     let unplaced = spiller.unplaced_records();
+    let mean_read_len = lengths.mean();
     let windows = spiller.finish_covered().context("finish window spill")?;
     eprintln!(
         "[KIRA_SOLID] aligned {total} records into {} window(s) ({unplaced} unplaced) in {:.1}s",
@@ -360,7 +404,7 @@ fn run_windowed(
             vec![sample.to_string()],
             ref_names.clone(),
         );
-        run_pileup(vec![bam], mp_args, call_cfg, &mut out)?;
+        run_pileup(vec![bam], mp_args, call_cfg, mean_read_len, &mut out)?;
     }
 
     for w in &windows {
@@ -380,7 +424,7 @@ fn run_windowed(
 
         // Sites are called independently, so calling per window changes nothing.
         let mut vcf: Vec<u8> = Vec::new();
-        run_pileup(vec![bam], mp_args, call_cfg, &mut vcf)?;
+        run_pileup(vec![bam], mp_args, call_cfg, mean_read_len, &mut vcf)?;
         append_window_vcf(&mut out, &vcf, w, &header, &mut header_written)?;
         w.remove();
     }

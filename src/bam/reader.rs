@@ -69,6 +69,20 @@ pub fn apply_hmm_baq_to_reads_masked(
     nm_weight: &str,
     redo: bool,
 ) {
+    let n = reads.len().min(1000);
+    let sum: usize = reads.iter().take(n).map(|r| r.seq().len()).sum();
+    let profile = baq::nm_profile(nm_weight, sum.checked_div(n).unwrap_or(0));
+    apply_hmm_baq_with_profile(reads, ref_names, fasta, needs_baq, profile, redo);
+}
+
+pub(crate) fn apply_hmm_baq_with_profile(
+    reads: &mut [LiveRead],
+    ref_names: &[String],
+    fasta: &(impl FastaLike + Sync),
+    needs_baq: Option<&[bool]>,
+    profile: Option<NmProfile>,
+    redo: bool,
+) {
     use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
     use rayon::prelude::*;
 
@@ -76,10 +90,6 @@ pub fn apply_hmm_baq_to_reads_masked(
     if total == 0 {
         return;
     }
-
-    let n = reads.len().min(1000);
-    let sum: usize = reads.iter().take(n).map(|r| r.seq().len()).sum();
-    let profile = baq::nm_profile(nm_weight, sum / n);
 
     let no_pb = std::env::var("KIRA_BT_NO_PROGRESS").is_ok();
     let pb = ProgressBar::new(total);

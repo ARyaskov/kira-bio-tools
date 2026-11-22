@@ -58,3 +58,91 @@ fn fused_pileup_reports_reference_read_errors_and_missing_contigs() {
     let vcf = String::from_utf8(pileup_with_reference(&ambiguous).unwrap()).unwrap();
     assert!(vcf.lines().all(|line| line.starts_with('#')));
 }
+
+#[test]
+fn solid_nm_weighting_uses_one_length_estimate_across_windows() {
+    use kira_bio_tools::cli::{args::SolidArgs, commands::solid::cmd_solid};
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dir.path().join("ref.fa");
+    let fastq = dir.path().join("reads.fq");
+    let mut state = 314159u64;
+    let mut sequence = || {
+        (0..2000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(state >> 62) as usize]
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = sequence();
+    let second = sequence();
+    let mut bases = first.clone();
+    bases.resize(1_000_000, b'N');
+    bases.extend_from_slice(&second);
+    let mut fasta = std::io::BufWriter::new(std::fs::File::create(&reference).unwrap());
+    writeln!(fasta, ">chr1").unwrap();
+    for line in bases.chunks(80) {
+        fasta.write_all(line).unwrap();
+        fasta.write_all(b"\n").unwrap();
+    }
+    fasta.flush().unwrap();
+    drop(fasta);
+    let mut fq = std::io::BufWriter::new(std::fs::File::create(&fastq).unwrap());
+    for i in 0..32 {
+        let start = 100 + i;
+        for (name, reference, len) in [("short", &first, 150), ("long", &second, 400)] {
+            let mut read = reference[start..start + len].to_vec();
+            let step = if len == 150 { 200 } else { 20 };
+            for pos in (150..250).step_by(step) {
+                if let Some(base) = read.get_mut(pos - start) {
+                    *base = if *base == b'A' { b'T' } else { b'A' };
+                }
+            }
+            writeln!(
+                fq,
+                "@{name}{i}\n{}\n+\n{}",
+                std::str::from_utf8(&read).unwrap(),
+                "I".repeat(len)
+            )
+            .unwrap();
+        }
+    }
+    fq.flush().unwrap();
+    drop(fq);
+    let run = |filename: &str, window_mb: &str| {
+        let out = dir.path().join(filename);
+        let args = SolidArgs::try_parse_from([
+            "solid",
+            "--aligner-ref",
+            reference.to_str().unwrap(),
+            "--aligner-r1",
+            fastq.to_str().unwrap(),
+            "--mpileup-nm-weight",
+            "2,0.18",
+            "--mpileup-min-bq",
+            "25",
+            "--window-mb",
+            window_mb,
+            "--threads",
+            "1",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_solid(args).unwrap();
+        std::fs::read_to_string(out).unwrap()
+    };
+    let whole = run("whole.vcf", "0");
+    let windowed = run("windowed.vcf", "1");
+    assert!(whole.lines().any(|line| line.starts_with("chr1\t151\t")));
+    assert!(
+        whole
+            .lines()
+            .any(|line| line.starts_with("chr1\t1000151\t"))
+    );
+    assert_eq!(whole, windowed);
+}

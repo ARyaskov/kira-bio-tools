@@ -49,6 +49,7 @@ fn prepare_bams(
     baq_off: bool,
     fasta: Option<&Fasta>,
     timing: bool,
+    mean_read_len: Option<usize>,
 ) -> Option<InterestingMap> {
     let mut combined: Option<InterestingMap> = None;
     // Same threshold the emitter uses, so the sequential and parallel paths
@@ -120,14 +121,25 @@ fn prepare_bams(
                         }
                     }
                     let t1 = std::time::Instant::now();
-                    crate::bam::reader::apply_hmm_baq_to_reads_masked(
-                        &mut r.records_buf,
-                        &ref_names,
-                        fa,
-                        Some(&pre.needs_baq),
-                        &args.nm_weight,
-                        args.redo_baq,
-                    );
+                    if let Some(len) = mean_read_len {
+                        crate::bam::reader::apply_hmm_baq_with_profile(
+                            &mut r.records_buf,
+                            &ref_names,
+                            fa,
+                            Some(&pre.needs_baq),
+                            crate::bam::baq::nm_profile(&args.nm_weight, len),
+                            args.redo_baq,
+                        );
+                    } else {
+                        crate::bam::reader::apply_hmm_baq_to_reads_masked(
+                            &mut r.records_buf,
+                            &ref_names,
+                            fa,
+                            Some(&pre.needs_baq),
+                            &args.nm_weight,
+                            args.redo_baq,
+                        );
+                    }
                     if timing {
                         eprintln!("[KIRA_BT] BAQ: {:.1}s", t1.elapsed().as_secs_f64());
                     }
@@ -274,6 +286,7 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
                 baq_off,
                 fasta.as_ref(),
                 timing,
+                None,
             );
             let mut one = RegionSet::default();
             one.add(&c, b, e);
@@ -330,6 +343,7 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
         baq_off,
         fasta.as_ref(),
         timing,
+        None,
     );
 
     run_prepared(
@@ -971,8 +985,17 @@ fn write_site<W: Write>(
 /// VCF to `out`. Same logic as [`cmd_mpileup`] minus the file-opening — for the
 /// fused `solid` pipeline that hands sorted in-memory records straight here.
 pub fn run_mpileup_from_bams<W: Write>(
+    bams: Vec<BamReader>,
+    args: &MpileupArgs,
+    out: &mut W,
+) -> Result<()> {
+    run_mpileup_from_bams_with_mean(bams, args, None, out)
+}
+
+pub(super) fn run_mpileup_from_bams_with_mean<W: Write>(
     mut bams: Vec<BamReader>,
     args: &MpileupArgs,
+    mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
     if bams.is_empty() {
@@ -1049,6 +1072,7 @@ pub fn run_mpileup_from_bams<W: Write>(
         baq_off,
         fasta.as_ref(),
         timing,
+        mean_read_len,
     );
     run_prepared(
         bams,
