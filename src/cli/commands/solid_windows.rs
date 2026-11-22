@@ -44,7 +44,6 @@ pub struct WindowSpiller {
     writers: BTreeMap<WindowId, BamFileWriter>,
     order: VecDeque<WindowId>,
     contents: BTreeMap<WindowId, WindowContents>,
-    unplaced: Option<BamFileWriter>,
     unplaced_count: u64,
 }
 
@@ -88,7 +87,6 @@ impl WindowSpiller {
             writers: BTreeMap::new(),
             order: VecDeque::new(),
             contents: BTreeMap::new(),
-            unplaced: None,
             unplaced_count: 0,
         }
     }
@@ -121,7 +119,8 @@ impl WindowSpiller {
     /// Spill one record into every window that needs it.
     pub fn push(&mut self, header: &Header, rec: &RecordBuf) -> Result<()> {
         let Some((ref_id, start, mut end)) = Self::span(rec) else {
-            return self.push_unplaced(header, rec);
+            self.unplaced_count += 1;
+            return Ok(());
         };
 
         let wlen = self.window_len as usize;
@@ -199,25 +198,6 @@ impl WindowSpiller {
         Ok(())
     }
 
-    /// Unmapped/unplaced records take no part in any pileup, but are kept so a
-    /// run's record count stays complete.
-    fn push_unplaced(&mut self, header: &Header, rec: &RecordBuf) -> Result<()> {
-        if self.unplaced.is_none() {
-            let path = self.dir.join("w_unplaced.bam");
-            let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
-            let mut w = bam::io::Writer::new(BufWriter::with_capacity(1 << 16, file));
-            w.write_header(header).context("write spill header")?;
-            self.unplaced = Some(w);
-        }
-        self.unplaced
-            .as_mut()
-            .expect("writer just inserted")
-            .write_alignment_record(header, rec as &dyn sam::alignment::Record)
-            .context("write unplaced record")?;
-        self.unplaced_count += 1;
-        Ok(())
-    }
-
     pub fn unplaced_records(&self) -> u64 {
         self.unplaced_count
     }
@@ -233,9 +213,6 @@ impl WindowSpiller {
 
     fn finish_windows(mut self, only_covered: bool) -> Result<Vec<SpilledWindow>> {
         for (_, w) in std::mem::take(&mut self.writers) {
-            finish_writer(w)?;
-        }
-        if let Some(w) = self.unplaced.take() {
             finish_writer(w)?;
         }
         let dir = self.dir.clone();
@@ -414,13 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn unplaced_records_go_to_the_unplaced_file_and_no_window() {
+    fn unplaced_records_are_counted_without_writing_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = WindowSpiller::new(dir.path().to_path_buf(), 100);
         let unmapped = RecordBuf::builder().set_name(b"u").build();
         s.push(&header(), &unmapped).unwrap();
         assert_eq!(s.unplaced_records(), 1);
         assert!(s.finish().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
