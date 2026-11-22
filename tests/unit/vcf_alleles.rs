@@ -60,3 +60,17 @@ fn wrong_cardinality_is_left_alone() {
         "0"
     );
 }
+
+#[test]
+fn remaps_triploid_likelihoods_in_vcf_order() {
+    let map = [Some(0), Some(2), Some(1)];
+    assert_eq!(
+        remap_value("0,1,2,3,4,5,6,7,8,9", FieldNumber::G, 3, 3, &map).as_deref(),
+        Some("0,4,7,9,1,5,8,2,6,3")
+    );
+    let map = [Some(0), None, Some(1)];
+    assert_eq!(
+        remap_value("0,1,2,3,4,5,6,7,8,9", FieldNumber::G, 3, 2, &map).as_deref(),
+        Some("0,4,7,9")
+    );
+}

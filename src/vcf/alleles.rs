@@ -18,6 +18,72 @@ pub fn n_diploid_genotypes(n_alleles: usize) -> usize {
     n_alleles * (n_alleles + 1) / 2
 }
 
+fn choose(n: usize, k: usize) -> Option<usize> {
+    if n < k {
+        return Some(0);
+    }
+    let k = k.min(n - k);
+    let mut value = 1u128;
+    for i in 1..=k {
+        value = value.checked_mul((n - k + i) as u128)? / i as u128;
+        usize::try_from(value).ok()?;
+    }
+    Some(value as usize)
+}
+
+pub(crate) fn genotype_ploidy(alleles: usize, values: usize) -> Option<usize> {
+    if alleles <= 1 {
+        return (alleles == 1 && values == 1).then_some(1);
+    }
+    for ploidy in 1..values {
+        match choose(alleles.checked_add(ploidy)?.checked_sub(1)?, ploidy)?.cmp(&values) {
+            std::cmp::Ordering::Equal => return Some(ploidy),
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    None
+}
+
+fn remap_genotypes<'a>(
+    values: &[&'a str],
+    inverse: &[Option<usize>],
+    ploidy: usize,
+) -> Option<Vec<&'a str>> {
+    let count = choose(inverse.len().checked_add(ploidy)?.checked_sub(1)?, ploidy)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    let mut genotype = vec![0; ploidy];
+    let mut source = Vec::with_capacity(ploidy);
+    for _ in 0..count {
+        source.clear();
+        let value = if genotype.iter().all(|&allele| {
+            inverse[allele].is_some_and(|old| {
+                source.push(old);
+                true
+            })
+        }) {
+            source.sort_unstable();
+            let rank = source.iter().enumerate().try_fold(0usize, |sum, (i, &a)| {
+                sum.checked_add(choose(a.checked_add(i)?, i + 1)?)
+            })?;
+            *values.get(rank)?
+        } else {
+            "."
+        };
+        out.push(value);
+        for i in 0..ploidy {
+            let upper = genotype.get(i + 1).copied().unwrap_or(inverse.len() - 1);
+            if genotype[i] < upper {
+                genotype[i] += 1;
+                genotype[..i].fill(0);
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn inverse_map(n_new: usize, map: &AlleleMap) -> Vec<Option<usize>> {
     let mut inv = vec![None; n_new];
     for (old, new) in map.iter().enumerate() {
@@ -77,7 +143,8 @@ pub fn remap_value(
                 return Some(out.join(","));
             }
             if vals.len() != n_diploid_genotypes(n_old) {
-                return None;
+                let ploidy = genotype_ploidy(n_old, vals.len())?;
+                return Some(remap_genotypes(&vals, &inv, ploidy)?.join(","));
             }
             let mut out: Vec<&str> = Vec::with_capacity(n_diploid_genotypes(n_new));
             for b in 0..n_new {

@@ -661,3 +661,36 @@ fn cnv_smoothing_matches_defined_bcftools_windows() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn annotate_preserves_triploid_genotype_likelihoods() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.vcf");
+    let source = dir.path().join("source.vcf");
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+    std::fs::write(
+        &input,
+        format!("{header}1\t10\t.\tA\tC,G\t.\tPASS\t.\tGT\t0/1/2\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &source,
+        format!("{header}1\t10\t.\tA\tC,G\t.\tPASS\t.\tGT:PL\t0/1/2:0,1,2,3,4,5,6,7,8,9\n"),
+    )
+    .unwrap();
+    let input = packed(&input);
+    let source = packed(&source);
+    let args = [
+        "annotate",
+        "-a",
+        source.to_str().unwrap(),
+        "-c",
+        "FORMAT/PL",
+        input.to_str().unwrap(),
+    ];
+    let expected = data(&run(&tool("bcftools"), &args).stdout);
+    let actual = data(&run(&kira(), &args).stdout);
+    assert_eq!(actual, expected);
+    assert!(actual[0].ends_with("\t0/1/2:0,1,2,3,4,5,6,7,8,9"));
+}

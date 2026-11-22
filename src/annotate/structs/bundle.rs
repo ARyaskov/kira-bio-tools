@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use url::form_urlencoded;
 
+pub(crate) const FORMAT_GENOTYPE_SEPARATOR: char = '\x1f';
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FieldNumber {
     Zero,

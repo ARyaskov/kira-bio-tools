@@ -9,7 +9,7 @@ use crate::annotate::builder_v2::StringPool;
 use crate::annotate::structs::ani::ANI_STR_NONE;
 use crate::annotate::structs::ani::AniEntry;
 use crate::annotate::structs::ani::ContigDict;
-use crate::annotate::structs::bundle::FieldNumber;
+use crate::annotate::structs::bundle::{FORMAT_GENOTYPE_SEPARATOR, FieldNumber};
 use crate::util::url_encode_info_value;
 use crate::vcf::simd::SimdVcfParser;
 
@@ -104,12 +104,12 @@ pub fn process_vcf_line_multiallelic_simd(
         let samples_ofs = if samples.is_empty() {
             ANI_STR_NONE
         } else {
-            let entry_samples = if alt_alleles.len() > 1 {
+            let entry_samples = if !format_meta.is_empty() {
                 split_format_samples_for_allele(
                     &samples,
                     parsed.format,
                     alt_idx,
-                    alt_alleles.len(),
+                    parsed.alt,
                     format_meta,
                 )
             } else {
@@ -167,7 +167,7 @@ fn split_format_samples_for_allele(
     samples: &[&str],
     format: Option<&str>,
     alt_idx: usize,
-    alt_count: usize,
+    alts: &str,
     format_meta: &HashMap<String, FieldNumber>,
 ) -> Vec<String> {
     let Some(format) = format else {
@@ -192,9 +192,7 @@ fn split_format_samples_for_allele(
             let mut out = Vec::with_capacity(keys.len());
             for (idx, number) in numbers.iter().enumerate() {
                 let raw = vals.get(idx).copied().unwrap_or(".");
-                out.push(split_format_value_for_allele(
-                    raw, *number, alt_idx, alt_count,
-                ));
+                out.push(split_format_value_for_allele(raw, *number, alt_idx, alts));
             }
             out.join(":")
         })
@@ -205,7 +203,7 @@ fn split_format_value_for_allele(
     raw: &str,
     number: Option<FieldNumber>,
     alt_idx: usize,
-    alt_count: usize,
+    alts: &str,
 ) -> String {
     if raw.is_empty() || raw == "." {
         return raw.to_string();
@@ -213,6 +211,9 @@ fn split_format_value_for_allele(
     let Some(number) = number else {
         return raw.to_string();
     };
+    if !alts.contains(',') && number != FieldNumber::G {
+        return raw.to_string();
+    }
     match number {
         FieldNumber::A => raw.split(',').nth(alt_idx).unwrap_or(".").to_string(),
         FieldNumber::R => {
@@ -223,6 +224,7 @@ fn split_format_value_for_allele(
         }
         FieldNumber::G => {
             let values: Vec<&str> = raw.split(',').collect();
+            let alt_count = alts.split(',').count();
             let allele = alt_idx + 1;
             if values.len() == alt_count + 1 {
                 return format!(
@@ -235,6 +237,15 @@ fn split_format_value_for_allele(
             let idx01 = genotype_index(0, allele);
             let idx11 = genotype_index(allele, allele);
             if values.len() != (alt_count + 1) * (alt_count + 2) / 2 {
+                if crate::vcf::alleles::genotype_ploidy(alt_count + 1, values.len())
+                    .is_some_and(|ploidy| ploidy > 2)
+                {
+                    let encoded = percent_encoding::utf8_percent_encode(
+                        alts,
+                        percent_encoding::NON_ALPHANUMERIC,
+                    );
+                    return format!("{encoded}{FORMAT_GENOTYPE_SEPARATOR}{raw}");
+                }
                 return raw.to_string();
             }
             format!(

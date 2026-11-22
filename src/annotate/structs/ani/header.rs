@@ -1,7 +1,8 @@
 use anyhow::{Result, anyhow};
 
 pub const ANI_MAGIC: u64 = 0x494E4149524B4256;
-pub const ANI_VERSION: u64 = 8;
+pub const ANI_VERSION: u64 = 9;
+pub(super) const ANI_PREVIOUS_VERSION: u64 = 8;
 pub const ANI_HEADER_END: &str = "##KIRA_BT_ANI_HEADER_END";
 pub const ANI_STR_NONE: u32 = u32::MAX;
 
@@ -146,7 +147,7 @@ impl AniHeader {
         if self.magic != ANI_MAGIC {
             return Err(anyhow!("Bad ANI magic"));
         }
-        if self.version != ANI_VERSION {
+        if !matches!(self.version, ANI_VERSION | ANI_PREVIOUS_VERSION) {
             return Err(anyhow!("ANI version mismatch"));
         }
         Ok(())

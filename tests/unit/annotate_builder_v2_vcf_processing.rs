@@ -3,11 +3,11 @@ use super::process_vcf_line_multiallelic_simd;
 #[test]
 fn haploid_genotype_vectors_select_the_requested_source_allele() {
     assert_eq!(
-        super::split_format_value_for_allele("1,2,3", Some(FieldNumber::G), 1, 2),
+        super::split_format_value_for_allele("1,2,3", Some(FieldNumber::G), 1, "A,T"),
         "1,3"
     );
     assert_eq!(
-        super::split_format_value_for_allele("1,2,3", Some(FieldNumber::G), 0, 2),
+        super::split_format_value_for_allele("1,2,3", Some(FieldNumber::G), 0, "A,T"),
         "1,2"
     );
 }

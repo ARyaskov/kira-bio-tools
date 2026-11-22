@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::contig_dict::ContigDict;
 use super::header::{
-    ANI_HEADER_END, ANI_MAGIC, ANI_SENTINEL_CHR_ID, ANI_STR_NONE, ANI_VERSION, AniBlockEntry,
-    AniEntry, AniEntryV2, AniHeader, AniHeaderV3, AniHeaderV6,
+    ANI_HEADER_END, ANI_MAGIC, ANI_PREVIOUS_VERSION, ANI_SENTINEL_CHR_ID, ANI_STR_NONE,
+    ANI_VERSION, AniBlockEntry, AniEntry, AniEntryV2, AniHeader, AniHeaderV3, AniHeaderV6,
 };
 use crate::annotate::structs::bundle::{
     AnnotationBundle, FieldNumber, FieldType, StructuredInfoField,
@@ -576,7 +576,8 @@ impl AniIndex {
         let entries = load_entries(&mmap, &header)?;
         let strings = load_strings(&mmap, &header)?;
 
-        let (pos_index, info_blob) = if header.version == ANI_VERSION {
+        let (pos_index, info_blob) = if matches!(header.version, ANI_VERSION | ANI_PREVIOUS_VERSION)
+        {
             (
                 load_pos_index(&mmap, &header)?,
                 load_info_blob(&mmap, &header)?,
@@ -1584,7 +1585,7 @@ fn read_header(mmap: &Mmap) -> Result<AniHeader> {
     }
 
     match h3.version {
-        ANI_VERSION => {
+        ANI_VERSION | ANI_PREVIOUS_VERSION => {
             if mmap.len() < mem::size_of::<AniHeaderV6>() {
                 return Err(anyhow!("ANI file too small for v6 header (rebuild)"));
             }
@@ -1649,7 +1650,9 @@ fn load_entries(mmap: &Mmap, header: &AniHeader) -> Result<Vec<AniEntry>> {
     let ent_start = header.off_entries as usize;
     match header.version {
         2 => load_entries_v2(mmap, ent_start, header.n_entries as usize),
-        3 | ANI_VERSION => load_entries_v3(mmap, ent_start, header.n_entries as usize),
+        3 | ANI_VERSION | ANI_PREVIOUS_VERSION => {
+            load_entries_v3(mmap, ent_start, header.n_entries as usize)
+        }
         _ => Err(anyhow!("Unsupported ANI version {}", header.version)),
     }
 }
@@ -1696,7 +1699,7 @@ fn load_entries_v3(mmap: &Mmap, ent_start: usize, n_entries: usize) -> Result<Ve
 }
 
 fn load_strings(mmap: &Mmap, header: &AniHeader) -> Result<StringSource> {
-    if header.version == ANI_VERSION {
+    if matches!(header.version, ANI_VERSION | ANI_PREVIOUS_VERSION) {
         let start = header.off_block_index as usize;
         let count = header.n_blocks as usize;
         let ent_size = mem::size_of::<AniBlockEntry>();

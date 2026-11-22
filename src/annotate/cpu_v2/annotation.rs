@@ -1486,6 +1486,21 @@ fn format_bundle_for_target(
             if !matches!(number, FieldNumber::A | FieldNumber::R | FieldNumber::G) {
                 continue;
             }
+            if number == FieldNumber::G
+                && let Some(value) =
+                    bundles
+                        .iter()
+                        .zip(&source_keys)
+                        .find_map(|((_, bundle), source_keys)| {
+                            let index =
+                                source_keys.iter().position(|key| *key == keys[key_index])?;
+                            let raw = bundle.format_samples.get(sample)?.split(':').nth(index)?;
+                            remap_polyploid_format(raw, parsed.alt)
+                        })
+            {
+                fields[key_index] = value;
+                continue;
+            }
             let haploid = known_haploid.unwrap_or_else(|| {
                 original
                     .get(key_index)
@@ -1540,6 +1555,33 @@ fn format_bundle_for_target(
         output.format_samples[sample] = fields.join(":");
     }
     output
+}
+
+fn remap_polyploid_format(raw: &str, target_alt: &str) -> Option<String> {
+    let (encoded, values) =
+        raw.split_once(crate::annotate::structs::bundle::FORMAT_GENOTYPE_SEPARATOR)?;
+    let source_alt = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .ok()?;
+    if source_alt == target_alt {
+        return Some(values.to_string());
+    }
+    let target: Vec<_> = target_alt.split(',').collect();
+    let map: Vec<_> = std::iter::once(Some(0))
+        .chain(source_alt.split(',').map(|alt| {
+            target
+                .iter()
+                .position(|candidate| *candidate == alt)
+                .map(|i| i + 1)
+        }))
+        .collect();
+    crate::vcf::alleles::remap_value(
+        values,
+        crate::vcf::header::FieldNumber::G,
+        map.len(),
+        target.len() + 1,
+        &map,
+    )
 }
 
 fn merge_all_format(
