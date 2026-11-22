@@ -35,8 +35,8 @@ pub struct MpileupArgs {
     #[arg(short = 'b', long = "bam-list")]
     pub bam_list: Option<PathBuf>,
 
-    #[arg(short = 'd', long = "max-depth", default_value_t = 250)]
-    pub max_depth: u32,
+    #[arg(short = 'd', long = "max-depth")]
+    pub max_depth: Option<u32>,
 
     #[arg(short = 'D', long = "max-idepth")]
     pub max_idepth: Option<u32>,

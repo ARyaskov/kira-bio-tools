@@ -165,10 +165,6 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
         .and_then(|p| p.min_mq)
         .unwrap_or(args.min_mq) as u8;
     let min_bq = resolve_min_bq(&args, preset.as_ref());
-    let _max_depth = preset
-        .as_ref()
-        .and_then(|p| p.max_depth)
-        .unwrap_or(args.max_depth);
     let _indel_size = preset
         .as_ref()
         .and_then(|p| p.indel_size)
@@ -554,11 +550,12 @@ fn engine_opts(args: &MpileupArgs, min_mq: u8, min_bq: u8, skip_indels: bool) ->
         o.skip_orphans = !args.count_orphans;
         o.keep_n = true;
         o.emit_covered = true;
-        o.max_depth = Some(args.max_depth);
+        o.max_depth = Some(args.max_depth.unwrap_or(250));
         o.builtin_flag_skip = false;
     } else {
         o.max_bq = args.max_bq.map(clamp);
         o.delta_bq = args.delta_bq.map(clamp);
+        o.max_depth = args.max_depth.filter(|&depth| depth > 0);
     }
     o
 }
@@ -1123,11 +1120,15 @@ fn run_prepared<W: Write>(
     let n_chunks = args.threads.max(1);
     // Lazy per-site BAQ makes the bcftools layout order-dependent, so it
     // always runs sequentially.
-    let parallel_eligible = n_chunks > 1 && gvcf_blocker.is_none() && !args.bcftools_layout();
+    let engine = engine_opts(args, min_mq, min_bq, skip_indels);
+    let parallel_eligible = n_chunks > 1
+        && gvcf_blocker.is_none()
+        && !args.bcftools_layout()
+        && engine.max_depth.is_none();
     // The skip-list drops reference-only sites; that is only valid when such
     // sites are never emitted. It is then applied on every path so the output
     // does not depend on the thread count.
-    let pos_filter = if args.variants_only && gvcf_blocker.is_none() {
+    let pos_filter = if args.variants_only && gvcf_blocker.is_none() && engine.max_depth.is_none() {
         combined_filter
     } else {
         None
@@ -1155,7 +1156,7 @@ fn run_prepared<W: Write>(
         assemble: args.assemble,
         regions,
         targets,
-        engine: engine_opts(args, min_mq, min_bq, skip_indels),
+        engine,
     };
 
     let t_engine = std::time::Instant::now();

@@ -278,7 +278,12 @@ fn run_windowed(
 ) -> Result<()> {
     use super::solid_windows::{WindowSpiller, resolve_tmpdir};
 
-    let window_len: u32 = args.window_mb.saturating_mul(1_000_000).max(1_000_000);
+    let window_len = if args.mpileup_max_depth > 0 {
+        eprintln!("[KIRA_SOLID] finite depth limit: keeping each contig in one window");
+        u32::MAX
+    } else {
+        args.window_mb.saturating_mul(1_000_000).max(1_000_000)
+    };
     let tmp_root = resolve_tmpdir(args.window_tmpdir.as_deref(), &args.output);
     std::fs::create_dir_all(&tmp_root).context("create window scratch root")?;
     let scratch_guard = tempfile::Builder::new()

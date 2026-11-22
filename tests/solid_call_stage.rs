@@ -118,6 +118,30 @@ fn data_lines(vcf: &str) -> Vec<&str> {
     vcf.lines().filter(|l| !l.starts_with('#')).collect()
 }
 
+#[test]
+fn solid_applies_max_depth_in_whole_and_windowed_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reference, r1, r2) = make_fixture(dir.path());
+    let unlimited = dir.path().join("unlimited.vcf");
+    let capped = dir.path().join("capped.vcf");
+    let windowed = dir.path().join("windowed-capped.vcf");
+    run_solid(&reference, &r1, &r2, &unlimited, &[]);
+    run_solid(&reference, &r1, &r2, &capped, &["--mpileup-max-depth", "2"]);
+    run_solid(
+        &reference,
+        &r1,
+        &r2,
+        &windowed,
+        &["--mpileup-max-depth", "2", "--window-mb", "1"],
+    );
+    let unlimited = std::fs::read_to_string(unlimited).unwrap();
+    let capped = std::fs::read_to_string(capped).unwrap();
+    let windowed = std::fs::read_to_string(windowed).unwrap();
+    assert!(!data_lines(&unlimited).is_empty());
+    assert_ne!(data_lines(&capped), data_lines(&unlimited));
+    assert_eq!(data_lines(&capped), data_lines(&windowed));
+}
+
 fn sample_col(line: &str) -> &str {
     line.split('\t').nth(9).expect("sample column")
 }
