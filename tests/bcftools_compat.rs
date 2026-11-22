@@ -694,3 +694,20 @@ fn annotate_preserves_triploid_genotype_likelihoods() {
     assert_eq!(actual, expected);
     assert!(actual[0].ends_with("\t0/1/2:0,1,2,3,4,5,6,7,8,9"));
 }
+
+#[test]
+fn query_reports_truncated_vcf_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "\n1\t1\tfirst\tA\tC\t.\tPASS\t.\n1\t2\tbroken\n1\t3\tlast\tA\tG\t.\tPASS\t.\n",
+    );
+    let output = Command::new(kira())
+        .args(["query", "-f", "%ID\\n", input.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("3 columns, expected at least 8"));
+}

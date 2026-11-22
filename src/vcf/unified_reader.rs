@@ -298,6 +298,9 @@ fn read_header_lines<R: BufRead + ?Sized>(
             break;
         }
         *offset += n as u64;
+        if buffer.trim_end().is_empty() {
+            continue;
+        }
         if !buffer.starts_with('#') {
             first_data_line = Some(buffer.trim_end_matches(['\r', '\n']).to_string());
             break;
@@ -397,6 +400,9 @@ impl BgzfIndexingReader {
             let n = reader.read_line(&mut buffer)?;
             if n == 0 {
                 break vpos_before;
+            }
+            if buffer.trim_end().is_empty() {
+                continue;
             }
             if !buffer.starts_with('#') {
                 first_data_line = Some(buffer.trim_end_matches(['\r', '\n']).to_string());
@@ -512,7 +518,10 @@ pub fn parse_vcf_record(
 ) -> Result<Option<VcfRecord>> {
     let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
     if cols.len() < 8 {
-        return Ok(None);
+        return Err(VcfError::ParseError(format!(
+            "VCF record at offset {offset} has {} columns, expected at least 8",
+            cols.len()
+        )));
     }
 
     let chrom = cols[0];
