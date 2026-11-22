@@ -26,6 +26,7 @@ use std::thread;
 use std::time::Instant;
 
 use super::constants::*;
+use super::ktile::KtileReader;
 use super::reader::{StreamingVcfReader, VcfAnnotationReader};
 use crate::annotate::structs::ani::AniIndex;
 use crate::annotate::structs::bundle::FieldNumber;
@@ -143,10 +144,11 @@ pub fn annotate_vcf_ani_v2_with_extra_headers(
         ram_max_mb,
         extra_header_lines,
         None,
+        None,
     )
 }
 
-type BatchWriter =
+pub(crate) type BatchWriter =
     Box<dyn FnOnce(crossbeam_channel::Receiver<AnnotatedBatch>, Vec<String>) -> Result<()> + Send>;
 
 pub fn annotate_vcf_ani_v2_with_writer(
@@ -168,10 +170,11 @@ pub fn annotate_vcf_ani_v2_with_writer(
         0,
         extra_header_lines,
         Some(writer),
+        None,
     )
 }
 
-fn annotate_vcf_ani_v2_output(
+pub(crate) fn annotate_vcf_ani_v2_output(
     db: &Path,
     input: &Path,
     output: &Path,
@@ -183,6 +186,7 @@ fn annotate_vcf_ani_v2_output(
     ram_max_mb: u32,
     extra_header_lines: &[String],
     custom_writer: Option<BatchWriter>,
+    tile: Option<KtileReader>,
 ) -> Result<()> {
     let timing = std::env::var("KIRA_BT_TIMING").is_ok();
     let debug = std::env::var("KIRA_BT_DEBUG").is_ok() || timing;
@@ -225,7 +229,7 @@ fn annotate_vcf_ani_v2_output(
         );
     }
 
-    let input_format = if input == Path::new("-") {
+    let input_format = if input == Path::new("-") || tile.is_some() {
         None
     } else {
         Some(detect_format(input)?)
@@ -241,7 +245,7 @@ fn annotate_vcf_ani_v2_output(
     }
 
     let reader_start = Instant::now();
-    let input_reader = VcfAnnotationReader::open(input)?;
+    let input_reader = VcfAnnotationReader::open_with_ktile(input, tile)?;
     let streaming_reader = StreamingVcfReader::new(input_reader);
     let (headers, mut reader) = streaming_reader.into_headers_and_self()?;
     if debug {

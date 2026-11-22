@@ -41,3 +41,61 @@ fn annotate_format_retains_cardinality_ploidy_and_implicit_contigs() {
     assert_eq!(rows[4][10], "0:1,3:1,3:1,3:1,3");
     assert_eq!(rows[5][10], "0:1,.,2:1,.,2:1,.,2:1,.,2");
 }
+
+#[test]
+fn annotate_opens_fresh_ktile_once_and_falls_back_on_invalid_offsets() {
+    use kira_bio_tools::annotate::ktile::{KtileHeader, write_ktile_from_vcf};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.vcf");
+    let annotations = dir.path().join("db.vcf");
+    let tile = dir.path().join("input.vcf.ktile");
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=20>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    std::fs::write(&source, format!("{header}1\t5\t.\tA\tC\t.\tPASS\t.\n")).unwrap();
+    std::fs::write(
+        &annotations,
+        format!("{header}1\t5\trs123\tA\tC\t.\tPASS\t.\n"),
+    )
+    .unwrap();
+
+    let run = |options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+            .current_dir(dir.path())
+            .args(["annotate", "--no-version", "-a", "db.vcf", "-c", "ID"])
+            .args(options)
+            .arg("input.vcf")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let row = stdout.lines().find(|line| !line.starts_with('#')).unwrap();
+        assert_eq!(row.split('\t').nth(2), Some("rs123"));
+        (stdout, String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    let baseline = run(&["--no-ktile"]).0;
+    write_ktile_from_vcf(&source, &tile).unwrap();
+    for options in [
+        &["--no-build-ktile"][..],
+        &["--no-build-ktile", "--mmap-output"],
+    ] {
+        let (output, stderr) = run(options);
+        assert_eq!(output, baseline);
+        assert!(stderr.contains("Using .ktile sidecar (fresh)"));
+        assert_eq!(stderr.matches("[ktile] compressed pool:").count(), 1);
+    }
+
+    let mut bytes = std::fs::read(&tile).unwrap();
+    let header: KtileHeader = bytemuck::pod_read_unaligned(&bytes[..KtileHeader::SIZE]);
+    let offsets = header.line_offsets_off as usize;
+    bytes[offsets..offsets + 8].copy_from_slice(&1u64.to_le_bytes());
+    std::fs::write(&tile, bytes).unwrap();
+    let (output, stderr) = run(&["--no-build-ktile"]);
+    assert_eq!(output, baseline);
+    assert!(stderr.contains(".ktile freshness check failed"));
+    assert_eq!(stderr.matches("[ktile] compressed pool:").count(), 0);
+}

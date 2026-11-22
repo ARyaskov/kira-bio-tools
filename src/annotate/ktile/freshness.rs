@@ -32,6 +32,13 @@ pub fn check_ktile_freshness(
 ) -> std::io::Result<KtileFreshness> {
     let reader = KtileReader::open(ktile_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    freshness_for_reader(&reader, source_path)
+}
+
+pub(crate) fn freshness_for_reader(
+    reader: &KtileReader,
+    source_path: &Path,
+) -> std::io::Result<KtileFreshness> {
     let header = reader.header();
 
     // Sentinel 0 means writer couldn't stat the source (e.g. stdin); treat as Unknown.

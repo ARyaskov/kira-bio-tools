@@ -730,6 +730,32 @@ pub fn annotate_vcf_ani_gpu(
     ram_output: bool,
     ram_max_mb: u32,
 ) -> Result<()> {
+    annotate_vcf_ani_gpu_with_ktile(
+        ani,
+        input,
+        output,
+        columns,
+        bgzf_level,
+        mmap_output,
+        mmap_no_flush,
+        ram_output,
+        ram_max_mb,
+        None,
+    )
+}
+
+pub(crate) fn annotate_vcf_ani_gpu_with_ktile(
+    ani: &AniIndex,
+    input: &Path,
+    output: &Path,
+    columns: &[String],
+    bgzf_level: Option<u32>,
+    mmap_output: bool,
+    mmap_no_flush: bool,
+    ram_output: bool,
+    ram_max_mb: u32,
+    tile: Option<crate::annotate::ktile::KtileReader>,
+) -> Result<()> {
     let total_start = Instant::now();
     let timing = std::env::var("KIRA_BT_TIMING").is_ok();
     if timing {
@@ -754,12 +780,11 @@ pub fn annotate_vcf_ani_gpu(
         .collect();
     eprintln!("[gpu] metadata: {:.3}s", meta_start.elapsed().as_secs_f64());
 
-    let input_format = detect_format(input)?;
     let output_ext = output.extension().and_then(|s| s.to_str()).unwrap_or("");
     let output_wants_bgzf = matches!(output_ext, "gz" | "bgz" | "bgzf");
     let use_bgzf = output_wants_bgzf;
 
-    let input_reader = VcfAnnotationReader::open(input)?;
+    let input_reader = VcfAnnotationReader::open_with_ktile(input, tile)?;
     let streaming_reader = StreamingVcfReader::new(input_reader);
     let (headers, mut reader) = streaming_reader.into_headers_and_self()?;
 

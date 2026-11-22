@@ -70,11 +70,7 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
     //   --no-ktile           — disable ktile entirely (always BGZF+parse)
     //   --no-build-ktile     — use sidecar if present, don't build
     //   --force-build-ktile  — override the size guard, always build
-    //
-    // `UnifiedVcfReader::open` dispatches on the `.ktile` extension to
-    // the mmap-based `KtileSourceReader`, so CPU / GPU / OpenCL backends
-    // all benefit transparently — no per-backend wiring needed.
-    let input_path = resolve_ktile_or_fallback(
+    let (input_path, tile) = resolve_ktile_or_fallback(
         &input_path,
         args.no_ktile,
         !args.no_build_ktile,
@@ -191,12 +187,19 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
                 sink.finish()
             },
         );
-        annotate::cpu_v2::annotate_vcf_ani_v2_with_writer(
+        annotate::cpu_v2::annotate_vcf_ani_v2_output(
             &ani_path,
             &input_path,
+            Path::new("-"),
             &columns,
+            None,
+            false,
+            false,
+            false,
+            0,
             &extra_header_lines,
-            writer,
+            Some(writer),
+            tile,
         )?;
         if let Some(format) = index_format {
             crate::vcf::sink::write_output_index(Some(&out), &format)?;
@@ -206,28 +209,8 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
 
     let scratch = tempfile::tempdir().context("create annotation scratch")?;
     let out_for_annotate = scratch.path().join("annotated.vcf");
-    let mut ran = false;
-
-    #[cfg(feature = "gpu")]
-    if args.gpu && extra_header_lines.is_empty() {
-        eprintln!("[annotate] Using CUDA GPU backend...");
-        let ani = annotate::AniIndex::open(&ani_path)?;
-        annotate::cuda::annotate_vcf_ani_gpu(
-            &ani,
-            &input_path,
-            &out_for_annotate,
-            &columns,
-            bgzf_level,
-            mmap_output,
-            mmap_no_flush,
-            ram_output,
-            ram_max_mb,
-        )?;
-        ran = true;
-    }
-
-    if !ran {
-        annotate::cpu_v2::annotate_vcf_ani_v2_with_extra_headers(
+    let annotate_cpu = |tile| {
+        annotate::cpu_v2::annotate_vcf_ani_v2_output(
             &ani_path,
             &input_path,
             &out_for_annotate,
@@ -238,25 +221,45 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
             ram_output,
             ram_max_mb,
             &extra_header_lines,
-        )?;
-        ran = true;
+            None,
+            tile,
+        )
+    };
+    if cfg!(feature = "gpu") && args.gpu && extra_header_lines.is_empty() {
+        #[cfg(feature = "gpu")]
+        {
+            eprintln!("[annotate] Using CUDA GPU backend...");
+            let ani = annotate::AniIndex::open(&ani_path)?;
+            annotate::cuda::annotate_vcf_ani_gpu_with_ktile(
+                &ani,
+                &input_path,
+                &out_for_annotate,
+                &columns,
+                bgzf_level,
+                mmap_output,
+                mmap_no_flush,
+                ram_output,
+                ram_max_mb,
+                tile,
+            )?;
+        }
+    } else {
+        annotate_cpu(tile)?;
     }
 
-    if ran && ram_output {
+    if ram_output {
         return Ok(());
     }
-    if ran {
-        if needs_postproc {
-            apply_postproc_stream_with_args(&out_for_annotate, &out, &args, postproc)?;
-        } else {
-            let mut reader = BufReader::new(File::open(&out_for_annotate)?);
-            let mut sink = crate::vcf::sink::StreamingVcfSink::new(Some(&out), output_kind);
-            std::io::copy(&mut reader, &mut sink)?;
-            sink.finish()?;
-        }
-        if let Some(format) = &args.write_index {
-            crate::vcf::sink::write_output_index(Some(&out), format)?;
-        }
+    if needs_postproc {
+        apply_postproc_stream_with_args(&out_for_annotate, &out, &args, postproc)?;
+    } else {
+        let mut reader = BufReader::new(File::open(&out_for_annotate)?);
+        let mut sink = crate::vcf::sink::StreamingVcfSink::new(Some(&out), output_kind);
+        std::io::copy(&mut reader, &mut sink)?;
+        sink.finish()?;
+    }
+    if let Some(format) = &args.write_index {
+        crate::vcf::sink::write_output_index(Some(&out), format)?;
     }
     Ok(())
 }
@@ -514,13 +517,15 @@ fn resolve_ktile_or_fallback(
     no_ktile: bool,
     build_if_missing: bool,
     force_build: bool,
-) -> std::path::PathBuf {
+) -> (PathBuf, Option<annotate::ktile::KtileReader>) {
+    use crate::annotate::ktile::freshness::freshness_for_reader;
     use crate::annotate::ktile::{
-        KtileFreshness, check_ktile_freshness, ktile_path_for, write_ktile_from_vcf,
+        KtileFreshness, KtileReader, ktile_path_for, write_ktile_from_vcf,
     };
 
+    let vcf = || (input_path.to_path_buf(), None);
     if no_ktile || input_path == Path::new("-") {
-        return input_path.to_path_buf();
+        return vcf();
     }
 
     let ktile_path = ktile_path_for(input_path);
@@ -566,7 +571,7 @@ fn resolve_ktile_or_fallback(
 
     // Helper: actually build the sidecar, log progress + outcome, and
     // return the ktile_path on success or the VCF path on failure.
-    let do_build = |reason: &str| -> std::path::PathBuf {
+    let do_build = |reason: &str| {
         eprintln!(
             "[annotate] Building .ktile sidecar at {:?} ({}) ...",
             ktile_path, reason
@@ -579,14 +584,14 @@ fn resolve_ktile_or_fallback(
                      subsequent annotate runs against this input will skip BGZF decode.",
                     stats.n_records, mb
                 );
-                ktile_path.clone()
+                (ktile_path.clone(), None)
             }
             Err(e) => {
                 eprintln!(
                     "[annotate] Warning: .ktile build failed ({}), falling back to VCF",
                     e
                 );
-                input_path.to_path_buf()
+                vcf()
             }
         }
     };
@@ -598,15 +603,20 @@ fn resolve_ktile_or_fallback(
         if !build_if_missing {
             eprintln!("[annotate] No .ktile sidecar (auto-build disabled); using VCF.");
         }
-        return input_path.to_path_buf();
+        return vcf();
     }
 
-    match check_ktile_freshness(&ktile_path, input_path) {
-        Ok(KtileFreshness::Fresh) => {
+    let checked_tile = KtileReader::open(&ktile_path).and_then(|tile| {
+        let freshness = freshness_for_reader(&tile, input_path)?;
+        Ok((freshness, tile))
+    });
+    match checked_tile {
+        Ok((KtileFreshness::Fresh, tile)) => {
             eprintln!("[annotate] Using .ktile sidecar (fresh): {:?}", ktile_path);
-            ktile_path
+            (ktile_path, Some(tile))
         }
-        Ok(KtileFreshness::StaleSize { ktile, source }) => {
+        Ok((KtileFreshness::StaleSize { ktile, source }, old)) => {
+            drop(old);
             if build_if_missing && should_autobuild("stale: size mismatch") {
                 do_build(&format!(
                     "stale: size changed {} → {}, auto-rebuilding",
@@ -618,10 +628,11 @@ fn resolve_ktile_or_fallback(
                      Drop --no-build-ktile to auto-rebuild.",
                     ktile, source
                 );
-                input_path.to_path_buf()
+                vcf()
             }
         }
-        Ok(KtileFreshness::StaleMtime { ktile, source }) => {
+        Ok((KtileFreshness::StaleMtime { ktile, source }, old)) => {
+            drop(old);
             if build_if_missing && should_autobuild("stale: mtime mismatch") {
                 do_build(&format!(
                     "stale: mtime changed {} → {}, auto-rebuilding",
@@ -633,17 +644,18 @@ fn resolve_ktile_or_fallback(
                      Drop --no-build-ktile to auto-rebuild.",
                     ktile, source
                 );
-                input_path.to_path_buf()
+                vcf()
             }
         }
-        Ok(KtileFreshness::Unknown) => {
+        Ok((KtileFreshness::Unknown, old)) => {
+            drop(old);
             if build_if_missing && should_autobuild("source metadata missing") {
                 do_build("source metadata missing, auto-rebuilding")
             } else {
                 eprintln!(
                     "[annotate] .ktile lacks source metadata; using VCF (drop --no-build-ktile to rebuild)."
                 );
-                input_path.to_path_buf()
+                vcf()
             }
         }
         Err(e) => {
@@ -651,7 +663,7 @@ fn resolve_ktile_or_fallback(
                 "[annotate] .ktile freshness check failed ({}); using VCF.",
                 e
             );
-            input_path.to_path_buf()
+            vcf()
         }
     }
 }

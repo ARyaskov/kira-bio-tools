@@ -143,6 +143,10 @@ impl UnifiedVcfReader {
         Ok(Self::Ktile(KtileSourceReader::open(path.as_ref())?))
     }
 
+    pub(crate) fn from_ktile(reader: KtileReader) -> Self {
+        Self::Ktile(KtileSourceReader::from_reader(reader))
+    }
+
     pub fn open_for_indexing<P: AsRef<Path>>(path: P) -> Result<Self> {
         Ok(Self::BgzfIndexing(BgzfIndexingReader::open(path)?))
     }
@@ -573,6 +577,10 @@ pub struct KtileSourceReader {
 impl KtileSourceReader {
     pub fn open(path: &Path) -> Result<Self> {
         let reader = KtileReader::open(path).map_err(|_| VcfError::InvalidFormat)?;
+        Ok(Self::from_reader(reader))
+    }
+
+    fn from_reader(reader: KtileReader) -> Self {
         let headers: Vec<String> = reader
             .headers_block()
             .split('\n')
@@ -580,12 +588,12 @@ impl KtileSourceReader {
             .map(|l| l.to_string())
             .collect();
         let contigs = ContigDict::from_header_lines(headers.iter().map(String::as_str));
-        Ok(Self {
+        Self {
             reader,
             cursor: 0,
             headers,
             contigs,
-        })
+        }
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>> {

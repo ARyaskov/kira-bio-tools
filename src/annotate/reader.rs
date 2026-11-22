@@ -3,6 +3,8 @@ use std::path::Path;
 
 use crate::vcf::UnifiedVcfReader;
 
+use super::ktile::KtileReader;
+
 pub struct VcfAnnotationReader {
     inner: UnifiedVcfReader,
     indexed_names: Vec<String>,
@@ -10,15 +12,21 @@ pub struct VcfAnnotationReader {
 
 impl VcfAnnotationReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let inner = UnifiedVcfReader::open(path.as_ref())?;
+        Self::open_with_ktile(path.as_ref(), None)
+    }
+
+    pub(crate) fn open_with_ktile(path: &Path, tile: Option<KtileReader>) -> Result<Self> {
+        let inner = match tile {
+            Some(tile) => UnifiedVcfReader::from_ktile(tile),
+            None => UnifiedVcfReader::open(path)?,
+        };
         let source = if path
-            .as_ref()
             .extension()
             .is_some_and(|extension| extension == "ktile")
         {
-            path.as_ref().with_extension("")
+            path.with_extension("")
         } else {
-            path.as_ref().to_path_buf()
+            path.to_path_buf()
         };
         let indexed_names = crate::csi::find_index_for(&source)
             .map(crate::csi::BinIndex::load)
