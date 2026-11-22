@@ -849,3 +849,43 @@ fn query_can_disable_automatic_newlines() {
     assert_eq!(expected.stdout, b"27");
     assert_eq!(run(&kira(), &args).stdout, expected.stdout);
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn index_count_distinguishes_missing_metadata_from_empty_input() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, rows) in [("empty", ""), ("data", "1\t7\t.\tA\tC\t.\tPASS\t.\n")] {
+        let input = dir.path().join(format!("{name}.vcf"));
+        vcf(&input, &["1"], rows);
+        let packed = packed(&input);
+        let file = packed.to_str().unwrap();
+        let path = PathBuf::from(format!("{file}.csi"));
+        let mut index = kira_bio_tools::csi::BinIndex::load(&path).unwrap();
+        for reference in &mut index.refs {
+            reference.meta = None;
+        }
+        index.save(&path).unwrap();
+        for executable in [kira(), tool("bcftools")] {
+            let result = Command::new(&executable)
+                .args(["index", "-n", file])
+                .output()
+                .unwrap();
+            if rows.is_empty() {
+                assert!(result.status.success());
+                assert_eq!(data(&result.stdout), ["0"]);
+            } else {
+                if executable == kira() {
+                    assert!(!result.status.success());
+                    assert!(String::from_utf8_lossy(&result.stderr).contains("metadata"));
+                } else {
+                    let stats = Command::new(executable)
+                        .args(["index", "-s", file])
+                        .output()
+                        .unwrap();
+                    assert!(!stats.status.success());
+                    assert!(String::from_utf8_lossy(&stats.stderr).contains("metadata"));
+                }
+            }
+        }
+    }
+}

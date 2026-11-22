@@ -169,8 +169,15 @@ fn contig_table(data: &Path, idx: &BinIndex) -> Result<Vec<(String, Option<u64>)
 }
 
 fn print_num(input: &Path) -> Result<()> {
-    let (_, idx) = load_data_and_index(input)?;
-    println!("{}", idx.total_records());
+    let (data, idx) = load_data_and_index(input)?;
+    let count = idx.total_records();
+    if count == 0 && data.exists() && VcfReader::open(&data)?.next_record()?.is_some() {
+        bail!(
+            "index of {} has no record count metadata; rebuild it",
+            data.display()
+        );
+    }
+    println!("{count}");
     Ok(())
 }
 
