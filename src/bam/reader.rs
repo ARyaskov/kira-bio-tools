@@ -218,7 +218,7 @@ fn apply_baq(
     if let Some(q) = key.and_then(|key| cache.as_ref()?.get(&key)) {
         let (_, qual) = lr.seq_qual_mut();
         if q.len() == qual.len() {
-            qual.copy_from_slice(&q);
+            qual.copy_from_slice(q);
             save_baq_delta(lr, &original_quality);
             BAQ_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
