@@ -765,3 +765,34 @@ fn kbi_preserves_first_record_offsets_with_crlf_and_missing_newline() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires bcftools"]
+fn kbi_preserves_every_record_at_a_shared_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("shared.vcf");
+    vcf(
+        &input,
+        &["1"],
+        "1\t7\tfirst\tA\tC\t.\tPASS\t.\n1\t7\tsecond\tA\tG\t.\tPASS\t.\n",
+    );
+    let file = input.to_str().unwrap();
+    let packed = packed(&input);
+    let expected = data(
+        &run(
+            &tool("bcftools"),
+            &["view", "-H", "-r", "1:7", packed.to_str().unwrap()],
+        )
+        .stdout,
+    );
+    assert_eq!(expected.len(), 2);
+    run(&kira(), &["region-index", file]);
+    assert_eq!(
+        data(&run(&kira(), &["region-query", file, "1:7"]).stdout),
+        expected
+    );
+    assert_eq!(
+        data(&run(&kira(), &["region-query", "--count", file, "1:7"]).stdout),
+        ["2"]
+    );
+}

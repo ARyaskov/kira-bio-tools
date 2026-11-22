@@ -92,7 +92,7 @@ impl KbiKeys {
         bytes
     }
 
-    fn from_bytes(bytes: &[u8], n: usize) -> Result<Self> {
+    fn from_bytes(bytes: &[u8], n: usize, allow_duplicates: bool) -> Result<Self> {
         match bytes.first() {
             Some(0) if bytes.len().checked_sub(1) == n.checked_mul(8) => {
                 let keys: Vec<_> = bytes[1..]
@@ -101,10 +101,11 @@ impl KbiKeys {
                     .iter()
                     .map(|chunk| u64::from_le_bytes(*chunk))
                     .collect();
-                if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
-                    return Err(KbiError::InvalidFormat(
-                        "Keys are not strictly ordered".into(),
-                    ));
+                if keys
+                    .windows(2)
+                    .any(|pair| pair[0] > pair[1] || (!allow_duplicates && pair[0] == pair[1]))
+                {
+                    return Err(KbiError::InvalidFormat("Keys are not ordered".into()));
                 }
                 Ok(Self::from_sorted(keys))
             }
@@ -334,7 +335,7 @@ impl KbiIndex {
             }
             KbiKeys::from_sorted(keys)
         } else {
-            KbiKeys::from_bytes(index_bytes, n)?
+            KbiKeys::from_bytes(index_bytes, n, header.version >= 6)?
         };
         let offsets = offset_bytes
             .as_chunks::<8>()

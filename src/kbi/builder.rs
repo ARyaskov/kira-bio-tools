@@ -61,15 +61,6 @@ impl KbiBuilder {
             return Err(KbiError::EmptyDataset);
         }
         self.entries.par_sort_by_key(|(key, _)| *key);
-        let original_len = self.entries.len();
-        self.entries.dedup_by_key(|entry| entry.0);
-        let dup_count = original_len - self.entries.len();
-        if dup_count > 0 {
-            eprintln!(
-                "KBI: {} records share a position with an earlier record and are not point-addressable",
-                dup_count
-            );
-        }
         if self.entries.len() > u32::MAX as usize {
             return Err(KbiError::InvalidFormat("Too many entries".into()));
         }

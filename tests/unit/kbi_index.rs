@@ -57,19 +57,26 @@ fn kbi_public_queries_match_first_inserted_btree_oracle() {
     entries.extend_from_slice(&[(0, 10, 777), (0, u32::MAX, 888), (1, 0, 1)]);
     let mut oracle = BTreeMap::new();
     for &(chr, pos, offset) in &entries {
-        oracle.entry((chr, pos)).or_insert(offset);
+        oracle
+            .entry((chr, pos))
+            .or_insert_with(Vec::new)
+            .push(offset);
     }
     let built = build_index(&entries);
     let loaded = load_bytes(&saved_bytes(&built)).unwrap();
     for index in [&built, &loaded] {
-        assert_eq!(index.len(), oracle.len());
+        assert_eq!(index.len(), entries.len());
         assert!(!index.is_empty());
         let query_keys: Vec<_> = (0..3)
             .flat_map(|chr| (0..1500).map(move |pos| GenomicKey::new(chr, pos)))
             .collect();
         let expected: Vec<_> = query_keys
             .iter()
-            .map(|k| oracle.get(&(k.chr(), k.position())).copied())
+            .map(|k| {
+                oracle
+                    .get(&(k.chr(), k.position()))
+                    .map(|offsets| offsets[0])
+            })
             .collect();
         assert_eq!(index.get_batch(&query_keys), expected);
         for (key, expected) in query_keys.into_iter().zip(expected) {
@@ -89,8 +96,9 @@ fn kbi_public_queries_match_first_inserted_btree_oracle() {
             ] {
                 let expected: Vec<_> = oracle
                     .iter()
-                    .filter_map(|(&(c, pos), &offset)| {
-                        (c == chr && start <= pos && pos <= end).then_some((pos, offset))
+                    .filter(|&(&(c, pos), _)| c == chr && start <= pos && pos <= end)
+                    .flat_map(|(&(_, pos), offsets)| {
+                        offsets.iter().map(move |&offset| (pos, offset))
                     })
                     .collect();
                 assert_eq!(index.range(chr, start, end), expected);
@@ -133,7 +141,7 @@ fn kbi_empty_and_singleton_boundaries() {
 }
 
 #[test]
-fn kbi_compact_keys_remove_duplicate_keys_and_slot_table() {
+fn kbi_compact_keys_omit_the_legacy_slot_table() {
     let entries: Vec<_> = (0..20_000)
         .map(|pos| (0, pos * 2, u64::MAX - pos as u64))
         .collect();
@@ -141,7 +149,7 @@ fn kbi_compact_keys_remove_duplicate_keys_and_slot_table() {
     let bytes = saved_bytes(&index);
     assert!(matches!(&index.keys, KbiKeys::Compact(_)));
     assert_eq!(bytes[80], 1);
-    assert_eq!(&bytes[..8], b"KBIV0005");
+    assert_eq!(&bytes[..8], b"KBIV0006");
     assert_eq!(u64_at(&bytes, 40), u64_at(&bytes, 48));
     assert_eq!(u64_at(&bytes, 56), u64_at(&bytes, 72));
     assert_eq!(u64_at(&bytes, 64), 0);
@@ -167,7 +175,7 @@ fn kbi_compact_keys_remove_duplicate_keys_and_slot_table() {
 }
 
 #[test]
-fn kbi_v5_rejects_malformed_header_and_metadata() {
+fn kbi_v6_rejects_malformed_header_and_metadata() {
     let valid = saved_bytes(&build_index(&[(0, 10, 100), (1, 20, 3)]));
     for (offset, value) in [
         (16, 0),
@@ -315,7 +323,7 @@ fn kbi_v4_rejects_malformed_sections_keys_and_exact_slot_mapping() {
 }
 
 #[test]
-fn kbi_v5_rejects_invalid_raw_and_compact_key_payloads() {
+fn kbi_v6_rejects_invalid_raw_and_compact_key_payloads() {
     let valid = saved_bytes(&build_index(&[(0, 10, 100), (1, 20, 3)]));
     assert_eq!(valid[80], 0);
     let mut malformed = valid.clone();
@@ -323,6 +331,9 @@ fn kbi_v5_rejects_invalid_raw_and_compact_key_payloads() {
     assert!(load_bytes(&malformed).is_err());
     let mut malformed = valid.clone();
     put_u64(&mut malformed, 89, u64_at(&valid, 81));
+    assert!(load_bytes(&malformed).is_ok());
+    malformed[..8].copy_from_slice(b"KBIV0005");
+    malformed[8..12].copy_from_slice(&5u32.to_le_bytes());
     assert!(load_bytes(&malformed).is_err());
     let mut malformed = valid.clone();
     put_u64(&mut malformed, 81, u64_at(&valid, 89));
