@@ -56,7 +56,7 @@ pub struct SolidArgs {
 
     /// Minimum read mapping quality for the mpileup stage. Applied IN-STREAM during the in-memory
     /// pileup (no intermediate BAM is written). 20 matches the validated `samtools view -q 20` step.
-    #[arg(long = "mpileup-min-mq", default_value_t = 0)]
+    #[arg(long = "mpileup-min-mq", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=255))]
     pub mpileup_min_mq: u32,
 
     /// Minimum base quality for the mpileup stage. 6 is the validated chr20 optimum
@@ -136,4 +136,28 @@ pub struct SolidArgs {
     /// Output VCF path — the only artifact written to disk.
     #[arg(short = 'o', long = "output", value_name = "VCF")]
     pub output: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_quality_must_fit_in_one_byte() {
+        let parse = |quality| {
+            SolidArgs::try_parse_from([
+                "solid",
+                "--aligner-ref",
+                "reference.fa",
+                "--aligner-r1",
+                "reads.fq",
+                "--output",
+                "output.vcf",
+                "--mpileup-min-mq",
+                quality,
+            ])
+        };
+        assert_eq!(parse("255").unwrap().mpileup_min_mq, 255);
+        assert!(parse("256").is_err());
+    }
 }

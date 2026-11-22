@@ -41,7 +41,7 @@ pub struct MpileupArgs {
     #[arg(short = 'D', long = "max-idepth")]
     pub max_idepth: Option<u32>,
 
-    #[arg(short = 'q', long = "min-MQ", default_value_t = 0)]
+    #[arg(short = 'q', long = "min-MQ", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=255))]
     pub min_mq: u32,
 
     /// Skip bases below this quality: 13 in the kira layout, 1 (bcftools 1.19's
