@@ -191,9 +191,13 @@ pub fn cmd_region_query(args: RegionQueryArgs) -> Result<()> {
             let region = Region::parse(region_str)
                 .ok_or_else(|| anyhow::anyhow!("Invalid region: {}", region_str))?;
             let (start, end) = region.bounds();
+            if args.count {
+                total_count += index.count_by_name(&region.chr, start, end);
+                continue;
+            }
             let results = index.range_by_name(&region.chr, start, end);
             total_count += results.len();
-            if !args.count {
+            if !results.is_empty() {
                 let fetcher = match fetcher.as_mut() {
                     Some(f) => f,
                     None => fetcher.insert(LineFetcher::open(&args.file)?),

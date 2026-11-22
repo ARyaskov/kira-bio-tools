@@ -102,6 +102,10 @@ fn kbi_public_queries_match_first_inserted_btree_oracle() {
                     })
                     .collect();
                 assert_eq!(index.range(chr, start, end), expected);
+                assert_eq!(
+                    index.count_by_name(["chr1", "chr2", "empty"][chr as usize], start, end),
+                    expected.len()
+                );
                 assert_eq!(index.has_range(chr, start, end), !expected.is_empty());
                 assert_eq!(
                     index.range_by_name(["chr1", "chr2", "empty"][chr as usize], start, end),

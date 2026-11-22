@@ -218,6 +218,17 @@ impl KbiIndex {
             .is_empty()
     }
 
+    pub fn count_by_name(&self, chrom: &str, start_pos: u32, end_pos: u32) -> usize {
+        self.contigs.id(chrom).map_or(0, |id| {
+            self.keys
+                .bounds(
+                    GenomicKey::new(id, start_pos).as_u64(),
+                    GenomicKey::new(id, end_pos).as_u64(),
+                )
+                .len()
+        })
+    }
+
     pub fn contigs_with_records(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (id, name, _) in self.contigs.iter() {
