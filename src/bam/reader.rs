@@ -71,8 +71,6 @@ pub fn apply_hmm_baq_to_reads_masked(
 ) {
     use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
     use rayon::prelude::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let total = reads.len() as u64;
     if total == 0 {
@@ -96,20 +94,6 @@ pub fn apply_hmm_baq_to_reads_masked(
     } else {
         ProgressDrawTarget::stderr_with_hz(2)
     });
-    let counter = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = {
-        let counter = Arc::clone(&counter);
-        let stop = Arc::clone(&stop);
-        let pb_clone = pb.clone();
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                pb_clone.set_position(counter.load(Ordering::Relaxed));
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            pb_clone.set_position(counter.load(Ordering::Relaxed));
-        })
-    };
 
     const BATCH: usize = 256;
     let needs = needs_baq;
@@ -127,13 +111,15 @@ pub fn apply_hmm_baq_to_reads_masked(
                 }
                 session.apply(lr, ref_names);
             }
-            counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            if !no_pb {
+                pb.inc(batch.len() as u64);
+            }
         },
     );
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = ticker.join();
-    pb.finish_with_message("BAQ done");
+    if !no_pb {
+        pb.finish_with_message("BAQ done");
+    }
 }
 
 /// BAQ and NM down-weighting for one read; a no-op when its contig is not in

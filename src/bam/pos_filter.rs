@@ -138,8 +138,6 @@ pub fn pre_scan(
     min_alt_reads: u32,
 ) -> PreScan {
     use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     // Flatten records, but keep stable per-read indexing per sample so the
     // returned needs_baq aligns with the original Vec<LiveRead> slot.
@@ -174,20 +172,6 @@ pub fn pre_scan(
     } else {
         ProgressDrawTarget::stderr_with_hz(2)
     });
-    let counter = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = {
-        let counter = Arc::clone(&counter);
-        let stop = Arc::clone(&stop);
-        let pb_clone = pb.clone();
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                pb_clone.set_position(counter.load(Ordering::Relaxed));
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            pb_clone.set_position(counter.load(Ordering::Relaxed));
-        })
-    };
 
     // Per-thread partial results: (positions per ref, per-read needs_baq for a range of indices).
     struct Partial {
@@ -219,7 +203,9 @@ pub fn pre_scan(
                 let nb = scan_read(lr, fasta, ref_names, &mut positions);
                 needs_baq_range.push((gbase + k, nb));
             }
-            counter.fetch_add((hi - lo) as u64, Ordering::Relaxed);
+            if !no_pb {
+                pb.inc((hi - lo) as u64);
+            }
             Partial {
                 positions,
                 needs_baq_range,
@@ -227,9 +213,9 @@ pub fn pre_scan(
         })
         .collect();
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = ticker.join();
-    pb.finish_with_message("SCAN done");
+    if !no_pb {
+        pb.finish_with_message("SCAN done");
+    }
 
     // Merge needs_baq
     let mut needs_baq = vec![false; total_reads];
