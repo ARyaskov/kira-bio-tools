@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -131,16 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let (notification_sender, notifications) = mpsc::channel();
+    let notification_directory = app.borrow().directory.clone();
     window.window().on_close_requested(move || {
         let sender = notification_sender.clone();
+        let directory = notification_directory.clone();
         std::thread::spawn(move || {
-            let result = notify_rust::Notification::new()
-                .appname(APP_NAME)
-                .summary(APP_NAME)
-                .body("The application is still running in the system tray.")
-                .show()
-                .map(|_| ())
-                .map_err(|error| error.to_string());
+            let result = send_tray_notification(&directory).map_err(|error| error.to_string());
             let _ = sender.send(result);
         });
         CloseRequestResponse::HideWindow
@@ -175,6 +171,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = run.handle.join();
     }
     result?;
+    Ok(())
+}
+
+fn send_tray_notification(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .appname(APP_NAME)
+        .summary(APP_NAME)
+        .body("The application is still running in the system tray.");
+    #[cfg(windows)]
+    {
+        const APP_ID: &str = "Kira.BioTools.DistributedClient";
+        const ICON_BYTES: &[u8] = include_bytes!("../assets/solid.png");
+
+        let directory = std::path::absolute(directory)?;
+        let icon = directory.join("notification-icon.png");
+        if !fs::read(&icon).is_ok_and(|existing| existing == ICON_BYTES) {
+            fs::create_dir_all(&directory)?;
+            let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+            file.write_all(ICON_BYTES)?;
+            file.persist(&icon)?;
+        }
+        let registration = windows_registry::CURRENT_USER
+            .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
+        registration.set_string("DisplayName", APP_NAME)?;
+        registration.set_hstring("IconUri", &icon.as_path().into())?;
+        notification.app_id(APP_ID);
+    }
+    #[cfg(not(windows))]
+    let _ = directory;
+    notification.show()?;
     Ok(())
 }
 

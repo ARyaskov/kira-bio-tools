@@ -39,6 +39,8 @@ assignment in **Settings**. **Processing** displays the sample, reference, progr
 and local history. **Diagnostics** shows the live log and can export it for sharing.
 Closing the window hides it in the tray and sends a desktop notification.
 **Stop and Exit** in the tray menu stops the worker and quits the client.
+On Windows, run `kira-bt-distributed-client.exe` directly. It opens as a GUI
+and registers its notification sender for the current user when needed.
 On GNOME, enable support for AppIndicator tray icons.
 The current client accepts local job directories. Server delivery is a future integration.
 
