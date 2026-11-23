@@ -24,21 +24,22 @@ cargo build --release
 
 Binary name: `kira-bt`
 
-### SOLID desktop client
+### kira-bt distributed client
 
 The standalone Rust 1.100+ / Slint client builds separately from `kira-bt`.
 
 ```bash
-cargo build --locked --manifest-path gui/Cargo.toml
-cargo run --locked --manifest-path gui/Cargo.toml
+cargo build --locked --manifest-path client-gui/Cargo.toml
+cargo run --locked --manifest-path client-gui/Cargo.toml
 ```
 
 Use a matching build of `kira-bt` as the worker executable. Export a batch with
 `solid --export-jobs` and enter the job directory, reference FASTA and worker
 assignment in **Settings**. **Processing** displays the sample, reference, progress
 and local history. **Diagnostics** shows the live log and can export it for sharing.
-Closing the window hides it in the tray. **Stop and Exit** in the tray menu stops
-the worker and quits the client. On GNOME, enable support for AppIndicator tray icons.
+Closing the window hides it in the tray and sends a desktop notification.
+**Stop and Exit** in the tray menu stops the worker and quits the client.
+On GNOME, enable support for AppIndicator tray icons.
 The current client accepts local job directories. Server delivery is a future integration.
 
 ## Runtime Flags

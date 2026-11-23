@@ -27,6 +27,7 @@ slint::include_modules!();
 
 const LIVE_LOG_LINES: usize = 300;
 const HISTORY_LIMIT: usize = 100;
+const APP_NAME: &str = "kira-bt distributed client";
 
 struct ActiveRun {
     stop: Arc<AtomicBool>,
@@ -49,7 +50,8 @@ struct App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = std::env::var_os("KIRA_SOLID_CLIENT_DATA_DIR")
+    let directory = std::env::var_os("KIRA_BT_DISTRIBUTED_CLIENT_DATA_DIR")
+        .or_else(|| std::env::var_os("KIRA_SOLID_CLIENT_DATA_DIR"))
         .map(PathBuf::from)
         .or_else(|| {
             ProjectDirs::from("org", "Kira", "SOLID Client")
@@ -128,9 +130,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    window
-        .window()
-        .on_close_requested(|| CloseRequestResponse::HideWindow);
+    let (notification_sender, notifications) = mpsc::channel();
+    window.window().on_close_requested(move || {
+        let sender = notification_sender.clone();
+        std::thread::spawn(move || {
+            let result = notify_rust::Notification::new()
+                .appname(APP_NAME)
+                .summary(APP_NAME)
+                .body("The application is still running in the system tray.")
+                .show()
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        CloseRequestResponse::HideWindow
+    });
 
     let timer = Timer::default();
     let weak = window.as_weak();
@@ -138,6 +152,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
         if let Some(window) = weak.upgrade() {
             let mut app = owner.borrow_mut();
+            for notification in notifications.try_iter() {
+                match notification {
+                    Ok(()) => app.write_log("System tray notification submitted"),
+                    Err(error) => {
+                        app.write_log(&format!("Cannot send system tray notification: {error}"))
+                    }
+                }
+            }
             app.poll(&window);
             if app.quitting && app.active.is_none() {
                 let _ = slint::quit_event_loop();
@@ -184,7 +206,7 @@ impl App {
             quitting: false,
         };
         app.refresh_history(window);
-        app.write_log("SOLID Client started");
+        app.write_log(&format!("{APP_NAME} started"));
         for issue in issues {
             window.set_notice(issue.clone().into());
             app.write_log(&issue);
@@ -505,4 +527,33 @@ fn open_log(path: &Path) -> std::io::Result<File> {
         return File::create(path);
     }
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize};
+
+    #[test]
+    fn sidebar_tabs_open_on_the_first_click() {
+        i_slint_backend_testing::init_no_event_loop();
+        let client = ClientWindow::new().unwrap();
+        let window = client.window();
+        window.set_size(LogicalSize::new(1060.0, 710.0));
+        client.show().unwrap();
+
+        assert_eq!(client.get_page(), 0);
+        for (position, page) in [
+            (LogicalPosition::new(75.0, 178.0), 1),
+            (LogicalPosition::new(174.0, 230.0), 2),
+            (LogicalPosition::new(21.0, 126.0), 0),
+        ] {
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            assert_eq!(client.get_page(), page);
+        }
+    }
 }
