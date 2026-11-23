@@ -1,0 +1,213 @@
+#![cfg(feature = "cli")]
+
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BOUNDARY: usize = 1_000_000;
+const CONTIGS: [&str; 2] = ["chrZ", "chrA"];
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    reference: PathBuf,
+    reads: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let reference = directory.path().join("ref.fa");
+        let reads = directory.path().join("reads.fq");
+        let mut fasta = BufWriter::new(File::create(&reference).unwrap());
+        let mut fastq = BufWriter::new(File::create(&reads).unwrap());
+        let quality = "I".repeat(150);
+        let mut seed = 0x2a3344_u64;
+        for contig in CONTIGS {
+            let mut sequence = vec![b'N'; BOUNDARY - 400];
+            sequence.extend((0..800).map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(seed >> 62) as usize]
+            }));
+            writeln!(fasta, ">{contig}").unwrap();
+            for line in sequence.chunks(80) {
+                fasta.write_all(line).unwrap();
+                fasta.write_all(b"\n").unwrap();
+            }
+
+            let mut donor = sequence.clone();
+            for position in [BOUNDARY - 10, BOUNDARY + 10] {
+                donor[position] = if sequence[position] == b'A' {
+                    b'C'
+                } else {
+                    b'A'
+                };
+            }
+            for (name, start, count, alternate) in [
+                ("early", BOUNDARY - 175, 12, false),
+                ("bridge", BOUNDARY - 100, 16, true),
+                ("late", BOUNDARY - 30, 1, true),
+                ("next", BOUNDARY + 80, 1, false),
+            ] {
+                for i in 0..count {
+                    let bases = if alternate && i == 0 {
+                        &donor
+                    } else {
+                        &sequence
+                    };
+                    let read = std::str::from_utf8(&bases[start..start + 150]).unwrap();
+                    writeln!(fastq, "@{contig}-{name}{i}\n{read}\n+\n{quality}").unwrap();
+                }
+            }
+        }
+        fasta.flush().unwrap();
+        fastq.flush().unwrap();
+        Self {
+            directory,
+            reference,
+            reads,
+        }
+    }
+
+    fn solid_command(&self, max_depth: &str) -> Command {
+        let mut command = command();
+        command
+            .args(["solid", "--aligner-ref"])
+            .arg(&self.reference)
+            .arg("--aligner-r1")
+            .arg(&self.reads)
+            .args(["--threads", "1", "--call", "--mpileup-max-depth", max_depth])
+            .args(["--mpileup-annotate", "AD,DP", "--mpileup-nm-weight", "off"])
+            .args(["--mpileup-indel-realign", "off"]);
+        command
+    }
+}
+
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
+    command
+        .env("KIRA_BT_NO_PROGRESS", "1")
+        .env_remove("KIRA_SOLID_DUMP_BAM");
+    command
+}
+
+fn jobs(action: &str, jobs: &Path, args: &[&OsStr]) -> Output {
+    command()
+        .args(["solid-jobs", action, "--jobs"])
+        .arg(jobs)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn worker(jobs_dir: &Path, reference: &Path, index: &str) -> Output {
+    jobs(
+        "run",
+        jobs_dir,
+        &[
+            OsStr::new("--reference"),
+            reference.as_os_str(),
+            OsStr::new("--worker-index"),
+            OsStr::new(index),
+            OsStr::new("--workers"),
+            OsStr::new("2"),
+        ],
+    )
+}
+
+fn collect(jobs_dir: &Path, output: &Path) -> Output {
+    jobs(
+        "collect",
+        jobs_dir,
+        &[OsStr::new("--output"), output.as_os_str()],
+    )
+}
+
+fn require_success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn two_workers_reproduce_the_whole_capped_solid_vcf() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let whole = dir.join("whole.vcf");
+    let uncapped = dir.join("uncapped.vcf");
+    let jobs_dir = dir.join("jobs");
+    let merged = dir.join("merged.vcf");
+    for (output, cap) in [(&whole, "12"), (&uncapped, "0")] {
+        require_success(
+            fixture
+                .solid_command(cap)
+                .arg("-o")
+                .arg(output)
+                .output()
+                .unwrap(),
+        );
+    }
+    let baseline = fs::read_to_string(&whole).unwrap();
+    assert_ne!(baseline, fs::read_to_string(&uncapped).unwrap());
+    for contig in CONTIGS {
+        for position in [BOUNDARY - 9, BOUNDARY + 11] {
+            assert!(
+                baseline.lines().any(|line| {
+                    let mut fields = line.split('\t');
+                    fields.next() == Some(contig)
+                        && fields.next().and_then(|p| p.parse::<usize>().ok()) == Some(position)
+                }),
+                "{contig}:{position} missing from whole VCF"
+            );
+        }
+    }
+
+    require_success(
+        fixture
+            .solid_command("12")
+            .args(["--window-mb", "1", "--export-jobs"])
+            .arg(&jobs_dir)
+            .output()
+            .unwrap(),
+    );
+    let wrong_reference = dir.join("wrong.fa");
+    let mut wrong_bases = fs::read(&fixture.reference).unwrap();
+    let base_offset = wrong_bases.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    wrong_bases[base_offset] = b'T';
+    fs::write(&wrong_reference, wrong_bases).unwrap();
+    assert!(!worker(&jobs_dir, &wrong_reference, "0").status.success());
+
+    require_success(worker(&jobs_dir, &fixture.reference, "0"));
+    let worker_zero = fs::read_to_string(jobs_dir.join("results/00000000.vcf")).unwrap();
+    assert!(worker_zero.lines().any(|line| line.starts_with("chrZ\t")));
+    assert!(!jobs_dir.join("results/00000001.vcf").exists());
+    assert!(!collect(&jobs_dir, &merged).status.success());
+    assert!(!merged.exists());
+
+    let other_reference = dir.join("worker-1-ref.fa");
+    fs::copy(&fixture.reference, &other_reference).unwrap();
+    require_success(worker(&jobs_dir, &other_reference, "1"));
+    let worker_one = fs::read_to_string(jobs_dir.join("results/00000001.vcf")).unwrap();
+    assert!(worker_one.lines().any(|line| line.starts_with("chrA\t")));
+    fs::write(dir.join("worker-1-ref.fa.fai"), b"").unwrap();
+    let wrong_index = worker(&jobs_dir, &other_reference, "1");
+    assert!(!wrong_index.status.success());
+    assert!(String::from_utf8_lossy(&wrong_index.stderr).contains("reference .fai does not match"));
+    require_success(jobs(
+        "run",
+        &jobs_dir,
+        &[
+            OsStr::new("--reference"),
+            fixture.reference.as_os_str(),
+            OsStr::new("--job"),
+            OsStr::new("0"),
+        ],
+    ));
+    require_success(collect(&jobs_dir, &merged));
+    assert_eq!(fs::read(merged).unwrap(), baseline.as_bytes());
+}

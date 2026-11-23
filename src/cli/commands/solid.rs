@@ -25,9 +25,20 @@ use kira_ls_aligner::io::read_reference;
 /// Fused align → sort/markdup → mpileup → call pipeline in a single process.
 /// Records flow in memory between stages; only the output VCF touches disk.
 pub fn cmd_solid(args: SolidArgs) -> Result<()> {
+    if let Some(dir) = &args.export_jobs {
+        anyhow::ensure!(
+            args.window_mb > 0 && args.mpileup_max_depth > 0,
+            "--export-jobs requires --window-mb and --mpileup-max-depth greater than zero"
+        );
+        anyhow::ensure!(
+            !dir.try_exists()?,
+            "job directory already exists: {}",
+            dir.display()
+        );
+    }
     let call_cfg = build_call_config(&args)?;
     eprintln!(
-        "[KIRA_SOLID] fused pipeline (in-memory): align -> sort/markdup -> mpileup{}",
+        "[KIRA_SOLID] fused pipeline: align -> sort/markdup -> mpileup{}",
         if call_cfg.is_some() { " -> call" } else { "" }
     );
 
@@ -347,7 +358,10 @@ fn run_windowed(
     use super::solid_windows::resolve_tmpdir;
 
     let window_len = args.window_mb.saturating_mul(1_000_000).max(1_000_000);
-    let tmp_root = resolve_tmpdir(args.window_tmpdir.as_deref(), &args.output);
+    let tmp_root = match &args.export_jobs {
+        Some(dir) => resolve_tmpdir(None, dir),
+        None => resolve_tmpdir(args.window_tmpdir.as_deref(), &args.output),
+    };
     std::fs::create_dir_all(&tmp_root).context("create window scratch root")?;
     let scratch_guard = tempfile::Builder::new()
         .prefix("kira-solid-win-")
@@ -361,7 +375,8 @@ fn run_windowed(
 
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
-    let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
+    let header_bytes = aligner.sam_header_bytes(&index).context("SAM header")?;
+    let header = parse_header(&header_bytes)?;
     let mark_before_pileup = args.bam_markdup && args.mpileup_max_depth > 0;
     let measure_lengths = nm_weight_enabled(args);
     let mut lengths = ReadLengths::default();
@@ -425,32 +440,41 @@ fn run_windowed(
         t.elapsed().as_secs_f64()
     );
 
+    if let Some(dir) = &args.export_jobs {
+        super::solid_jobs::export_jobs(
+            &scratch,
+            args,
+            &header_bytes,
+            sample,
+            &windows,
+            mean_read_len,
+        )?;
+        std::fs::create_dir(dir)
+            .with_context(|| format!("reserve job directory {}", dir.display()))?;
+        for entry in std::fs::read_dir(&scratch)? {
+            let entry = entry?;
+            if entry.file_name() == "manifest.json" {
+                continue;
+            }
+            std::fs::rename(entry.path(), dir.join(entry.file_name()))?;
+        }
+        std::fs::rename(scratch.join("manifest.json"), dir.join("manifest.json"))?;
+        eprintln!("[KIRA_SOLID] exported jobs to {}", dir.display());
+        return Ok(());
+    }
+
     let mut out =
         BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let t = std::time::Instant::now();
-    if let Some(cfg) = call_cfg {
-        let mut sink = CallSink::new(&mut out, cfg.clone()).context("call stage")?;
-        run_windowed_pileup(
-            args,
-            mp_args,
-            &header,
-            sample,
-            &windows,
-            mean_read_len,
-            &mut sink,
-        )?;
-        sink.finish().context("call stage")?;
-    } else {
-        run_windowed_pileup(
-            args,
-            mp_args,
-            &header,
-            sample,
-            &windows,
-            mean_read_len,
-            &mut out,
-        )?;
-    }
+    write_windowed_vcf(
+        args,
+        (mp_args, call_cfg),
+        &header,
+        sample,
+        &windows,
+        mean_read_len,
+        &mut out,
+    )?;
     out.flush().context("flush VCF")?;
     eprintln!(
         "[KIRA_SOLID] called {} window(s) -> {} in {:.1}s",
@@ -458,6 +482,54 @@ fn run_windowed(
         args.output.display(),
         t.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+pub(super) fn run_exported_contig<W: Write>(
+    args: &SolidArgs,
+    header: &sam::Header,
+    sample: &str,
+    windows: &[SpilledWindow],
+    mean_read_len: Option<usize>,
+    out: &mut W,
+) -> Result<()> {
+    let mp_args = build_mpileup_args(args)?;
+    let call_cfg = build_call_config(args)?;
+    write_windowed_vcf(
+        args,
+        (&mp_args, call_cfg.as_ref()),
+        header,
+        sample,
+        windows,
+        mean_read_len,
+        out,
+    )
+}
+
+fn write_windowed_vcf<W: Write>(
+    args: &SolidArgs,
+    (mp_args, call_cfg): (&MpileupArgs, Option<&CallConfig>),
+    header: &sam::Header,
+    sample: &str,
+    windows: &[SpilledWindow],
+    mean_read_len: Option<usize>,
+    out: &mut W,
+) -> Result<()> {
+    if let Some(cfg) = call_cfg {
+        let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
+        run_windowed_pileup(
+            args,
+            mp_args,
+            header,
+            sample,
+            windows,
+            mean_read_len,
+            &mut sink,
+        )?;
+        sink.finish().context("call stage")?;
+    } else {
+        run_windowed_pileup(args, mp_args, header, sample, windows, mean_read_len, out)?;
+    }
     Ok(())
 }
 
@@ -532,7 +604,12 @@ fn run_windowed_pileup<W: Write>(
                 .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
             fasta.evict_except(name);
             let mut reads = contig_windows.iter().map(|window| {
-                let (_, mut records) = window.load().context("load window")?;
+                let (window_header, mut records) = window.load().context("load window")?;
+                anyhow::ensure!(
+                    window_header.reference_sequences() == header.reference_sequences(),
+                    "reference dictionary differs in spill {}",
+                    window.path.display()
+                );
                 if args.bam_markdup {
                     records.sort_unstable_by_key(spill_order);
                 }

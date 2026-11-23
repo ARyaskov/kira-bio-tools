@@ -8,7 +8,7 @@ use clap::Parser;
 /// Aligner-stage options use the `--aligner-*` prefix (mirroring kira-ls-aligner
 /// `mem`), the in-memory BAM stage uses `--bam-*`, mpileup uses `--mpileup-*`,
 /// and the optional caller uses `--call-*`.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SolidArgs {
     /// Reference FASTA (shared by the aligner and mpileup/BAQ).
     #[arg(long = "aligner-ref", value_name = "REF")]
@@ -133,8 +133,22 @@ pub struct SolidArgs {
     #[arg(long = "window-tmpdir", value_name = "DIR")]
     pub window_tmpdir: Option<PathBuf>,
 
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Export coordinate windows as jobs for solid-jobs"
+    )]
+    pub export_jobs: Option<PathBuf>,
+
     /// Output VCF path — the only artifact written to disk.
-    #[arg(short = 'o', long = "output", value_name = "VCF")]
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "VCF",
+        required = false,
+        required_unless_present = "export_jobs",
+        default_value_if("export_jobs", clap::builder::ArgPredicate::IsPresent, "calls.vcf")
+    )]
     pub output: PathBuf,
 }
 

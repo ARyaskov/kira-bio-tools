@@ -345,6 +345,7 @@ impl WindowSpiller {
                 path: window_path(&dir, id),
                 records: window.records,
                 window_len,
+                remove_after_read: true,
             })
             .collect())
     }
@@ -357,9 +358,20 @@ pub struct SpilledWindow {
     pub path: PathBuf,
     pub records: u64,
     window_len: u32,
+    remove_after_read: bool,
 }
 
 impl SpilledWindow {
+    pub(super) fn from_export(id: WindowId, path: PathBuf, records: u64, window_len: u32) -> Self {
+        Self {
+            id,
+            path,
+            records,
+            window_len,
+            remove_after_read: false,
+        }
+    }
+
     /// Window width in bases.
     pub fn window_len(&self) -> usize {
         self.window_len as usize
@@ -385,15 +397,36 @@ impl SpilledWindow {
             .with_context(|| format!("open window spill {}", self.path.display()))?;
         let mut reader = bam::io::Reader::new(file);
         let header = reader.read_header().context("read spill header")?;
-        let mut out = Vec::with_capacity(self.records as usize);
+        let mut out = Vec::new();
+        out.try_reserve_exact(usize::try_from(self.records)?)
+            .context("reserve spill records")?;
         for rec in reader.record_bufs(&header) {
-            out.push(rec.context("read spill record")?);
+            let rec = rec.context("read spill record")?;
+            if !self.remove_after_read {
+                let start_window = rec
+                    .alignment_start()
+                    .map(|start| (usize::from(start) - 1) / self.window_len());
+                anyhow::ensure!(
+                    rec.reference_sequence_id() == Some(self.id.0)
+                        && start_window == Some(self.id.1 as usize),
+                    "record lies outside exported window {:?}",
+                    self.id
+                );
+            }
+            out.push(rec);
         }
+        anyhow::ensure!(
+            out.len() as u64 == self.records,
+            "wrong record count in spill {}",
+            self.path.display()
+        );
         Ok((header, out))
     }
 
     pub fn remove(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.remove_after_read {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

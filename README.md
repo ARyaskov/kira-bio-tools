@@ -74,7 +74,7 @@ kira-bt stats -- -s - in.vcf.gz
 Commands: `annotate-index`, `annotate`, `annotate-serve`, `db-build`, `tabix`,
 `region-index`, `region-query`, `stat`, `list`, `header`, `head`, `norm`,
 `filter`, `gtcheck`, `csq`, `consensus`, `concat`, `call`, `mpileup`, `stats`,
-`merge`, `isec`, `view`, `samview`, `solid`, `tile`.
+`merge`, `isec`, `view`, `samview`, `solid`, `solid-jobs`, `tile`.
 
 **2. Native flags plus a passthrough tail.** These accept extra
 bcftools-compatible arguments after `--`:
@@ -112,9 +112,10 @@ Commands: `query`, `cnv`.
 
 - `solid`  
   FASTQ → VCF in one process: align → coordinate-sort → markdup → mpileup →
-  call, entirely in memory. The output VCF is the only file written to disk.
+  call. The default mode holds alignments in memory.
 
-  Required: `--aligner-ref <REF>`, `--aligner-r1 <R1>`, `-o/--output <VCF>`.
+  Required inputs are `--aligner-ref <REF>` and `--aligner-r1 <R1>`. Use
+  `-o/--output <VCF>` for a local run or `--export-jobs <DIR>` to export jobs.
 
   Aligner stage: `--aligner-r2`, `--aligner-index`, `--aligner-rg`,
   `--aligner-insert-size`, `--aligner-batch`.
@@ -152,6 +153,27 @@ Commands: `query`, `cnv`.
 
   Debug aid: `KIRA_SOLID_DUMP_BAM=<path>` writes the post-markdup BAM so a fused
   run can be compared against a step-by-step one. Non-windowed runs only.
+
+- `solid-jobs`
+
+  Shared-directory execution for the capped, windowed `solid` pileup and caller.
+  The coordinator aligns and exports the work once. Each worker processes complete
+  contigs in windows so the depth limit carries across window boundaries. Use the
+  same `kira-bt` build, reference FASTA and, when present, its `.fai` on each worker.
+
+  ```bash
+  kira-bt solid --aligner-ref ref.fa --aligner-r1 r1.fq.gz --aligner-r2 r2.fq.gz \
+    --window-mb 32 --mpileup-max-depth 12 --call --export-jobs shared/jobs
+  kira-bt solid-jobs run --jobs shared/jobs --reference ref.fa --worker-index 0 --workers 2
+  kira-bt solid-jobs run --jobs shared/jobs --reference ref.fa --worker-index 1 --workers 2
+  kira-bt solid-jobs collect --jobs shared/jobs --output variants.vcf
+  ```
+
+  Workers may be restarted with the same job directory. Keep the exported BAMs and
+  manifest available until collection. The manifest is published when export is
+  complete, and collection requires every contig result.
+  Use `solid-jobs run --jobs shared/jobs --reference ref.fa --job 0` to run an
+  individual job by its zero-based index in the manifest.
 
 ### 2. Annotation and Indexing
 

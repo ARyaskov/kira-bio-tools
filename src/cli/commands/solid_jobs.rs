@@ -1,0 +1,457 @@
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use noodles_sam as sam;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+use crate::cli::args::SolidArgs;
+use crate::threads;
+
+use super::solid::run_exported_contig;
+use super::solid_windows::SpilledWindow;
+
+const MANIFEST_NAME: &str = "manifest.json";
+const HEADER_NAME: &str = "header.sam";
+const PLOIDY_NAME: &str = "ploidy.txt";
+const RESULTS_NAME: &str = "results";
+const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Args)]
+pub struct SolidJobsArgs {
+    #[command(subcommand)]
+    command: SolidJobsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SolidJobsCommand {
+    #[command(about = "Run one worker's assigned contig jobs")]
+    Run {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        worker_index: usize,
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+        #[arg(long, conflicts_with_all = ["worker_index", "workers"])]
+        job: Option<usize>,
+    },
+    #[command(about = "Collect all completed contig jobs into one VCF")]
+    Collect {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Manifest {
+    version: u32,
+    reference_sha256: String,
+    reference_fai_sha256: Option<String>,
+    settings: SolidArgs,
+    sample: String,
+    mean_read_len: Option<usize>,
+    has_ploidy_file: bool,
+    jobs: Vec<ContigJob>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ContigJob {
+    ref_id: Option<usize>,
+    windows: Vec<WindowFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WindowFile {
+    index: u32,
+    records: u64,
+}
+
+pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
+    match args.command {
+        SolidJobsCommand::Run {
+            jobs,
+            reference,
+            worker_index,
+            workers,
+            job,
+        } => run_worker(&jobs, &reference, worker_index, workers, job),
+        SolidJobsCommand::Collect { jobs, output } => collect(&jobs, &output),
+    }
+}
+
+fn window_path(root: &Path, marked: bool, ref_id: usize, index: u32) -> PathBuf {
+    let directory = if marked {
+        root.join("coordinate")
+    } else {
+        root.to_path_buf()
+    };
+    directory.join(format!("w_{ref_id}_{index}.bam"))
+}
+
+fn result_path(root: &Path, task: usize) -> PathBuf {
+    root.join(RESULTS_NAME).join(format!("{task:08}.vcf"))
+}
+
+pub(super) fn export_jobs(
+    root: &Path,
+    args: &SolidArgs,
+    sam_header_bytes: &[u8],
+    sample: &str,
+    windows: &[SpilledWindow],
+    mean_read_len: Option<usize>,
+) -> Result<()> {
+    let reference_sha256 = fingerprint(&args.aligner_ref)?;
+    let reference_fai_sha256 = fingerprint_fai(&args.aligner_ref)?;
+    let mut settings = args.clone();
+    settings.aligner_r1.clear();
+    settings.aligner_r2 = None;
+    settings.aligner_index = None;
+    settings.aligner_ref.clear();
+    settings.output.clear();
+    settings.window_tmpdir = None;
+    settings.export_jobs = None;
+    let ploidy_file = settings.call_ploidy_file.take().filter(|_| settings.call);
+    if let Some(path) = &ploidy_file {
+        fs::copy(path, root.join(PLOIDY_NAME))
+            .context("copy solid ploidy file into exported jobs")?;
+    }
+
+    let mut jobs = Vec::new();
+    for group in windows.chunk_by(|a, b| a.id.0 == b.id.0) {
+        let ref_id = group[0].id.0;
+        let mut files = Vec::with_capacity(group.len());
+        for window in group {
+            let expected = window_path(root, settings.bam_markdup, ref_id, window.id.1);
+            ensure!(
+                window.path == expected,
+                "unexpected spill path {}",
+                window.path.display()
+            );
+            files.push(WindowFile {
+                index: window.id.1,
+                records: window.records,
+            });
+        }
+        jobs.push(ContigJob {
+            ref_id: Some(ref_id),
+            windows: files,
+        });
+    }
+    if jobs.is_empty() {
+        jobs.push(ContigJob {
+            ref_id: None,
+            windows: Vec::new(),
+        });
+    }
+    let manifest = Manifest {
+        version: FORMAT_VERSION,
+        reference_sha256,
+        reference_fai_sha256,
+        settings,
+        sample: sample.to_owned(),
+        mean_read_len,
+        has_ploidy_file: ploidy_file.is_some(),
+        jobs,
+    };
+    fs::write(root.join(HEADER_NAME), sam_header_bytes).context("write exported SAM header")?;
+    fs::create_dir(root.join(RESULTS_NAME)).context("create solid job results directory")?;
+    let file = File::create(root.join(MANIFEST_NAME)).context("create solid job manifest")?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, &manifest).context("write solid job manifest")?;
+    writer.flush().context("flush solid job manifest")
+}
+
+fn fingerprint(path: &Path) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("open reference {}", path.display()))?;
+    fingerprint_file(file).with_context(|| format!("read reference {}", path.display()))
+}
+
+fn fingerprint_fai(reference: &Path) -> Result<Option<String>> {
+    let mut path = reference.as_os_str().to_os_string();
+    path.push(".fai");
+    match File::open(&path) {
+        Ok(file) => fingerprint_file(file).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+    .with_context(|| format!("fingerprint reference index {}", Path::new(&path).display()))
+}
+
+fn fingerprint_file(mut file: File) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            let mut digest = String::with_capacity(64);
+            for byte in hasher.finalize() {
+                write!(digest, "{byte:02x}")?;
+            }
+            return Ok(digest);
+        }
+        hasher.update(&buffer[..len]);
+    }
+}
+
+fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
+    let manifest_file = File::open(root.join(MANIFEST_NAME)).context("open solid job manifest")?;
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(manifest_file))
+        .context("read solid job manifest")?;
+    ensure!(
+        manifest.version == FORMAT_VERSION,
+        "unsupported solid job format version {}",
+        manifest.version
+    );
+    ensure!(
+        !manifest.jobs.is_empty(),
+        "solid job manifest contains no jobs"
+    );
+    ensure!(
+        manifest.settings.window_mb > 0 && manifest.settings.mpileup_max_depth > 0,
+        "solid job manifest must use windowed capped pileup"
+    );
+    let header_file = File::open(root.join(HEADER_NAME)).context("open exported SAM header")?;
+    let header = sam::io::Reader::new(BufReader::new(header_file))
+        .read_header()
+        .context("parse exported SAM header")?;
+    let width = u64::from(manifest.settings.window_mb.saturating_mul(1_000_000));
+    let mut previous_ref = None;
+    for job in &manifest.jobs {
+        if let Some(ref_id) = job.ref_id {
+            let (_, reference) = header
+                .reference_sequences()
+                .get_index(ref_id)
+                .with_context(|| format!("unknown contig ID {ref_id}"))?;
+            let length = usize::from(reference.length()) as u64;
+            ensure!(
+                previous_ref.is_none_or(|previous| previous < ref_id),
+                "solid jobs must follow reference order"
+            );
+            ensure!(!job.windows.is_empty(), "solid contig job has no windows");
+            ensure!(
+                job.windows
+                    .windows(2)
+                    .all(|pair| pair[0].index < pair[1].index),
+                "solid job windows must follow coordinate order"
+            );
+            ensure!(
+                job.windows
+                    .iter()
+                    .all(|window| window.records > 0 && u64::from(window.index) * width < length),
+                "invalid BAM window for solid contig ID {ref_id}"
+            );
+            previous_ref = Some(ref_id);
+        } else {
+            ensure!(
+                manifest.jobs.len() == 1 && job.windows.is_empty(),
+                "invalid empty solid job"
+            );
+        }
+    }
+    Ok((manifest, header))
+}
+
+fn run_worker(
+    root: &Path,
+    reference: &Path,
+    worker_index: usize,
+    workers: usize,
+    job: Option<usize>,
+) -> Result<()> {
+    ensure!(
+        worker_index < workers,
+        "worker index {worker_index} must be less than worker count {workers}"
+    );
+    let (manifest, header) = load_jobs(root)?;
+    ensure!(
+        fingerprint(reference)? == manifest.reference_sha256,
+        "reference SHA-256 does not match the reference used for alignment"
+    );
+    ensure!(
+        fingerprint_fai(reference)? == manifest.reference_fai_sha256,
+        "reference .fai does not match the .fai used for exported solid jobs"
+    );
+    let mut args = manifest.settings;
+    args.aligner_ref = reference.to_path_buf();
+    args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
+    threads::set_budget(args.threads);
+    threads::init_rayon();
+    let window_len = args.window_mb.saturating_mul(1_000_000);
+    let results = root.join(RESULTS_NAME);
+    let tasks = if let Some(task) = job {
+        ensure!(task < manifest.jobs.len(), "unknown solid job {task}");
+        task..task + 1
+    } else {
+        worker_index..manifest.jobs.len()
+    };
+    for task in tasks.step_by(workers) {
+        let job = &manifest.jobs[task];
+        let path = result_path(root, task);
+        if result_exists(&path)? {
+            eprintln!("[KIRA_SOLID] job {task} already complete");
+            continue;
+        }
+        let windows = job.ref_id.map_or_else(Vec::new, |ref_id| {
+            job.windows
+                .iter()
+                .map(|window| {
+                    SpilledWindow::from_export(
+                        (ref_id, window.index),
+                        window_path(root, args.bam_markdup, ref_id, window.index),
+                        window.records,
+                        window_len,
+                    )
+                })
+                .collect()
+        });
+        eprintln!("[KIRA_SOLID] worker {worker_index} running job {task}");
+        args.output.clone_from(&path);
+        let mut temp =
+            NamedTempFile::new_in(&results).context("create temporary solid job result")?;
+        {
+            let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
+            run_exported_contig(
+                &args,
+                &header,
+                &manifest.sample,
+                &windows,
+                manifest.mean_read_len,
+                &mut writer,
+            )
+            .with_context(|| format!("run solid job {task}"))?;
+            writer.flush().context("flush solid job VCF")?;
+        }
+        temp.as_file().sync_all().context("sync solid job VCF")?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => eprintln!("[KIRA_SOLID] completed job {task}"),
+            Err(err)
+                if err.error.kind() == io::ErrorKind::AlreadyExists && result_exists(&path)? =>
+            {
+                eprintln!("[KIRA_SOLID] job {task} already complete");
+            }
+            Err(err) => return Err(err).with_context(|| format!("publish solid job {task}")),
+        }
+    }
+    Ok(())
+}
+
+fn result_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file() && metadata.len() > 0,
+                "invalid solid job result {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => {
+            Err(err).with_context(|| format!("inspect solid job result {}", path.display()))
+        }
+    }
+}
+
+fn collect(root: &Path, output: &Path) -> Result<()> {
+    let (manifest, sam_header) = load_jobs(root)?;
+    for task in 0..manifest.jobs.len() {
+        ensure!(
+            result_exists(&result_path(root, task))?,
+            "missing result for solid job {task}; finish all workers before collecting"
+        );
+    }
+    let directory = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
+    {
+        let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
+        let mut combined_header = Vec::new();
+        for (task, job) in manifest.jobs.iter().enumerate() {
+            let path = result_path(root, task);
+            let name: Option<&[u8]> = job.ref_id.map(|ref_id| {
+                sam_header
+                    .reference_sequences()
+                    .get_index(ref_id)
+                    .unwrap()
+                    .0
+                    .as_ref()
+            });
+            let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
+            let header = vcf_header(&mut reader)
+                .with_context(|| format!("read header of {}", path.display()))?;
+            if task == 0 {
+                writer.write_all(&header)?;
+                combined_header = header;
+            } else {
+                ensure!(
+                    header == combined_header,
+                    "header of solid job {task} differs from job 0"
+                );
+            }
+            copy_vcf_records(&mut reader, &mut writer, name)
+                .with_context(|| format!("collect solid job {task}"))?;
+        }
+        writer.flush().context("flush collected VCF")?;
+    }
+    temp.as_file().sync_all().context("sync collected VCF")?;
+    temp.persist_noclobber(output)
+        .with_context(|| format!("publish collected VCF {}", output.display()))?;
+    Ok(())
+}
+
+fn vcf_header(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut header = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            bail!("VCF lacks a complete #CHROM header");
+        }
+        header.extend_from_slice(&line);
+        if line.starts_with(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t") {
+            return Ok(header);
+        }
+        ensure!(line.starts_with(b"##"), "invalid solid VCF column header");
+    }
+}
+
+fn copy_vcf_records(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    name: Option<&[u8]>,
+) -> Result<()> {
+    let mut line = Vec::new();
+    let mut previous_pos = 0;
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        ensure!(line.ends_with(b"\n"), "truncated VCF record");
+        let mut columns = line.splitn(3, |&byte| byte == b'\t');
+        ensure!(
+            columns.next() == name,
+            "VCF record lies outside its assigned contig"
+        );
+        let pos: u64 = std::str::from_utf8(columns.next().context("missing VCF POS")?)?
+            .parse()
+            .context("invalid VCF POS")?;
+        let rest = columns.next().context("missing VCF columns")?;
+        ensure!(
+            memchr::memchr_iter(b'\t', rest).count() == 7 && pos > 0 && pos >= previous_pos,
+            "invalid or unsorted VCF record"
+        );
+        writer.write_all(&line)?;
+        previous_pos = pos;
+        line.clear();
+    }
+    Ok(())
+}

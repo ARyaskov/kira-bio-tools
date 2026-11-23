@@ -129,6 +129,9 @@ enum Commands {
 
     #[command(about = "Fused align -> sort/markdup -> mpileup in one process (only VCF on disk)")]
     Solid(SolidArgs),
+
+    #[command(about = "Run or collect exported solid contig jobs")]
+    SolidJobs(SolidJobsArgs),
 }
 
 /// Subcommands that parse the tokens after `--` themselves (bcftools-style
@@ -194,6 +197,7 @@ fn main() -> Result<()> {
         Commands::View(args) => cmd_view(args),
         Commands::Samview(args) => cmd_samview(args),
         Commands::Solid(args) => cmd_solid(args),
+        Commands::SolidJobs(args) => cmd_solid_jobs(args),
     };
 
     if std::env::var("KIRA_BT_TIMING").is_ok() {
