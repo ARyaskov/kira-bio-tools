@@ -597,6 +597,8 @@ fn run_windowed_pileup<W: Write>(
     }
 
     if args.mpileup_max_depth > 0 {
+        let report_progress = std::env::var_os("KIRA_SOLID_PROGRESS").is_some();
+        let mut loaded_windows = 0;
         for (i, contig_windows) in windows.chunk_by(|a, b| a.id.0 == b.id.0).enumerate() {
             let ref_id = contig_windows[0].id.0;
             let name = ref_names
@@ -604,6 +606,9 @@ fn run_windowed_pileup<W: Write>(
                 .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
             fasta.evict_except(name);
             let mut reads = contig_windows.iter().map(|window| {
+                if report_progress {
+                    eprintln!("[KIRA_SOLID_PROGRESS] {loaded_windows} {}", windows.len());
+                }
                 let (window_header, mut records) = window.load().context("load window")?;
                 anyhow::ensure!(
                     window_header.reference_sequences() == header.reference_sequences(),
@@ -615,6 +620,7 @@ fn run_windowed_pileup<W: Write>(
                 }
                 let sorted = super::solid_sort::sort_and_markdup(records, false).context("sort")?;
                 window.remove();
+                loaded_windows += 1;
                 Ok(sorted
                     .into_iter()
                     .filter_map(|rb| build_live_from_cram(&rb, 0))
@@ -632,6 +638,9 @@ fn run_windowed_pileup<W: Write>(
                 out,
             )
             .context("mpileup")?;
+        }
+        if report_progress {
+            eprintln!("[KIRA_SOLID_PROGRESS] {loaded_windows} {}", windows.len());
         }
         return Ok(());
     }

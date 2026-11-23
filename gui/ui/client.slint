@@ -1,0 +1,621 @@
+import { AboutSlint, Button, ComboBox, LineEdit, ListView, Palette, ScrollView, Switch, TextEdit } from "std-widgets.slint";
+
+export struct HistoryEntry {
+    genome: string,
+    detail: string,
+    status: string,
+}
+
+global Skin {
+    in property <bool> dark;
+    out property <color> canvas: dark ? #101a22 : #f2f6f7;
+    out property <color> panel: dark ? #17252f : #ffffff;
+    out property <color> ink: dark ? #edf5f6 : #12272d;
+    out property <color> quiet: dark ? #adc0c5 : #475f66;
+    out property <color> line: dark ? #31444d : #dbe5e8;
+    out property <color> rail: dark ? #101820 : #132a31;
+    out property <color> rail-line: dark ? #2b3943 : #304850;
+    out property <color> rail-active: dark ? #213f44 : #24474e;
+    out property <color> rail-hover: dark ? #20313a : #203d45;
+    out property <color> mint: #78e7c9;
+    out property <color> accent: dark ? #72ddc0 : #07785e;
+    out property <color> tint: dark ? #193933 : #e3f6ef;
+    out property <color> warning: dark ? #ffb8af : #972f2d;
+    out property <color> warning-tint: dark ? #472e32 : #fbe9e7;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> index;
+    in property <bool> active;
+    callback activate();
+    height: 44px;
+    border-radius: 8px;
+    border-width: keyboard.has-focus ? 1px : 0px;
+    border-color: Skin.mint;
+    background: root.active ? Skin.rail-active : pointer.has-hover ? Skin.rail-hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-index: root.index;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.activate(); }
+    forward-focus: keyboard;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 9px;
+        alignment: start;
+        Text {
+            text: root.label;
+            color: root.active ? #ffffff : #d0e1e2;
+            font-size: 14px;
+            font-weight: root.active ? 680 : 500;
+            vertical-alignment: center;
+        }
+    }
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { keyboard.focus(); root.activate(); }
+    }
+    keyboard := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                if (!event.repeat) { root.activate(); }
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Skin.ink;
+    font-size: 20px;
+    font-weight: 680;
+}
+
+component FormField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> example;
+    in property <bool> editable: true;
+    in-out property <string> value;
+    spacing: 6px;
+
+    Text {
+        text: root.label;
+        color: Skin.ink;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    LineEdit {
+        text <=> root.value;
+        placeholder-text: root.example;
+        accessible-label: root.label;
+        enabled: root.editable;
+        min-height: 34px;
+    }
+}
+
+export component ClientWindow inherits Window {
+    title: "SOLID Client";
+    icon: @image-url("../assets/solid.png");
+    default-font-family: "Inter";
+    default-font-size: 14px;
+    preferred-width: 1060px;
+    preferred-height: 710px;
+    min-width: 840px;
+    min-height: 590px;
+    background: Skin.canvas;
+
+    in-out property <bool> dark;
+    in-out property <bool> verbose;
+    in-out property <string> job-directory;
+    in-out property <string> reference-path;
+    in-out property <string> executable-path;
+    in-out property <string> worker-index: "0";
+    in-out property <string> worker-count: "1";
+
+    in property <bool> running;
+    in property <bool> has-progress;
+    in property <float> progress;
+    in property <string> genome;
+    in property <string> phase;
+    in property <string> progress-label;
+    in property <string> diagnostic-text;
+    in property <string> notice;
+    in property <string> log-location;
+    in property <[HistoryEntry]> history;
+
+    callback start();
+    callback stop();
+    callback save-settings();
+    callback export-log();
+
+    private property <int> page: 0;
+    private property <bool> follow-log: true;
+
+    function apply-theme() {
+        Skin.dark = root.dark;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => { root.apply-theme(); }
+    changed dark => { root.apply-theme(); }
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            width: 198px;
+            horizontal-stretch: 0;
+            background: Skin.rail;
+
+            VerticalLayout {
+                padding-left: 15px;
+                padding-right: 15px;
+                padding-top: 24px;
+                padding-bottom: 19px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 11px;
+                    min-height: 43px;
+                    alignment: LayoutAlignment.start;
+                    Image {
+                        source: @image-url("../assets/solid.png");
+                        width: 38px;
+                        height: 38px;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: "SOLID Client";
+                        color: #f1fafc;
+                        font-size: 17px;
+                        font-weight: 730;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { height: 21px; vertical-stretch: 0; }
+                VerticalLayout {
+                    spacing: 8px;
+                    accessible-role: tab-list;
+                    accessible-item-count: 3;
+                    NavItem {
+                        index: 0;
+                        label: "Processing";
+                        active: root.page == self.index;
+                        activate => { root.page = self.index; }
+                    }
+                    NavItem {
+                        index: 1;
+                        label: "Settings";
+                        active: root.page == self.index;
+                        activate => { root.page = self.index; }
+                    }
+                    NavItem {
+                        index: 2;
+                        label: "Diagnostics";
+                        active: root.page == self.index;
+                        activate => { root.page = self.index; }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                Rectangle { height: 1px; background: Skin.rail-line; }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    spacing: 9px;
+                    min-height: 35px;
+                    alignment: LayoutAlignment.start;
+                    Rectangle {
+                        width: 8px;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.running ? Skin.mint : #8da9af;
+                        }
+                    }
+                    Text {
+                        text: root.running ? "Worker active" : "Worker idle";
+                        color: #c5d8da;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 25px;
+            padding-right: 25px;
+            padding-top: 25px;
+            padding-bottom: 22px;
+            spacing: 14px;
+
+            Text {
+                text: root.page == 0 ? "Processing" : root.page == 1 ? "Settings" : "Diagnostics";
+                color: Skin.ink;
+                font-size: 29px;
+                font-weight: 740;
+                min-height: 41px;
+                vertical-alignment: center;
+            }
+
+            if root.notice != "" : Rectangle {
+                min-height: notice-text.preferred-height + 22px;
+                vertical-stretch: 0;
+                border-radius: 7px;
+                background: Skin.tint;
+                notice-text := Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: root.notice;
+                    color: Skin.ink;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.page == 0 : VerticalLayout {
+                spacing: 15px;
+                vertical-stretch: 1;
+
+                Rectangle {
+                    min-height: 201px;
+                    vertical-stretch: 0;
+                    border-radius: 13px;
+                    border-color: Skin.line;
+                    border-width: 1px;
+                    background: Skin.panel;
+
+                    VerticalLayout {
+                        padding: 19px;
+                        spacing: 9px;
+
+                        Text {
+                            text: root.running ? "Current genome" : "Current task";
+                            color: Skin.quiet;
+                            font-size: 13px;
+                            font-weight: 620;
+                        }
+                        Text {
+                            text: root.genome != "" ? root.genome : "No active task";
+                            color: Skin.ink;
+                            font-size: 25px;
+                            font-weight: 730;
+                            overflow: elide;
+                            accessible-label: self.text;
+                        }
+                        Text {
+                            text: root.phase != "" ? root.phase : "Start processing when a job directory is ready.";
+                            color: Skin.quiet;
+                            font-size: 14px;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: Skin.line;
+                            clip: true;
+                            accessible-role: progress-indicator;
+                            accessible-label: "Genome processing progress";
+                            accessible-value: root.has-progress ? root.progress : "";
+                            accessible-value-minimum: 0.0;
+                            accessible-value-maximum: 1.0;
+                            Rectangle {
+                                x: 0px;
+                                height: parent.height;
+                                width: parent.width * (root.has-progress ? max(0.0, min(1.0, root.progress)) : 0.0);
+                                border-radius: 3.5px;
+                                background: Skin.accent;
+                                animate width { duration: 180ms; easing: ease-out; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 9px;
+                            Text {
+                                text: root.progress-label;
+                                color: Skin.quiet;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if root.running : Button {
+                                text: "Stop";
+                                min-width: 90px;
+                                clicked => { root.stop(); }
+                            }
+                            if !root.running : Button {
+                                text: "Start Processing";
+                                primary: true;
+                                min-width: 140px;
+                                clicked => { root.start(); }
+                            }
+                        }
+                    }
+                }
+
+                SectionTitle { text: "Processing history"; }
+                Rectangle {
+                    min-height: 98px;
+                    vertical-stretch: 1;
+                    border-radius: 11px;
+                    border-color: Skin.line;
+                    border-width: 1px;
+                    background: Skin.panel;
+
+                    if root.history.length == 0 : VerticalLayout {
+                        padding-left: 19px;
+                        padding-right: 19px;
+                        spacing: 6px;
+                        alignment: center;
+                        Text {
+                            text: "No processed genomes yet";
+                            color: Skin.ink;
+                            font-size: 15px;
+                            font-weight: 640;
+                        }
+                        Text {
+                            text: "Completed, stopped and failed jobs will appear here.";
+                            color: Skin.quiet;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.history.length > 0 : ListView {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+
+                        for entry in root.history : Rectangle {
+                            height: 65px;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 15px;
+                                spacing: 15px;
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: entry.genome;
+                                        color: Skin.ink;
+                                        font-size: 14px;
+                                        font-weight: 650;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: entry.detail;
+                                        color: Skin.quiet;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                }
+                                Rectangle {
+                                    min-width: 110px;
+                                    horizontal-stretch: 0;
+                                    Rectangle {
+                                        x: parent.width - self.width;
+                                        y: (parent.height - self.height) / 2;
+                                        width: state-text.preferred-width + 18px;
+                                        height: 27px;
+                                        border-radius: 13.5px;
+                                        background: entry.status == "Completed" ? Skin.tint
+                                            : entry.status == "Failed" ? Skin.warning-tint : Skin.canvas;
+                                        state-text := Text {
+                                            text: entry.status;
+                                            color: entry.status == "Completed" ? Skin.accent
+                                                : entry.status == "Failed" ? Skin.warning : Skin.quiet;
+                                            font-size: 12px;
+                                            font-weight: 620;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: Skin.line;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 1 : ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    spacing: 13px;
+
+                    Rectangle {
+                        min-height: 117px;
+                        border-radius: 11px;
+                        border-color: Skin.line;
+                        border-width: 1px;
+                        background: Skin.panel;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            SectionTitle { text: "Appearance"; }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    Text { text: "Theme"; color: Skin.ink; font-size: 13px; font-weight: 600; }
+                                    ComboBox {
+                                        model: ["Light", "Dark"];
+                                        current-index: root.dark ? 1 : 0;
+                                        accessible-label: "Theme";
+                                        selected(value) => {
+                                            root.dark = value == "Dark";
+                                            root.save-settings();
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    Text { text: "Language"; color: Skin.ink; font-size: 13px; font-weight: 600; }
+                                    ComboBox {
+                                        model: ["English"];
+                                        current-index: 0;
+                                        accessible-label: "Language";
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        min-height: 375px;
+                        border-radius: 11px;
+                        border-color: Skin.line;
+                        border-width: 1px;
+                        background: Skin.panel;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 11px;
+                            SectionTitle { text: "Worker configuration"; }
+                            FormField {
+                                label: "Job directory";
+                                example: "Folder containing manifest.json";
+                                value <=> root.job-directory;
+                                editable: !root.running;
+                            }
+                            FormField {
+                                label: "Reference FASTA";
+                                example: "Path to the corresponding reference";
+                                value <=> root.reference-path;
+                                editable: !root.running;
+                            }
+                            FormField {
+                                label: "kira-bt executable";
+                                example: "Path to kira-bt";
+                                value <=> root.executable-path;
+                                editable: !root.running;
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                FormField {
+                                    label: "Worker index";
+                                    example: "0";
+                                    value <=> root.worker-index;
+                                    editable: !root.running;
+                                }
+                                FormField {
+                                    label: "Worker count";
+                                    example: "1";
+                                    value <=> root.worker-count;
+                                    editable: !root.running;
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                Button {
+                                    text: "Save Settings";
+                                    primary: true;
+                                    enabled: !root.running;
+                                    clicked => { root.save-settings(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        AboutSlint { width: 280px; }
+                    }
+                }
+            }
+
+            if root.page == 2 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 11px;
+
+                HorizontalLayout {
+                    spacing: 13px;
+                    Switch {
+                        text: "Detailed logging";
+                        checked: root.verbose;
+                        toggled => {
+                            root.verbose = self.checked;
+                            root.save-settings();
+                        }
+                    }
+                    Switch {
+                        text: "Follow live log";
+                        checked <=> root.follow-log;
+                        toggled => {
+                            if self.checked {
+                                log.content-y = min(0px, log.visible-height - log.content-height);
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "Export Log";
+                        clicked => { root.export-log(); }
+                    }
+                }
+
+                log := TextEdit {
+                    text: root.diagnostic-text;
+                    placeholder-text: "Application messages will appear here.";
+                    read-only: true;
+                    font-family: "IBM Plex Mono";
+                    font-size: 13px;
+                    vertical-stretch: 1;
+                    wrap: word-wrap;
+                    accessible-label: "Live application log";
+                    init => {
+                        if root.follow-log {
+                            self.content-y = min(0px, self.visible-height - self.content-height);
+                        }
+                    }
+                    changed content-height => {
+                        if root.follow-log && !self.has-selection {
+                            self.content-y = min(0px, self.visible-height - self.content-height);
+                        }
+                    }
+                }
+                Text {
+                    text: root.log-location;
+                    color: Skin.quiet;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component ClientTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/solid.png");
+    tooltip: "SOLID Client";
+
+    callback reveal();
+    callback stop-and-exit();
+
+    clicked => { root.reveal(); }
+    Menu {
+        MenuItem {
+            title: "Show SOLID Client";
+            activated => { root.reveal(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Stop and Exit";
+            activated => { root.stop-and-exit(); }
+        }
+    }
+}

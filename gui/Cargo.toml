@@ -1,0 +1,24 @@
+[package]
+name = "kira-solid-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Desktop worker client for Kira SOLID genome processing"
+license = "MIT"
+publish = false
+
+[dependencies]
+directories = "6"
+humantime = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "=1.19.0", default-features = false, features = ["backend-winit", "renderer-software", "software-renderer-systemfonts", "std", "compat-1-2", "system-tray", "accessibility"] }
+tempfile = "3"
+
+[build-dependencies]
+slint-build = "=1.19.0"
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+incremental = false

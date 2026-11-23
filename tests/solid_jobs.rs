@@ -90,6 +90,7 @@ fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
     command
         .env("KIRA_BT_NO_PROGRESS", "1")
+        .env_remove("KIRA_SOLID_PROGRESS")
         .env_remove("KIRA_SOLID_DUMP_BAM");
     command
 }
@@ -104,18 +105,15 @@ fn jobs(action: &str, jobs: &Path, args: &[&OsStr]) -> Output {
 }
 
 fn worker(jobs_dir: &Path, reference: &Path, index: &str) -> Output {
-    jobs(
-        "run",
-        jobs_dir,
-        &[
-            OsStr::new("--reference"),
-            reference.as_os_str(),
-            OsStr::new("--worker-index"),
-            OsStr::new(index),
-            OsStr::new("--workers"),
-            OsStr::new("2"),
-        ],
-    )
+    command()
+        .env("KIRA_SOLID_PROGRESS", "1")
+        .args(["solid-jobs", "run", "--jobs"])
+        .arg(jobs_dir)
+        .arg("--reference")
+        .arg(reference)
+        .args(["--worker-index", index, "--workers", "2"])
+        .output()
+        .unwrap()
 }
 
 fn collect(jobs_dir: &Path, output: &Path) -> Output {
@@ -182,7 +180,17 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     fs::write(&wrong_reference, wrong_bases).unwrap();
     assert!(!worker(&jobs_dir, &wrong_reference, "0").status.success());
 
-    require_success(worker(&jobs_dir, &fixture.reference, "0"));
+    let result = worker(&jobs_dir, &fixture.reference, "0");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("[KIRA_SOLID_PROGRESS] "))
+            .collect::<Vec<_>>(),
+        ["0 2", "1 2", "2 2"],
+        "{stderr}"
+    );
+    require_success(result);
     let worker_zero = fs::read_to_string(jobs_dir.join("results/00000000.vcf")).unwrap();
     assert!(worker_zero.lines().any(|line| line.starts_with("chrZ\t")));
     assert!(!jobs_dir.join("results/00000001.vcf").exists());

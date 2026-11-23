@@ -1,0 +1,508 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use directories::ProjectDirs;
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+
+mod storage;
+mod worker;
+
+use storage::{RunRecord, Settings};
+use worker::{Config, Event, Outcome};
+
+slint::include_modules!();
+
+const LIVE_LOG_LINES: usize = 300;
+const HISTORY_LIMIT: usize = 100;
+
+struct ActiveRun {
+    stop: Arc<AtomicBool>,
+    events: mpsc::Receiver<Event>,
+    handle: JoinHandle<()>,
+    started: SystemTime,
+    genome: String,
+    sample: String,
+}
+
+struct App {
+    directory: PathBuf,
+    settings: Settings,
+    history: Vec<RunRecord>,
+    log: Option<File>,
+    lines: VecDeque<String>,
+    log_dirty: bool,
+    active: Option<ActiveRun>,
+    quitting: bool,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = std::env::var_os("KIRA_SOLID_CLIENT_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ProjectDirs::from("org", "Kira", "SOLID Client")
+                .map(|dirs| dirs.data_local_dir().to_owned())
+        })
+        .ok_or("cannot resolve the application data directory")?;
+    let window = ClientWindow::new()?;
+    let tray = ClientTray::new()?;
+    let app = Rc::new(RefCell::new(App::open(directory, &window)));
+
+    {
+        let weak = window.as_weak();
+        let app = Rc::clone(&app);
+        window.on_start(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut app = app.borrow_mut();
+                let result = app.start(&window);
+                app.report(&window, result);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let app = Rc::clone(&app);
+        window.on_stop(move || {
+            if let Some(window) = weak.upgrade() {
+                app.borrow_mut().stop(&window);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let app = Rc::clone(&app);
+        window.on_save_settings(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut app = app.borrow_mut();
+                let result = app.save_settings(&window);
+                if result.is_ok() {
+                    app.write_log("Settings saved");
+                    window.set_notice("Settings saved.".into());
+                }
+                app.report(&window, result);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let app = Rc::clone(&app);
+        window.on_export_log(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut app = app.borrow_mut();
+                let result = app.export_log(&window);
+                app.report(&window, result);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        tray.on_reveal(move || {
+            if let Some(window) = weak.upgrade() {
+                let _ = window.show();
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let app = Rc::clone(&app);
+        tray.on_stop_and_exit(move || {
+            let mut app = app.borrow_mut();
+            app.quitting = true;
+            if let Some(window) = weak.upgrade() {
+                app.stop(&window);
+            }
+            if app.active.is_none() {
+                let _ = slint::quit_event_loop();
+            }
+        });
+    }
+    window
+        .window()
+        .on_close_requested(|| CloseRequestResponse::HideWindow);
+
+    let timer = Timer::default();
+    let weak = window.as_weak();
+    let owner = Rc::clone(&app);
+    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+        if let Some(window) = weak.upgrade() {
+            let mut app = owner.borrow_mut();
+            app.poll(&window);
+            if app.quitting && app.active.is_none() {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
+    window.show()?;
+    tray.show()?;
+    let result = slint::run_event_loop();
+    drop(timer);
+    if let Some(run) = app.borrow_mut().active.take() {
+        run.stop.store(true, Ordering::Relaxed);
+        let _ = run.handle.join();
+    }
+    result?;
+    Ok(())
+}
+
+impl App {
+    fn open(directory: PathBuf, window: &ClientWindow) -> Self {
+        let mut issues = Vec::new();
+        let settings: Settings = load_with_notice(&directory, "settings.json", &mut issues);
+        let history = load_with_notice(&directory, "history.json", &mut issues);
+        let log_path = directory.join("client.log");
+        let log = open_log(&log_path)
+            .map_err(|error| issues.push(format!("Cannot write log: {error}")))
+            .ok();
+        window.set_dark(settings.dark);
+        window.set_verbose(settings.verbose);
+        window.set_job_directory(settings.job_directory.clone().into());
+        window.set_reference_path(settings.reference_path.clone().into());
+        window.set_executable_path(settings.executable_path.clone().into());
+        window.set_worker_index(settings.worker_index.clone().into());
+        window.set_worker_count(settings.worker_count.clone().into());
+        window.set_log_location(log_path.to_string_lossy().into_owned().into());
+        let mut app = Self {
+            directory,
+            settings,
+            history,
+            log,
+            lines: VecDeque::new(),
+            log_dirty: false,
+            active: None,
+            quitting: false,
+        };
+        app.refresh_history(window);
+        app.write_log("SOLID Client started");
+        for issue in issues {
+            window.set_notice(issue.clone().into());
+            app.write_log(&issue);
+        }
+        app
+    }
+
+    fn save_settings(&mut self, window: &ClientWindow) -> Result<(), String> {
+        let settings = Settings {
+            dark: window.get_dark(),
+            verbose: window.get_verbose(),
+            job_directory: window.get_job_directory().to_string(),
+            reference_path: window.get_reference_path().to_string(),
+            executable_path: window.get_executable_path().to_string(),
+            worker_index: window.get_worker_index().to_string(),
+            worker_count: window.get_worker_count().to_string(),
+        };
+        storage::save(&self.directory.join("settings.json"), &settings)
+            .map_err(|error| format!("Cannot save settings: {error}"))?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    fn start(&mut self, window: &ClientWindow) -> Result<(), String> {
+        if self.active.is_some() || self.quitting {
+            return Ok(());
+        }
+        self.save_settings(window)?;
+        let index = self
+            .settings
+            .worker_index
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Worker index must be a whole number.")?;
+        let workers = self
+            .settings
+            .worker_count
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Worker count must be a positive whole number.")?;
+        if workers == 0 || index >= workers {
+            return Err("Worker index must be less than worker count.".into());
+        }
+        for (label, value) in [
+            ("Job directory", &self.settings.job_directory),
+            ("Reference FASTA", &self.settings.reference_path),
+            ("Kira CLI executable", &self.settings.executable_path),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("Set {label} in Settings to start processing."));
+            }
+        }
+        let config = Config {
+            executable: self.settings.executable_path.trim().into(),
+            jobs: self.settings.job_directory.trim().into(),
+            reference: self.settings.reference_path.trim().into(),
+            worker_index: index,
+            workers,
+        };
+        let genome = config
+            .reference
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let (events, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = worker::spawn(config, events, Arc::clone(&stop));
+        self.active = Some(ActiveRun {
+            stop,
+            events: receiver,
+            handle,
+            started: SystemTime::now(),
+            genome: genome.clone(),
+            sample: String::new(),
+        });
+        window.set_notice("".into());
+        window.set_genome(genome.into());
+        window.set_running(true);
+        window.set_has_progress(false);
+        window.set_progress(0.0);
+        window.set_progress_label("Preparing".into());
+        window.set_phase("Loading exported jobs".into());
+        self.write_log(&format!("Started worker {index} of {workers}"));
+        Ok(())
+    }
+
+    fn stop(&mut self, window: &ClientWindow) {
+        if let Some(run) = &self.active
+            && !run.stop.swap(true, Ordering::Relaxed)
+        {
+            window.set_phase("Stopping…".into());
+            self.write_log("Stop requested");
+        }
+    }
+
+    fn poll(&mut self, window: &ClientWindow) {
+        let (mut events, mut disconnected) = (Vec::new(), false);
+        if let Some(run) = &self.active {
+            for _ in 0..128 {
+                match run.events.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        for event in events {
+            match event {
+                Event::Started {
+                    genome,
+                    sample,
+                    total,
+                } => {
+                    if let Some(run) = &mut self.active {
+                        run.genome.clone_from(&genome);
+                        run.sample.clone_from(&sample);
+                    }
+                    window.set_genome(
+                        if sample.is_empty() {
+                            genome
+                        } else {
+                            format!("{sample} · {genome}")
+                        }
+                        .into(),
+                    );
+                    window.set_progress_label(format!("0 / {total} contig jobs").into());
+                    window.set_has_progress(total > 0);
+                }
+                Event::Progress {
+                    phase,
+                    completed,
+                    total,
+                    fraction,
+                } => {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|run| !run.stop.load(Ordering::Relaxed))
+                    {
+                        window.set_phase(phase.into());
+                    }
+                    if fraction.is_finite() {
+                        window.set_progress(fraction.clamp(0.0, 1.0));
+                    }
+                    window.set_progress_label(format!("{completed} / {total} contig jobs").into());
+                }
+                Event::Log { message, detailed } => {
+                    if !detailed || window.get_verbose() {
+                        self.write_log(&message);
+                    }
+                }
+                Event::Finished { status } => self.finish(window, status),
+            }
+        }
+        if disconnected && self.active.is_some() {
+            self.finish(
+                window,
+                Outcome::Failed("Worker disconnected before reporting its result.".into()),
+            );
+        }
+        let (dark, verbose) = (window.get_dark(), window.get_verbose());
+        if self.settings.dark != dark || self.settings.verbose != verbose {
+            if self.settings.verbose != verbose {
+                self.write_log(if verbose {
+                    "Detailed diagnostics enabled"
+                } else {
+                    "Detailed diagnostics disabled"
+                });
+            }
+            self.settings.dark = dark;
+            self.settings.verbose = verbose;
+            if let Err(error) = storage::save(&self.directory.join("settings.json"), &self.settings)
+            {
+                self.report(window, Err(format!("Cannot save preferences: {error}")));
+            }
+        }
+        if self.log_dirty {
+            window.set_diagnostic_text(
+                self.lines
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into(),
+            );
+            self.log_dirty = false;
+        }
+    }
+
+    fn finish(&mut self, window: &ClientWindow, outcome: Outcome) {
+        let Some(run) = self.active.take() else {
+            return;
+        };
+        let _ = run.handle.join();
+        let status = match outcome {
+            Outcome::Completed => {
+                window.set_progress(1.0);
+                "Completed"
+            }
+            Outcome::Stopped => "Stopped",
+            Outcome::Failed(error) => {
+                self.report(window, Err(error));
+                "Failed"
+            }
+        };
+        window.set_running(false);
+        window.set_phase(status.into());
+        self.write_log(&format!("Run {status}: {}", run.genome));
+        self.history.insert(
+            0,
+            RunRecord {
+                genome: run.genome,
+                sample: run.sample,
+                started: humantime::format_rfc3339_seconds(run.started).to_string(),
+                seconds: run.started.elapsed().unwrap_or_default().as_secs(),
+                status: status.to_owned(),
+            },
+        );
+        self.history.truncate(HISTORY_LIMIT);
+        self.refresh_history(window);
+        if let Err(error) = storage::save(&self.directory.join("history.json"), &self.history) {
+            self.report(window, Err(format!("Cannot save history: {error}")));
+        }
+    }
+
+    fn refresh_history(&self, window: &ClientWindow) {
+        let entries: Vec<HistoryEntry> = self
+            .history
+            .iter()
+            .map(|record| HistoryEntry {
+                genome: if record.sample.is_empty() {
+                    record.genome.clone()
+                } else {
+                    format!("{} · {}", record.sample, record.genome)
+                }
+                .into(),
+                detail: format!(
+                    "{} · {}",
+                    record.started.replace('T', " "),
+                    humantime::format_duration(Duration::from_secs(record.seconds))
+                )
+                .into(),
+                status: record.status.clone().into(),
+            })
+            .collect();
+        window.set_history(ModelRc::new(VecModel::from(entries)));
+    }
+
+    fn write_log(&mut self, text: &str) {
+        let label = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        for line in text.lines() {
+            let entry = format!("{label}  {line}");
+            if let Some(log) = &mut self.log
+                && writeln!(log, "{entry}").is_err()
+            {
+                self.log = None;
+                self.lines
+                    .push_back("Diagnostic log could not be written to disk.".to_owned());
+            }
+            self.lines.push_back(entry);
+            while self.lines.len() > LIVE_LOG_LINES {
+                self.lines.pop_front();
+            }
+        }
+        self.log_dirty = true;
+    }
+
+    fn export_log(&mut self, window: &ClientWindow) -> Result<(), String> {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let path = self.directory.join(format!("diagnostics-{id}.log"));
+        let source = self.directory.join("client.log");
+        if self.log.is_some() {
+            fs::copy(source, &path).map_err(|error| format!("Cannot export log: {error}"))?;
+        } else {
+            fs::write(
+                &path,
+                self.lines.iter().cloned().collect::<Vec<_>>().join("\n"),
+            )
+            .map_err(|error| format!("Cannot export log: {error}"))?;
+        }
+        window.set_notice(format!("Saved {}", path.display()).into());
+        window.set_log_location(path.to_string_lossy().into_owned().into());
+        Ok(())
+    }
+
+    fn report(&mut self, window: &ClientWindow, result: Result<(), String>) {
+        if let Err(error) = result {
+            window.set_notice(error.clone().into());
+            self.write_log(&error);
+        }
+    }
+}
+
+fn load_with_notice<T: Default + serde::de::DeserializeOwned>(
+    directory: &Path,
+    filename: &str,
+    issues: &mut Vec<String>,
+) -> T {
+    storage::load(&directory.join(filename)).unwrap_or_else(|error| {
+        issues.push(format!("Could not read {filename}: {error}"));
+        T::default()
+    })
+}
+
+fn open_log(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() > 4 * 1024 * 1024) {
+        fs::copy(path, path.with_extension("previous.log"))?;
+        return File::create(path);
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}

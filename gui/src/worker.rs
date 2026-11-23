@@ -1,0 +1,684 @@
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Sender, SyncSender},
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub executable: PathBuf,
+    pub jobs: PathBuf,
+    pub reference: PathBuf,
+    pub worker_index: usize,
+    pub workers: usize,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Started {
+        genome: String,
+        sample: String,
+        total: usize,
+    },
+    Progress {
+        phase: String,
+        completed: usize,
+        total: usize,
+        fraction: f32,
+    },
+    Log {
+        message: String,
+        detailed: bool,
+    },
+    Finished {
+        status: Outcome,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Stopped,
+    Failed(String),
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    version: u32,
+    sample: String,
+    jobs: Vec<ContigJob>,
+}
+
+#[derive(Deserialize)]
+struct ContigJob {
+    ref_id: Option<usize>,
+    windows: Vec<serde::de::IgnoredAny>,
+}
+
+struct Job {
+    id: usize,
+    label: String,
+    windows: usize,
+    complete: bool,
+}
+
+struct Progress {
+    jobs: Vec<Job>,
+    active: Option<usize>,
+    completed: usize,
+    completed_windows: usize,
+    total_windows: usize,
+    active_windows: usize,
+}
+
+impl Progress {
+    fn new(jobs: Vec<Job>) -> Self {
+        Self {
+            total_windows: jobs.iter().map(|job| job.windows).sum(),
+            jobs,
+            active: None,
+            completed: 0,
+            completed_windows: 0,
+            active_windows: 0,
+        }
+    }
+
+    fn event(&self, phase: String) -> Event {
+        let fraction = if self.total_windows == 0 {
+            1.0
+        } else {
+            (self.completed_windows + self.active_windows) as f32 / self.total_windows as f32
+        };
+        Event::Progress {
+            phase,
+            completed: self.completed,
+            total: self.jobs.len(),
+            fraction,
+        }
+    }
+
+    fn accept(&mut self, marker: Marker, root: &Path) -> Option<Event> {
+        match marker {
+            Marker::Start(id) => {
+                let index = self.jobs.binary_search_by_key(&id, |job| job.id).ok()?;
+                if self.active.is_some() || self.jobs[index].complete {
+                    return None;
+                }
+                self.active = Some(index);
+                Some(self.event(format!("Processing {}", self.jobs[index].label)))
+            }
+            Marker::Windows(done, total) => {
+                let job = &self.jobs[self.active?];
+                if total != job.windows || done > total || done <= self.active_windows {
+                    return None;
+                }
+                self.active_windows = done;
+                Some(self.event(format!(
+                    "{} · {done} of {total} windows processed",
+                    job.label
+                )))
+            }
+            Marker::Complete(id) | Marker::Resume(id) => {
+                let index = self.jobs.binary_search_by_key(&id, |job| job.id).ok()?;
+                let active_matches = self.active == Some(index);
+                if self.jobs[index].complete
+                    || (self.active.is_some() && !active_matches)
+                    || (matches!(marker, Marker::Complete(_)) && !active_matches)
+                    || !result_exists(root, id).ok()?
+                {
+                    return None;
+                }
+                let job = &mut self.jobs[index];
+                job.complete = true;
+                self.completed += 1;
+                self.completed_windows += job.windows;
+                self.active = None;
+                self.active_windows = 0;
+                let phase = format!("Completed {}", job.label);
+                Some(self.event(phase))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marker {
+    Start(usize),
+    Windows(usize, usize),
+    Complete(usize),
+    Resume(usize),
+}
+
+fn parse_marker(line: &str, worker_index: usize) -> Option<Marker> {
+    let mut words = line.split(' ');
+    match words.next()? {
+        "[KIRA_SOLID_PROGRESS]" => {
+            let done = number(words.next()?)?;
+            let total = number(words.next()?)?;
+            words
+                .next()
+                .is_none()
+                .then_some(Marker::Windows(done, total))
+        }
+        "[KIRA_SOLID]" => {
+            let marker = match words.next()? {
+                "worker" => {
+                    let worker = number(words.next()?)?;
+                    if worker != worker_index
+                        || words.next()? != "running"
+                        || words.next()? != "job"
+                    {
+                        return None;
+                    }
+                    Marker::Start(number(words.next()?)?)
+                }
+                "completed" if words.next()? == "job" => Marker::Complete(number(words.next()?)?),
+                "job" => {
+                    let id = number(words.next()?)?;
+                    if words.next()? != "already" || words.next()? != "complete" {
+                        return None;
+                    }
+                    Marker::Resume(id)
+                }
+                _ => return None,
+            };
+            words.next().is_none().then_some(marker)
+        }
+        _ => None,
+    }
+}
+
+fn number(text: &str) -> Option<usize> {
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn result_exists(root: &Path, id: usize) -> Result<bool, String> {
+    let path = root.join("results").join(format!("{id:08}.vcf"));
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => Ok(true),
+        Ok(_) => Err(format!("Invalid result file {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Could not inspect {}: {error}", path.display())),
+    }
+}
+
+fn assigned_jobs(config: &Config) -> Result<(String, Vec<Job>), String> {
+    if config.workers == 0 || config.worker_index >= config.workers {
+        return Err("Worker index must be zero-based and less than the worker count".into());
+    }
+    let path = config.jobs.join("manifest.json");
+    let file =
+        File::open(&path).map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    if manifest.version != 1 {
+        return Err(format!("Unsupported SOLID job format {}", manifest.version));
+    }
+    if manifest.jobs.is_empty() {
+        return Err("The job manifest has no contig jobs".into());
+    }
+    let contigs = File::open(config.jobs.join("header.sam"))
+        .map(BufReader::new)
+        .map(contig_names)
+        .unwrap_or_default();
+    let jobs = manifest
+        .jobs
+        .into_iter()
+        .enumerate()
+        .skip(config.worker_index)
+        .step_by(config.workers)
+        .map(|(id, job)| {
+            let label = match job.ref_id {
+                Some(reference) => contigs
+                    .get(reference)
+                    .cloned()
+                    .unwrap_or_else(|| format!("contig {reference}")),
+                None => "header-only job".into(),
+            };
+            Job {
+                id,
+                label,
+                windows: job.windows.len().max(1),
+                complete: false,
+            }
+        })
+        .collect();
+    Ok((manifest.sample, jobs))
+}
+
+fn contig_names(reader: impl BufRead) -> Vec<String> {
+    reader
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| {
+            line.strip_prefix("@SQ\t")?
+                .split('\t')
+                .find_map(|field| field.strip_prefix("SN:"))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+struct Line {
+    text: String,
+    stderr: bool,
+}
+
+fn read_line(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    buffer.clear();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((truncated || !buffer.is_empty()).then_some(truncated));
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let consumed = newline.map_or(available.len(), |position| position + 1);
+        let kept = consumed.min(8192 - buffer.len());
+        buffer.extend_from_slice(&available[..kept]);
+        truncated |= kept != consumed;
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+fn capture(
+    reader: impl Read + Send + 'static,
+    stderr: bool,
+    lines: SyncSender<Line>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut buffer = Vec::new();
+        loop {
+            let (text, truncated) = match read_line(&mut reader, &mut buffer) {
+                Ok(None) => break,
+                Ok(Some(truncated)) => (
+                    String::from_utf8_lossy(&buffer)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned(),
+                    truncated,
+                ),
+                Err(error) => {
+                    let _ = lines.send(Line {
+                        text: format!("Could not read worker output: {error}"),
+                        stderr: false,
+                    });
+                    break;
+                }
+            };
+            if lines
+                .send(Line {
+                    text,
+                    stderr: stderr && !truncated,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
+fn start_child(config: &Config) -> Result<Child, String> {
+    let mut command = Command::new(&config.executable);
+    command
+        .args(["solid-jobs", "run", "--jobs"])
+        .arg(&config.jobs)
+        .arg("--reference")
+        .arg(&config.reference)
+        .arg("--worker-index")
+        .arg(config.worker_index.to_string())
+        .arg("--workers")
+        .arg(config.workers.to_string())
+        .env("KIRA_SOLID_PROGRESS", "1")
+        .env("KIRA_BT_NO_PROGRESS", "1")
+        .env("KIRA_BT_TIMING", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        command.creation_flags(0x08000000);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("Could not start {}: {error}", config.executable.display()))
+}
+
+fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Outcome, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Outcome::Stopped);
+    }
+    let (sample, jobs) = assigned_jobs(config)?;
+    let genome = config
+        .reference
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Reference genome".into());
+    let progress = Progress::new(jobs);
+    if events
+        .send(Event::Started {
+            genome,
+            sample,
+            total: progress.jobs.len(),
+        })
+        .is_err()
+        || stop.load(Ordering::Relaxed)
+    {
+        return Ok(Outcome::Stopped);
+    }
+    let _ = events.send(progress.event("Validating reference".into()));
+    let mut child = start_child(config)?;
+    run_child(&mut child, config, events, stop, progress)
+}
+
+fn run_child(
+    child: &mut Child,
+    config: &Config,
+    events: &Sender<Event>,
+    stop: &AtomicBool,
+    mut progress: Progress,
+) -> Result<Outcome, String> {
+    let (sender, lines) = mpsc::sync_channel(128);
+    let stdout = capture(child.stdout.take().unwrap(), false, sender.clone());
+    let stderr = capture(child.stderr.take().unwrap(), true, sender);
+    let mut last_error = None;
+    let disconnected = Cell::new(false);
+    let mut relay = |line: Line| {
+        let marker = if line.stderr {
+            parse_marker(&line.text, config.worker_index)
+        } else {
+            None
+        };
+        if let Some(marker) = marker
+            && let Some(event) = progress.accept(marker, &config.jobs)
+            && events.send(event).is_err()
+        {
+            disconnected.set(true);
+        }
+        let detailed = matches!(marker, Some(Marker::Windows(..)))
+            || line.text.starts_with("[KIRA_BT] ")
+            || line.text.starts_with("Total time: ");
+        if line.stderr && marker.is_none() && !detailed && !line.text.is_empty() {
+            last_error = Some(line.text.clone());
+        }
+        if events
+            .send(Event::Log {
+                message: line.text,
+                detailed,
+            })
+            .is_err()
+        {
+            disconnected.set(true);
+        }
+    };
+    let (status, stopped): (std::io::Result<ExitStatus>, bool) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (Ok(status), false),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (Err(error), false);
+            }
+            Ok(None) => {}
+        }
+        if stop.load(Ordering::Relaxed) || disconnected.get() {
+            let stopped = child.kill().is_ok();
+            break (child.wait(), stopped);
+        }
+        let interval = Duration::from_millis(50);
+        match lines.recv_timeout(interval) {
+            Ok(line) => relay(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(interval),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    for line in lines {
+        relay(line);
+    }
+    let _ = stdout.join();
+    let _ = stderr.join();
+    let status = status.map_err(|error| format!("Could not wait for kira-bt: {error}"))?;
+    if stopped || disconnected.get() {
+        return Ok(Outcome::Stopped);
+    }
+    if !status.success() {
+        return Err(last_error.map_or_else(
+            || format!("kira-bt exited with {status}"),
+            |error| format!("kira-bt exited with {status}: {error}"),
+        ));
+    }
+    for job in &progress.jobs {
+        if !result_exists(&config.jobs, job.id)? {
+            return Err(format!(
+                "kira-bt finished without publishing job {}",
+                job.id
+            ));
+        }
+    }
+    progress.completed = progress.jobs.len();
+    progress.completed_windows = progress.total_windows;
+    progress.active_windows = 0;
+    let _ = events.send(progress.event("Complete".into()));
+    Ok(Outcome::Completed)
+}
+
+pub fn spawn(config: Config, events: Sender<Event>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let status = run(&config, &events, &stop).unwrap_or_else(Outcome::Failed);
+        let _ = events.send(Event::Finished { status });
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn config(root: &Path) -> Config {
+        Config {
+            executable: root.join("kira-bt"),
+            jobs: root.to_path_buf(),
+            reference: root.join("GRCh38.fa"),
+            worker_index: 1,
+            workers: 2,
+        }
+    }
+
+    #[test]
+    fn markers_require_exact_protocol_and_worker_index() {
+        assert_eq!(
+            parse_marker("[KIRA_SOLID] worker 1 running job 7", 1),
+            Some(Marker::Start(7))
+        );
+        assert_eq!(
+            parse_marker("[KIRA_SOLID_PROGRESS] 3 12", 1),
+            Some(Marker::Windows(3, 12))
+        );
+        assert_eq!(
+            parse_marker("[KIRA_SOLID] completed job 7", 1),
+            Some(Marker::Complete(7))
+        );
+        assert_eq!(
+            parse_marker("[KIRA_SOLID] job 3 already complete", 1),
+            Some(Marker::Resume(3))
+        );
+        for invalid in [
+            "[KIRA_SOLID] worker 0 running job 7",
+            "input name [KIRA_SOLID_PROGRESS] 3 12",
+            "[KIRA_SOLID_PROGRESS] +3 12",
+            "[KIRA_SOLID_PROGRESS] 3 12 trailing",
+            " [KIRA_SOLID] completed job 7",
+        ] {
+            assert_eq!(parse_marker(invalid, 1), None);
+        }
+    }
+
+    #[test]
+    fn assignments_are_round_robin_in_manifest_order() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("manifest.json"),
+            br#"{
+                "version":1,
+                "sample":"HG002",
+                "jobs":[
+                    {"ref_id":0,"windows":[{}]},
+                    {"ref_id":1,"windows":[{},{}]},
+                    {"ref_id":2,"windows":[{}]},
+                    {"ref_id":3,"windows":[{}]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("header.sam"),
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:9\n@SQ\tLN:9\tSN:chr2\n@SQ\tSN:chr3\tLN:9\n@SQ\tSN:chr4\tLN:9\n",
+        )
+        .unwrap();
+        let (sample, jobs) = assigned_jobs(&config(dir.path())).unwrap();
+        assert_eq!(sample, "HG002");
+        assert_eq!(
+            jobs.iter()
+                .map(|job| (job.id, job.label.as_str(), job.windows))
+                .collect::<Vec<_>>(),
+            [(1, "chr2", 2), (3, "chr4", 1)]
+        );
+        let mut invalid = config(dir.path());
+        invalid.workers = 1;
+        assert!(assigned_jobs(&invalid).is_err());
+    }
+
+    #[test]
+    fn progress_is_monotonic_and_completion_requires_published_vcf() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            id: 3,
+            label: "chr3".into(),
+            windows: 4,
+            complete: false,
+        };
+        let mut progress = Progress::new(vec![job]);
+        assert!(progress.accept(Marker::Windows(1, 4), dir.path()).is_none());
+        assert!(progress.accept(Marker::Start(4), dir.path()).is_none());
+        assert!(progress.accept(Marker::Start(3), dir.path()).is_some());
+        assert!(progress.accept(Marker::Windows(1, 5), dir.path()).is_none());
+        assert!(matches!(
+            progress.accept(Marker::Windows(2, 4), dir.path()),
+            Some(Event::Progress {
+                fraction: 0.5,
+                completed: 0,
+                total: 1,
+                ..
+            })
+        ));
+        assert!(progress.accept(Marker::Windows(1, 4), dir.path()).is_none());
+        assert!(progress.accept(Marker::Complete(3), dir.path()).is_none());
+        let results = dir.path().join("results");
+        fs::create_dir(&results).unwrap();
+        fs::write(results.join("00000003.vcf"), "##fileformat=VCFv4.2\n").unwrap();
+        assert!(matches!(
+            progress.accept(Marker::Complete(3), dir.path()),
+            Some(Event::Progress {
+                fraction: 1.0,
+                completed: 1,
+                total: 1,
+                ..
+            })
+        ));
+        assert!(progress.accept(Marker::Resume(3), dir.path()).is_none());
+    }
+
+    #[test]
+    fn reader_bounds_diagnostic_lines_and_reads_following_marker() {
+        let mut input = vec![b'a'; 25_000];
+        writeln!(&mut input, "\n[KIRA_SOLID_PROGRESS] 1 3").unwrap();
+        let mut reader = BufReader::with_capacity(37, Cursor::new(input));
+        let mut buffer = Vec::new();
+        assert_eq!(read_line(&mut reader, &mut buffer).unwrap(), Some(true));
+        assert_eq!(buffer.len(), 8192);
+        assert_eq!(read_line(&mut reader, &mut buffer).unwrap(), Some(false));
+        assert_eq!(buffer, b"[KIRA_SOLID_PROGRESS] 1 3\n");
+        assert_eq!(read_line(&mut reader, &mut buffer).unwrap(), None);
+    }
+
+    #[test]
+    fn cancellation_before_start_reports_stopped_without_launching() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(true));
+        spawn(config(dir.path()), events, stop).join().unwrap();
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Event::Finished {
+                status: Outcome::Stopped
+            }
+        ));
+        assert!(receiver.recv().is_err());
+    }
+
+    #[test]
+    fn stops_and_waits_for_active_child() {
+        const CHILD: &str = "KIRA_SOLID_GUI_CANCELLATION_TEST_CHILD";
+        const READY: &str = "cancellation test child ready";
+        if std::env::var_os(CHILD).is_some() {
+            eprintln!("{READY}");
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg(format!("{namespace}::stops_and_waits_for_active_child"))
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (events, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            let mut ready = false;
+            while let Ok(event) = receiver.recv_timeout(Duration::from_secs(3)) {
+                if matches!(event, Event::Log { message, .. } if message == READY) {
+                    ready = true;
+                    break;
+                }
+            }
+            cancel.store(true, Ordering::Relaxed);
+            ready
+        });
+        let outcome = run_child(
+            &mut child,
+            &config(dir.path()),
+            &events,
+            &stop,
+            Progress::new(Vec::new()),
+        );
+        assert!(stopper.join().unwrap());
+        assert_eq!(outcome, Ok(Outcome::Stopped));
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+}
