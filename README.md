@@ -33,16 +33,41 @@ cargo build --locked --manifest-path client-gui/Cargo.toml
 cargo run --locked --manifest-path client-gui/Cargo.toml
 ```
 
-Use a matching build of `kira-bt` as the worker executable. Export a batch with
-`solid --export-jobs` and enter the job directory, reference FASTA and worker
-assignment in **Settings**. **Processing** displays the sample, reference, progress
-and local history. **Diagnostics** shows the live log and can export it for sharing.
+Use a matching build of `kira-bt` as the worker executable. **Processing** displays
+the sample, reference, progress and local history. **Diagnostics** shows the live
+log and can export it for sharing.
 Closing the window hides it in the tray and sends a desktop notification.
 **Stop and Exit** in the tray menu stops the worker and quits the client.
 On Windows, run `kira-bt-distributed-client.exe` directly. It opens as a GUI
 and registers its notification sender for the current user when needed.
 On GNOME, enable support for AppIndicator tray icons.
-The current client accepts local job directories. Server delivery is a future integration.
+
+#### Distributed SOLID server
+
+Export a batch, set `KIRA_SOLID_SERVER_TOKEN` in the server environment to a
+shared random secret, and start the server.
+
+```bash
+kira-bt solid --aligner-ref ref.fa --aligner-r1 reads.fq --call --window-mb 1 --mpileup-max-depth 12 --export-jobs jobs
+kira-bt solid-jobs serve --jobs jobs --output combined.vcf --listen 127.0.0.1:9020 --workers 2
+```
+
+In **Settings**, set the server URL, token, worker index, reference FASTA and
+`kira-bt` executable. Use indices `0` and `1` for two clients. Each client needs
+the same reference and `.fai` as the export, if the index was present. Click
+**Start Processing** to download the assigned contigs and submit their VCFs.
+The server writes `combined.vcf` when all results arrive. Accepted results stay
+in the job directory and are reused when a client restarts. The token is kept
+in the GUI session and can also be supplied through `KIRA_SOLID_SERVER_TOKEN`.
+Set **Download directory** to a drive with room for one worker's BAM files.
+
+The server serves one exported batch with a fixed worker count. Clients use
+HTTPS through a reverse proxy for remote access. A blank server URL selects
+local job-directory mode. Pass `--start` to the GUI executable to start from
+saved settings, with the server token set in the environment.
+
+To verify two local GUI clients against ordinary SOLID, run
+`python tests/solid_server_gui.py --cli path/to/kira-bt --gui path/to/kira-bt-distributed-client --workdir path/to/artifacts`.
 
 ## Runtime Flags
 

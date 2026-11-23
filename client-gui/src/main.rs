@@ -21,7 +21,7 @@ mod storage;
 mod worker;
 
 use storage::{RunRecord, Settings};
-use worker::{Config, Event, Outcome};
+use worker::{Config, Event, Outcome, Remote};
 
 slint::include_modules!();
 
@@ -164,6 +164,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     window.show()?;
     tray.show()?;
+    if std::env::args_os().skip(1).any(|arg| arg == "--start") {
+        window.invoke_start();
+    }
     let result = slint::run_event_loop();
     drop(timer);
     if let Some(run) = app.borrow_mut().active.take() {
@@ -217,6 +220,11 @@ impl App {
         window.set_dark(settings.dark);
         window.set_verbose(settings.verbose);
         window.set_job_directory(settings.job_directory.clone().into());
+        window.set_server_url(settings.server_url.clone().into());
+        window.set_server_work_directory(settings.server_work_directory.clone().into());
+        if let Ok(token) = std::env::var("KIRA_SOLID_SERVER_TOKEN") {
+            window.set_server_token(token.into());
+        }
         window.set_reference_path(settings.reference_path.clone().into());
         window.set_executable_path(settings.executable_path.clone().into());
         window.set_worker_index(settings.worker_index.clone().into());
@@ -242,10 +250,16 @@ impl App {
     }
 
     fn save_settings(&mut self, window: &ClientWindow) -> Result<(), String> {
+        let server_url = window.get_server_url().trim().to_owned();
+        if !server_url.is_empty() {
+            Remote::parse_endpoint(&server_url)?;
+        }
         let settings = Settings {
             dark: window.get_dark(),
             verbose: window.get_verbose(),
             job_directory: window.get_job_directory().to_string(),
+            server_url,
+            server_work_directory: window.get_server_work_directory().trim().to_owned(),
             reference_path: window.get_reference_path().to_string(),
             executable_path: window.get_executable_path().to_string(),
             worker_index: window.get_worker_index().to_string(),
@@ -268,17 +282,30 @@ impl App {
             .trim()
             .parse::<usize>()
             .map_err(|_| "Worker index must be a whole number.")?;
-        let workers = self
-            .settings
-            .worker_count
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| "Worker count must be a positive whole number.")?;
-        if workers == 0 || index >= workers {
-            return Err("Worker index must be less than worker count.".into());
-        }
+        let (workers, remote) = if self.settings.server_url.is_empty() {
+            let workers = self
+                .settings
+                .worker_count
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "Worker count must be a positive whole number.")?;
+            if index >= workers {
+                return Err("Worker index must be less than worker count.".into());
+            }
+            if self.settings.job_directory.trim().is_empty() {
+                return Err("Set Local job directory in Settings to start processing.".into());
+            }
+            (workers, None)
+        } else {
+            (
+                0,
+                Some(Remote::new(
+                    &self.settings.server_url,
+                    window.get_server_token().as_str(),
+                )?),
+            )
+        };
         for (label, value) in [
-            ("Job directory", &self.settings.job_directory),
             ("Reference FASTA", &self.settings.reference_path),
             ("Kira CLI executable", &self.settings.executable_path),
         ] {
@@ -288,10 +315,19 @@ impl App {
         }
         let config = Config {
             executable: self.settings.executable_path.trim().into(),
-            jobs: self.settings.job_directory.trim().into(),
+            jobs: if remote.is_some() {
+                if self.settings.server_work_directory.is_empty() {
+                    self.directory.clone()
+                } else {
+                    self.settings.server_work_directory.as_str().into()
+                }
+            } else {
+                self.settings.job_directory.trim().into()
+            },
             reference: self.settings.reference_path.trim().into(),
             worker_index: index,
             workers,
+            remote,
         };
         let genome = config
             .reference
@@ -316,8 +352,13 @@ impl App {
         window.set_has_progress(false);
         window.set_progress(0.0);
         window.set_progress_label("Preparing".into());
-        window.set_phase("Loading exported jobs".into());
-        self.write_log(&format!("Started worker {index} of {workers}"));
+        if workers == 0 {
+            window.set_phase("Requesting assignment from server".into());
+            self.write_log(&format!("Started server worker {index}"));
+        } else {
+            window.set_phase("Loading exported jobs".into());
+            self.write_log(&format!("Started worker {index} of {workers}"));
+        }
         Ok(())
     }
 
@@ -383,6 +424,15 @@ impl App {
                         window.set_progress(fraction.clamp(0.0, 1.0));
                     }
                     window.set_progress_label(format!("{completed} / {total} contig jobs").into());
+                }
+                Event::Phase(phase) => {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|run| !run.stop.load(Ordering::Relaxed))
+                    {
+                        window.set_phase(phase.into());
+                    }
                 }
                 Event::Log { message, detailed } => {
                     if !detailed || window.get_verbose() {

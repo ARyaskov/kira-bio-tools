@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,9 @@ use crate::threads;
 
 use super::solid::run_exported_contig;
 use super::solid_windows::SpilledWindow;
+
+#[path = "solid_jobs_server.rs"]
+mod server;
 
 const MANIFEST_NAME: &str = "manifest.json";
 const HEADER_NAME: &str = "header.sam";
@@ -49,6 +53,19 @@ enum SolidJobsCommand {
         jobs: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+    },
+    #[command(about = "Serve exported SOLID jobs and assemble uploaded VCF results")]
+    Serve {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: SocketAddr,
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
+        #[arg(long, env = "KIRA_SOLID_SERVER_TOKEN", hide_env_values = true)]
+        token: String,
     },
 }
 
@@ -86,6 +103,13 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             job,
         } => run_worker(&jobs, &reference, worker_index, workers, job),
         SolidJobsCommand::Collect { jobs, output } => collect(&jobs, &output),
+        SolidJobsCommand::Serve {
+            jobs,
+            output,
+            listen,
+            workers,
+            token,
+        } => server::serve(jobs, output, listen, workers, token),
     }
 }
 
@@ -363,13 +387,6 @@ fn result_exists(path: &Path) -> Result<bool> {
 }
 
 fn collect(root: &Path, output: &Path) -> Result<()> {
-    let (manifest, sam_header) = load_jobs(root)?;
-    for task in 0..manifest.jobs.len() {
-        ensure!(
-            result_exists(&result_path(root, task))?,
-            "missing result for solid job {task}; finish all workers before collecting"
-        );
-    }
     let directory = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -377,32 +394,7 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
     let mut temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
     {
         let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
-        let mut combined_header = Vec::new();
-        for (task, job) in manifest.jobs.iter().enumerate() {
-            let path = result_path(root, task);
-            let name: Option<&[u8]> = job.ref_id.map(|ref_id| {
-                sam_header
-                    .reference_sequences()
-                    .get_index(ref_id)
-                    .unwrap()
-                    .0
-                    .as_ref()
-            });
-            let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
-            let header = vcf_header(&mut reader)
-                .with_context(|| format!("read header of {}", path.display()))?;
-            if task == 0 {
-                writer.write_all(&header)?;
-                combined_header = header;
-            } else {
-                ensure!(
-                    header == combined_header,
-                    "header of solid job {task} differs from job 0"
-                );
-            }
-            copy_vcf_records(&mut reader, &mut writer, name)
-                .with_context(|| format!("collect solid job {task}"))?;
-        }
+        write_collected(root, &mut writer)?;
         writer.flush().context("flush collected VCF")?;
     }
     temp.as_file().sync_all().context("sync collected VCF")?;
@@ -411,14 +403,58 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn vcf_header(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+fn write_collected(root: &Path, writer: &mut impl Write) -> Result<()> {
+    let (manifest, sam_header) = load_jobs(root)?;
+    for task in 0..manifest.jobs.len() {
+        ensure!(
+            result_exists(&result_path(root, task))?,
+            "missing result for solid job {task}; finish all workers before collecting"
+        );
+    }
+    let mut combined_header = Vec::new();
+    for (task, job) in manifest.jobs.iter().enumerate() {
+        let path = result_path(root, task);
+        let name: Option<&[u8]> = job.ref_id.map(|ref_id| {
+            sam_header
+                .reference_sequences()
+                .get_index(ref_id)
+                .unwrap()
+                .0
+                .as_ref()
+        });
+        let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
+        let header = vcf_header::<false>(&mut reader)
+            .with_context(|| format!("read header of {}", path.display()))?;
+        if task == 0 {
+            writer.write_all(&header)?;
+            combined_header = header;
+        } else {
+            ensure!(
+                header == combined_header,
+                "header of solid job {task} differs from job 0"
+            );
+        }
+        copy_vcf_records::<false>(&mut reader, writer, name)
+            .with_context(|| format!("collect solid job {task}"))?;
+    }
+    Ok(())
+}
+
+const MAX_VCF_HEADER_BYTES: usize = 16 << 20;
+const MAX_VCF_LINE_BYTES: usize = 1 << 20;
+
+fn vcf_header<const BOUNDED: bool>(reader: &mut impl BufRead) -> Result<Vec<u8>> {
     let mut header = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+        if read_vcf_line::<BOUNDED>(reader, &mut line)? == 0 || !line.ends_with(b"\n") {
             bail!("VCF lacks a complete #CHROM header");
         }
+        ensure!(
+            !BOUNDED || header.len() + line.len() <= MAX_VCF_HEADER_BYTES,
+            "solid VCF header exceeds the size limit"
+        );
         header.extend_from_slice(&line);
         if line.starts_with(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t") {
             return Ok(header);
@@ -427,14 +463,14 @@ fn vcf_header(reader: &mut impl BufRead) -> Result<Vec<u8>> {
     }
 }
 
-fn copy_vcf_records(
+fn copy_vcf_records<const BOUNDED: bool>(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     name: Option<&[u8]>,
 ) -> Result<()> {
     let mut line = Vec::new();
     let mut previous_pos = 0;
-    while reader.read_until(b'\n', &mut line)? > 0 {
+    while read_vcf_line::<BOUNDED>(reader, &mut line)? > 0 {
         ensure!(line.ends_with(b"\n"), "truncated VCF record");
         let mut columns = line.splitn(3, |&byte| byte == b'\t');
         ensure!(
@@ -454,4 +490,21 @@ fn copy_vcf_records(
         line.clear();
     }
     Ok(())
+}
+
+fn read_vcf_line<const BOUNDED: bool>(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> Result<usize> {
+    if !BOUNDED {
+        return Ok(reader.read_until(b'\n', line)?);
+    }
+    let bytes = reader
+        .take((MAX_VCF_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', line)?;
+    ensure!(
+        bytes <= MAX_VCF_LINE_BYTES,
+        "solid VCF line exceeds the size limit"
+    );
+    Ok(bytes)
 }

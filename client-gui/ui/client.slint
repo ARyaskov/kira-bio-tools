@@ -81,6 +81,7 @@ component FormField inherits VerticalLayout {
     in property <string> label;
     in property <string> example;
     in property <bool> editable: true;
+    in property <InputType> input-type: text;
     in-out property <string> value;
     spacing: 6px;
 
@@ -91,6 +92,7 @@ component FormField inherits VerticalLayout {
         font-weight: 600;
     }
     LineEdit {
+        input-type: root.input-type;
         text <=> root.value;
         placeholder-text: root.example;
         accessible-label: root.label;
@@ -113,6 +115,9 @@ export component ClientWindow inherits Window {
     in-out property <bool> dark;
     in-out property <bool> verbose;
     in-out property <string> job-directory;
+    in-out property <string> server-url;
+    in-out property <string> server-token;
+    in-out property <string> server-work-directory;
     in-out property <string> reference-path;
     in-out property <string> executable-path;
     in-out property <string> worker-index: "0";
@@ -486,7 +491,7 @@ export component ClientWindow inherits Window {
                     }
 
                     Rectangle {
-                        min-height: 375px;
+                        min-height: 545px;
                         border-radius: 11px;
                         border-color: Skin.line;
                         border-width: 1px;
@@ -496,9 +501,28 @@ export component ClientWindow inherits Window {
                             spacing: 11px;
                             SectionTitle { text: "Worker configuration"; }
                             FormField {
-                                label: "Job directory";
+                                label: "SOLID server URL";
+                                example: "http://127.0.0.1:9020";
+                                value <=> root.server-url;
+                                editable: !root.running;
+                            }
+                            if root.server-url != "" : FormField {
+                                label: "Server token (session only)";
+                                example: "Enter the server token";
+                                value <=> root.server-token;
+                                input-type: password;
+                                editable: !root.running;
+                            }
+                            if root.server-url == "" : FormField {
+                                label: "Local job directory";
                                 example: "Folder containing manifest.json";
                                 value <=> root.job-directory;
+                                editable: !root.running;
+                            }
+                            if root.server-url != "" : FormField {
+                                label: "Download directory (optional)";
+                                example: "Folder for temporary job files";
+                                value <=> root.server-work-directory;
                                 editable: !root.running;
                             }
                             FormField {
@@ -521,7 +545,7 @@ export component ClientWindow inherits Window {
                                     value <=> root.worker-index;
                                     editable: !root.running;
                                 }
-                                FormField {
+                                if root.server-url == "" : FormField {
                                     label: "Worker count";
                                     example: "1";
                                     value <=> root.worker-count;

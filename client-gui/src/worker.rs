@@ -13,13 +13,16 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-#[derive(Clone, Debug)]
+mod remote;
+pub use remote::Remote;
+
 pub struct Config {
     pub executable: PathBuf,
     pub jobs: PathBuf,
     pub reference: PathBuf,
     pub worker_index: usize,
     pub workers: usize,
+    pub remote: Option<Remote>,
 }
 
 #[derive(Debug)]
@@ -35,6 +38,7 @@ pub enum Event {
         total: usize,
         fraction: f32,
     },
+    Phase(String),
     Log {
         message: String,
         detailed: bool,
@@ -349,6 +353,7 @@ fn start_child(config: &Config) -> Result<Child, String> {
         .env("KIRA_SOLID_PROGRESS", "1")
         .env("KIRA_BT_NO_PROGRESS", "1")
         .env("KIRA_BT_TIMING", "1")
+        .env_remove("KIRA_SOLID_SERVER_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -483,7 +488,11 @@ fn run_child(
 
 pub fn spawn(config: Config, events: Sender<Event>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     thread::spawn(move || {
-        let status = run(&config, &events, &stop).unwrap_or_else(Outcome::Failed);
+        let result = match &config.remote {
+            Some(remote) => remote.run(&config, &events, &stop),
+            None => run(&config, &events, &stop),
+        };
+        let status = result.unwrap_or_else(Outcome::Failed);
         let _ = events.send(Event::Finished { status });
     })
 }
@@ -500,6 +509,7 @@ mod tests {
             reference: root.join("GRCh38.fa"),
             worker_index: 1,
             workers: 2,
+            remote: None,
         }
     }
 
