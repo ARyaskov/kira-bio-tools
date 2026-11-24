@@ -619,6 +619,7 @@ fn run_windowed_pileup<W: Write>(
 
     if args.mpileup_max_depth > 0 {
         let report_progress = std::env::var_os("KIRA_SOLID_PROGRESS").is_some();
+        let report_timing = std::env::var_os("KIRA_BT_TIMING").is_some();
         let mut loaded_windows = 0;
         for (i, contig_windows) in windows.chunk_by(|a, b| a.id.0 == b.id.0).enumerate() {
             let ref_id = contig_windows[0].id.0;
@@ -630,7 +631,14 @@ fn run_windowed_pileup<W: Write>(
                 if report_progress {
                     eprintln!("[KIRA_SOLID_PROGRESS] {loaded_windows} {}", windows.len());
                 }
+                let load_start = report_timing.then(std::time::Instant::now);
                 let (window_header, mut records) = window.load().context("load window")?;
+                if let Some(start) = load_start {
+                    eprintln!(
+                        "[KIRA_SOLID] Window BAM load: {:.3}s",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
                 anyhow::ensure!(
                     window_header.reference_sequences() == header.reference_sequences(),
                     "reference dictionary differs in spill {}",
