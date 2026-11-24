@@ -44,49 +44,15 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
 
     // ── 1. Build the aligner + resolve/load the index ───────────────────────
     // Accept literal `\t` in --aligner-rg (shells don't expand it).
-    let read_group = args.aligner_rg.as_ref().map(|s| s.replace("\\t", "\t"));
-    let paired = args.aligner_r2.is_some();
-    let n_files = if paired { 2 } else { 1 };
-    let params = FusedAlignerParams {
-        reference: args.aligner_ref.clone(),
-        index: args.aligner_index.clone(),
-        threads: args.threads,
-        num_p_threads: None,
-        num_e_threads: None,
-        batch_bases: args.aligner_batch,
-        read_group: read_group.clone(),
-        paired,
-        interleaved: false,
-        insert_size: None,
-        insert_window: args.aligner_insert_size.clone(),
-        n_read_files: n_files,
-    };
-    let (aligner, idx_path) = build_short_pe_aligner(&params)?;
-    let index = match idx_path {
-        Some(p) => {
-            eprintln!("[KIRA_SOLID] loading index {}", p.display());
-            Index::load(&p).context("load index")?
-        }
-        None => {
-            eprintln!(
-                "[KIRA_SOLID] building index in memory from {}",
-                args.aligner_ref.display()
-            );
-            let reference = read_reference(&args.aligner_ref).context("load reference")?;
-            Index::build(reference, IndexConfig::default())
-        }
-    };
+    let (aligner, path) = make_aligner(&args)?;
+    let index = load_index(&args, path.as_deref())?;
     let mut reads = vec![args.aligner_r1.clone()];
     if let Some(r2) = &args.aligner_r2 {
         reads.push(r2.clone());
     }
 
     let mp_args = build_mpileup_args(&args)?;
-    let sample = read_group
-        .as_deref()
-        .and_then(|rg| rg.split('\t').find_map(|f| f.strip_prefix("SM:")))
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "sample".to_string());
+    let sample = sample_name(&args);
 
     if args.window_mb > 0 {
         return run_windowed(
@@ -193,6 +159,61 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     Ok(())
 }
 
+fn read_group(args: &SolidArgs) -> Option<String> {
+    args.aligner_rg.as_ref().map(|s| s.replace("\\t", "\t"))
+}
+
+pub(super) fn sample_name(args: &SolidArgs) -> String {
+    read_group(args)
+        .as_deref()
+        .and_then(|rg| rg.split('\t').find_map(|f| f.strip_prefix("SM:")))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "sample".to_string())
+}
+
+pub(super) fn make_aligner(
+    args: &SolidArgs,
+) -> Result<(
+    kira_ls_aligner::aligner_core::Aligner,
+    Option<std::path::PathBuf>,
+)> {
+    let paired = args.aligner_r2.is_some();
+    let n_files = if paired { 2 } else { 1 };
+    let params = FusedAlignerParams {
+        reference: args.aligner_ref.clone(),
+        index: args.aligner_index.clone(),
+        threads: args.threads,
+        num_p_threads: None,
+        num_e_threads: None,
+        batch_bases: args.aligner_batch,
+        read_group: read_group(args),
+        paired,
+        interleaved: false,
+        insert_size: None,
+        insert_window: args.aligner_insert_size.clone(),
+        n_read_files: n_files,
+    };
+    build_short_pe_aligner(&params)
+}
+
+pub(super) fn load_index(args: &SolidArgs, path: Option<&std::path::Path>) -> Result<Index> {
+    let index = match path {
+        Some(p) => {
+            eprintln!("[KIRA_SOLID] loading index {}", p.display());
+            Index::load(p).context("load index")?
+        }
+        None => {
+            eprintln!(
+                "[KIRA_SOLID] building index in memory from {}",
+                args.aligner_ref.display()
+            );
+            let reference = read_reference(&args.aligner_ref).context("load reference")?;
+            Index::build(reference, IndexConfig::default())
+        }
+    };
+    Ok(index)
+}
+
 /// Run the pileup, piping each site through the caller when one is configured.
 fn run_pileup<W: Write>(
     bams: Vec<BamReader>,
@@ -227,7 +248,7 @@ fn run_pileup<W: Write>(
     Ok(())
 }
 
-fn nm_weight_enabled(args: &SolidArgs) -> bool {
+pub(super) fn nm_weight_enabled(args: &SolidArgs) -> bool {
     !matches!(args.mpileup_nm_weight.trim(), "" | "off" | "0")
 }
 
@@ -254,7 +275,7 @@ impl ReadLengths {
 }
 
 /// Assemble the call-stage config, or `None` when `--call` is off.
-fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> {
+pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> {
     if !args.call {
         return Ok(None);
     }
@@ -298,16 +319,16 @@ fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> {
 }
 
 /// The fused aligner is configured for primary-only output.
-const MAX_ALIGNMENTS: usize = 1;
+pub(super) const MAX_ALIGNMENTS: usize = 1;
 
-fn parse_header(bytes: &[u8]) -> Result<sam::Header> {
+pub(super) fn parse_header(bytes: &[u8]) -> Result<sam::Header> {
     sam::io::Reader::new(std::io::Cursor::new(bytes))
         .read_header()
         .context("parse SAM header")
 }
 
 /// Assemble the mpileup arguments shared by both execution paths.
-fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
+pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
     let mut argv: Vec<String> = vec![
         "solid-mpileup".to_string(),
         "--native-layout".to_string(),
@@ -533,10 +554,10 @@ fn write_windowed_vcf<W: Write>(
     Ok(())
 }
 
-const SPILL_ORDER_LOW: Tag = Tag::new(b'z', b'l');
-const SPILL_ORDER_HIGH: Tag = Tag::new(b'z', b'h');
+pub(super) const SPILL_ORDER_LOW: Tag = Tag::new(b'z', b'l');
+pub(super) const SPILL_ORDER_HIGH: Tag = Tag::new(b'z', b'h');
 
-fn mark_duplicates_and_rebucket(
+pub(super) fn mark_duplicates_and_rebucket(
     header: &sam::Header,
     windows: &[SpilledWindow],
     directory: std::path::PathBuf,

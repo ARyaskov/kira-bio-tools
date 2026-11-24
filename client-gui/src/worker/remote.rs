@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -18,11 +19,28 @@ pub struct Remote {
 
 #[derive(Deserialize)]
 struct Assignment {
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    sealed: bool,
     batch: String,
+    alignment_batch: Option<String>,
     workers: usize,
     files: Vec<String>,
     tasks: Vec<usize>,
     completed: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct AlignmentInput {
+    version: u32,
+    sample: String,
+    jobs: Vec<Reads>,
+}
+
+#[derive(Deserialize)]
+struct Reads {
+    pair_count: usize,
 }
 
 impl Remote {
@@ -61,7 +79,7 @@ impl Remote {
         &self,
         config: &Config,
         events: &Sender<Event>,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<Outcome, String> {
         if stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
@@ -77,7 +95,7 @@ impl Remote {
         &self,
         config: &Config,
         events: &Sender<Event>,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<Outcome, String> {
         let agent = Agent::config_builder()
             .max_redirects(0)
@@ -93,33 +111,180 @@ impl Remote {
             self.base.as_str().trim_end_matches('/'),
             config.worker_index
         );
-        let mut response = checked_response(
-            agent
-                .get(format!("{worker}/assignment"))
-                .header("Authorization", &self.authorization)
-                .call(),
-            "request assignment",
-        )?;
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(|error| format!("Read assignment: {error}"))?;
-        let assignment: Assignment = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Invalid server assignment: {error}"))?;
-        assignment.validate(config.worker_index)?;
-        log(
-            events,
-            format!("Server assigned contig jobs {:?}", assignment.tasks),
-        );
-
         fs::create_dir_all(&config.jobs)
             .map_err(|error| format!("Create client work directory: {error}"))?;
         let workspace = tempfile::Builder::new()
             .prefix("solid-server-")
             .tempdir_in(&config.jobs)
             .map_err(|error| format!("Create temporary job directory: {error}"))?;
+        let mut assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+        while assignment.stage.as_deref() == Some("alignment") {
+            let batch = assignment.batch.clone();
+            self.download(
+                &agent,
+                &batch,
+                &format!("{worker}/files/alignment.json"),
+                &workspace.path().join("alignment.json"),
+                stop,
+            )?;
+            let input: AlignmentInput = serde_json::from_reader(std::io::BufReader::new(
+                File::open(workspace.path().join("alignment.json"))
+                    .map_err(|error| error.to_string())?,
+            ))
+            .map_err(|error| format!("Invalid alignment manifest: {error}"))?;
+            if input.version != 1
+                || !assignment
+                    .tasks
+                    .iter()
+                    .copied()
+                    .eq((config.worker_index..input.jobs.len())
+                        .step_by(assignment.workers)
+                        .take(assignment.tasks.len()))
+            {
+                return Err("Alignment assignment differs from manifest.".into());
+            }
+            let total = assignment
+                .tasks
+                .iter()
+                .try_fold(0usize, |n, &id| n.checked_add(input.jobs[id].pair_count))
+                .ok_or("Alignment pair count overflow")?;
+            let mut done: usize = assignment
+                .completed
+                .iter()
+                .map(|&id| input.jobs[id].pair_count)
+                .sum();
+            let _ = events.send(Event::Started {
+                genome: config
+                    .reference
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                sample: input.sample,
+                total,
+                unit: "read pairs",
+            });
+            let local = Config {
+                executable: config.executable.clone(),
+                reference: config.reference.clone(),
+                index: config.index.clone(),
+                worker_index: config.worker_index,
+                workers: assignment.workers,
+                jobs: workspace.path().to_owned(),
+                remote: None,
+            };
+            let progress = |done, phase| {
+                let _ = events.send(Event::Progress {
+                    phase,
+                    completed: done,
+                    total,
+                    fraction: if total == 0 {
+                        1.0
+                    } else {
+                        done as f32 / total as f32
+                    },
+                    unit: "read pairs",
+                });
+            };
+            for &task in assignment
+                .tasks
+                .iter()
+                .filter(|id| assignment.completed.binary_search(id).is_err())
+            {
+                progress(
+                    done,
+                    format!("Downloading read pairs for alignment job {task}"),
+                );
+                let reads = [1, 2].map(|mate| {
+                    workspace
+                        .path()
+                        .join("reads")
+                        .join(format!("{task:08}.R{mate}.fq.gz"))
+                });
+                for (index, path) in reads.iter().enumerate() {
+                    self.download(
+                        &agent,
+                        &batch,
+                        &format!("{worker}/alignment/reads/{task}/{}", index + 1),
+                        path,
+                        stop,
+                    )?;
+                }
+                check_stop(stop).map_err(|error| error.to_string())?;
+                progress(done, format!("Aligning read pairs for job {task}"));
+                let mut child = super::spawn_cli(&local, Some(task))?;
+                let mut previous = 0;
+                if super::supervise(&mut child, config.worker_index, events, stop, |marker| {
+                    if let super::Marker::Windows(current, target) = marker
+                        && target == input.jobs[task].pair_count
+                        && current > previous
+                        && current <= target
+                    {
+                        previous = current;
+                        progress(
+                            done + current,
+                            format!("Aligning job {task} · {current} of {target} read pairs"),
+                        );
+                    }
+                    None
+                })? == Outcome::Stopped
+                {
+                    return Ok(Outcome::Stopped);
+                }
+                let bam = workspace
+                    .path()
+                    .join("aligned")
+                    .join(format!("{task:08}.bam"));
+                phase(events, format!("Uploading aligned BAM for job {task}"));
+                self.upload(
+                    &agent,
+                    &batch,
+                    &format!("{worker}/alignment/results/{task}"),
+                    &bam,
+                    stop,
+                )?;
+                log(events, format!("Server accepted alignment job {task}"));
+                for path in reads.into_iter().chain([bam]) {
+                    fs::remove_file(path)
+                        .map_err(|error| format!("Release alignment temporary file: {error}"))?;
+                }
+                done += input.jobs[task].pair_count;
+                progress(done, format!("Aligned read pairs for job {task}"));
+            }
+            let finished_tasks = assignment.tasks.len();
+            loop {
+                progress(
+                    done,
+                    if assignment.sealed {
+                        "Waiting for the server to assemble genomic windows"
+                    } else {
+                        "Waiting for more read pairs from the server"
+                    }
+                    .into(),
+                );
+                assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+                if assignment.stage.is_none() {
+                    if assignment.alignment_batch.as_deref() != Some(batch.as_str()) {
+                        return Err(
+                            "The server's genomic windows belong to a different alignment batch."
+                                .into(),
+                        );
+                    }
+                    break;
+                }
+                if assignment.batch != batch {
+                    return Err("The server's alignment batch changed during this run.".into());
+                }
+                if assignment.tasks.len() > finished_tasks {
+                    break;
+                }
+                pause(stop, 20).map_err(|error| error.to_string())?;
+            }
+        }
+        log(
+            events,
+            format!("Server assigned contig jobs {:?}", assignment.tasks),
+        );
         fs::create_dir(workspace.path().join("results")).map_err(|error| error.to_string())?;
         for (index, name) in assignment.files.iter().enumerate() {
             phase(
@@ -153,6 +318,7 @@ impl Remote {
             executable: config.executable.clone(),
             jobs: workspace.path().to_owned(),
             reference: config.reference.clone(),
+            index: config.index.clone(),
             worker_index: config.worker_index,
             workers: assignment.workers,
             remote: None,
@@ -176,23 +342,94 @@ impl Remote {
         {
             phase(events, format!("Uploading result for job {task}"));
             check_stop(stop).map_err(|error| error.to_string())?;
-            let file = File::open(result_path(workspace.path(), *task))
-                .map_err(|error| error.to_string())?;
-            let len = file.metadata().map_err(|error| error.to_string())?.len();
-            let mut reader = Cancellable { reader: file, stop };
-            checked_response(
-                agent
-                    .put(format!("{worker}/results/{task}"))
-                    .header("Authorization", &self.authorization)
-                    .header("X-Kira-Solid-Batch", &assignment.batch)
-                    .header("Content-Type", "text/plain")
-                    .header("Content-Length", len.to_string())
-                    .send(SendBody::from_reader(&mut reader)),
-                "upload VCF result",
+            self.upload(
+                &agent,
+                &assignment.batch,
+                &format!("{worker}/results/{task}"),
+                &result_path(workspace.path(), *task),
+                stop,
             )?;
             log(events, format!("Server accepted contig job {task}"));
         }
         Ok(Outcome::Completed)
+    }
+
+    fn assignment(
+        &self,
+        agent: &Agent,
+        worker: &str,
+        index: usize,
+        stop: &AtomicBool,
+    ) -> Result<Assignment, String> {
+        let bytes = transfer(stop, "request assignment", || {
+            let mut response = success(
+                agent
+                    .get(format!("{worker}/assignment"))
+                    .header("Authorization", &self.authorization)
+                    .call()?,
+            )?;
+            response
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_to_vec()
+        })?;
+        let assignment: Assignment = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Invalid server assignment: {error}"))?;
+        assignment.validate(index)?;
+        Ok(assignment)
+    }
+
+    fn upload(
+        &self,
+        agent: &Agent,
+        batch: &str,
+        url: &str,
+        path: &Path,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let mut file = File::open(path).map_err(|error| error.to_string())?;
+        let len = file.metadata().map_err(|error| error.to_string())?.len();
+        let reply_timeout = Duration::from_secs(120 + len.div_ceil(4 << 20));
+        let agent = agent.clone();
+        let url = url.to_owned();
+        let authorization = self.authorization.clone();
+        let batch = batch.to_owned();
+        let interrupted = Arc::clone(stop);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = transfer(&interrupted, "upload result", || {
+                std::io::Seek::rewind(&mut file)?;
+                let mut reader = Cancellable {
+                    reader: &mut file,
+                    stop: &interrupted,
+                };
+                agent
+                    .put(url.as_str())
+                    .config()
+                    .timeout_recv_response(Some(reply_timeout))
+                    .timeout_per_read(Some(reply_timeout))
+                    .build()
+                    .header("Authorization", &authorization)
+                    .header("X-Kira-Solid-Batch", &batch)
+                    .header("Content-Length", len.to_string())
+                    .header("Content-Type", "application/octet-stream")
+                    .send(SendBody::from_reader(&mut reader))
+                    .and_then(success)
+                    .map(|_| ())
+            });
+            let _ = sender.send(result);
+        });
+        loop {
+            check_stop(stop).map_err(|error| error.to_string())?;
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Upload worker disconnected.".into());
+                }
+            }
+        }
     }
 
     fn download(
@@ -204,22 +441,22 @@ impl Remote {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         check_stop(stop).map_err(|error| error.to_string())?;
-        let response = checked_response(
-            agent
+        fs::create_dir_all(target.parent().unwrap()).map_err(|error| error.to_string())?;
+        transfer(stop, "download job file", || {
+            let response = agent
                 .get(url)
                 .header("Authorization", &self.authorization)
                 .header("X-Kira-Solid-Batch", batch)
-                .call(),
-            "download job file",
-        )?;
-        fs::create_dir_all(target.parent().unwrap()).map_err(|error| error.to_string())?;
-        let mut file = File::create(target).map_err(|error| error.to_string())?;
-        let mut reader = Cancellable {
-            reader: response.into_body().into_reader(),
-            stop,
-        };
-        io::copy(&mut reader, &mut file).map_err(|error| format!("Download job file: {error}"))?;
-        Ok(())
+                .call()
+                .and_then(success)?;
+            let mut file = File::create(target)?;
+            let mut reader = Cancellable {
+                reader: response.into_body().into_reader(),
+                stop,
+            };
+            io::copy(&mut reader, &mut file)?;
+            Ok(())
+        })
     }
 }
 
@@ -231,7 +468,11 @@ impl Assignment {
                 .batch
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || !self.files.iter().all(|name| is_job_file(name))
+            || match self.stage.as_deref() {
+                Some("alignment") => self.files != ["alignment.json"],
+                None => !self.files.iter().all(|name| is_job_file(name)),
+                Some(_) => true,
+            }
             || self.tasks.windows(2).any(|pair| pair[0] >= pair[1])
             || self.tasks.iter().any(|task| task % self.workers != worker)
             || self.completed.windows(2).any(|pair| pair[0] >= pair[1])
@@ -261,18 +502,43 @@ fn is_job_file(path: &str) -> bool {
         })
 }
 
-fn checked_response(
-    response: Result<Response<Body>, ureq::Error>,
-    operation: &str,
-) -> Result<Response<Body>, String> {
-    let response = response.map_err(|error| format!("Could not {operation}: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Could not {operation}: HTTP {}",
-            response.status().as_u16()
-        ));
+fn success(response: Response<Body>) -> Result<Response<Body>, ureq::Error> {
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(ureq::Error::StatusCode(response.status().as_u16()))
     }
-    Ok(response)
+}
+
+fn transfer<T>(
+    stop: &AtomicBool,
+    operation: &str,
+    mut request: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, String> {
+    for attempt in 1..=3 {
+        check_stop(stop).map_err(|error| error.to_string())?;
+        match request() {
+            Ok(value) => return Ok(value),
+            Err(ureq::Error::StatusCode(410)) => {
+                return Err("The server's FASTQ preparation was interrupted. Ask the operator to prepare the batch in a new directory and restart the server.".into());
+            }
+            Err(
+                ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::StatusCode(502..=504),
+            ) if attempt < 3 => {
+                pause(stop, 5 * attempt).map_err(|error| error.to_string())?;
+            }
+            Err(error) => return Err(format!("Could not {operation}: {error}")),
+        }
+    }
+    unreachable!()
+}
+
+fn pause(stop: &AtomicBool, intervals: usize) -> io::Result<()> {
+    for _ in 0..intervals {
+        check_stop(stop)?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 fn result_path(root: &Path, task: usize) -> std::path::PathBuf {
@@ -312,6 +578,7 @@ fn check_stop(stop: &AtomicBool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
 
     #[test]
     fn remote_url_does_not_allow_plain_http_off_host_or_embedded_credentials() {
@@ -354,5 +621,56 @@ mod tests {
         ] {
             assert!(!is_job_file(path));
         }
+    }
+
+    #[test]
+    fn stop_releases_the_client_while_the_server_validates_an_upload() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("part.bam");
+        fs::write(&archive, b"BAM").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (received, accepted) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = BufReader::new(&peer);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut bytes = [0; 3];
+                request.read_exact(&mut bytes).unwrap();
+                assert_eq!(&bytes, b"BAM");
+                received.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                let _ = peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            });
+            let (finished, outcome) = std::sync::mpsc::channel();
+            let flag = Arc::clone(&stop);
+            scope.spawn(move || {
+                let remote = Remote::new(&url, "test").unwrap();
+                let agent = Agent::config_builder().proxy(None).build().new_agent();
+                finished
+                    .send(remote.upload(&agent, "batch", &url, &archive, &flag))
+                    .unwrap();
+            });
+            accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+            stop.store(true, Ordering::Relaxed);
+            assert!(
+                outcome
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .is_err()
+            );
+            release.send(()).unwrap();
+        });
     }
 }

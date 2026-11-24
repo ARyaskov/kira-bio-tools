@@ -4,6 +4,8 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -20,6 +22,9 @@ const BATCH_NAME: &str = "server-batch-id";
 const MAX_RESULT_BYTES: u64 = 4 * (1 << 30);
 const MAX_WORKERS: usize = 256;
 
+#[path = "solid_alignment_server.rs"]
+mod alignment;
+
 #[derive(Default)]
 struct Shard {
     tasks: Vec<usize>,
@@ -29,6 +34,8 @@ struct Shard {
 #[derive(Serialize)]
 struct Assignment<'a> {
     batch: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alignment_batch: Option<&'a str>,
     workers: usize,
     files: Vec<&'a str>,
     tasks: &'a [usize],
@@ -45,6 +52,7 @@ struct Batch {
     root: PathBuf,
     output: PathBuf,
     identifier: String,
+    alignment_batch: Option<String>,
     authorization: String,
     sample: String,
     names: Vec<Option<Vec<u8>>>,
@@ -68,35 +76,117 @@ pub(super) fn serve(
         !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "SOLID server token must contain printable ASCII without spaces"
     );
-    let batch = Batch::open(root, output, workers, token)?;
+    let service = Service::open(root, output, workers, token)?;
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
     eprintln!("SOLID job server listening on {}", server.server_addr());
     std::thread::scope(|scope| {
         for _ in 1..workers.clamp(2, 32) {
-            scope.spawn(|| serve_requests(&server, &batch));
+            scope.spawn(|| serve_requests(&server, &service));
         }
-        serve_requests(&server, &batch)
+        serve_requests(&server, &service)
     });
     Ok(())
 }
 
-fn serve_requests(server: &Server, batch: &Batch) {
+struct Service {
+    alignment: Option<alignment::AlignmentBatch>,
+    pileup: OnceLock<Batch>,
+    merge: Mutex<Merge>,
+}
+
+#[derive(Default)]
+struct Merge {
+    failures: u32,
+    retry_after: Option<Instant>,
+}
+
+impl Service {
+    fn open(root: PathBuf, output: PathBuf, workers: usize, token: String) -> Result<Self> {
+        let pileup = OnceLock::new();
+        let alignment = if root.join("alignment.json").try_exists()? {
+            Some(alignment::AlignmentBatch::open(
+                root, output, workers, token,
+            )?)
+        } else {
+            let _ = pileup.set(Batch::open(root, output, workers, token)?);
+            None
+        };
+        Ok(Self {
+            alignment,
+            pileup,
+            merge: Mutex::default(),
+        })
+    }
+
+    fn route(&self, request: &mut Request) -> Result<ResponseBox> {
+        if let Some(alignment) = &self.alignment
+            && (self.pileup.get().is_none()
+                || request.url().contains("/alignment/")
+                || request.url().ends_with("/files/alignment.json"))
+        {
+            let reply = alignment.route(request)?;
+            if reply.status_code() == StatusCode(200)
+                && request.url().ends_with("/assignment")
+                && self.merge.try_lock().is_ok_and(|merge| merge.failures >= 3)
+            {
+                return Ok(text(
+                    500,
+                    "could not assemble aligned shards, see server log",
+                ));
+            }
+            return Ok(reply);
+        }
+        self.pileup
+            .get()
+            .context("missing SOLID batch")?
+            .route(request)
+    }
+
+    fn advance(&self) -> Result<()> {
+        if let Some(alignment) = &self.alignment
+            && self.pileup.get().is_none()
+            && alignment.complete()
+            && let Ok(mut merge) = self.merge.try_lock()
+            && self.pileup.get().is_none()
+            && merge.failures < 3
+            && merge.retry_after.is_none_or(|next| next <= Instant::now())
+        {
+            match alignment.pileup() {
+                Ok(batch) => {
+                    let _ = self.pileup.set(batch);
+                }
+                Err(error) => {
+                    merge.failures += 1;
+                    merge.retry_after = Some(Instant::now() + Duration::from_secs(10));
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(batch) = self.pileup.get() {
+            batch.collect_if_complete(&mut batch.progress.lock().unwrap())?;
+        }
+        Ok(())
+    }
+}
+
+fn serve_requests(server: &Server, service: &Service) {
     for mut request in server.incoming_requests() {
-        let reply = match batch.route(&mut request) {
+        let reply = match service.route(&mut request) {
             Ok(reply) => reply,
             Err(error) => {
                 eprintln!("SOLID job server request failed: {error:#}");
                 text(500, "SOLID job server request failed")
             }
         };
-        let uploaded = reply.status_code() == StatusCode(204);
+        let advance = reply.status_code() == StatusCode(204)
+            || (service.pileup.get().is_none()
+                && reply.status_code() == StatusCode(200)
+                && request.url().ends_with("/assignment"));
         if let Err(error) = request.respond(reply) {
             eprintln!("SOLID job server response failed: {error}");
         }
-        if uploaded
-            && let Err(error) = batch.collect_if_complete(&mut batch.progress.lock().unwrap())
-        {
+        if advance && let Err(error) = service.advance() {
             eprintln!("SOLID job server could not assemble the final VCF: {error:#}");
         }
     }
@@ -171,6 +261,7 @@ impl Batch {
             root,
             output,
             identifier,
+            alignment_batch: None,
             authorization: format!("Bearer {token}"),
             sample: manifest.sample,
             names,
@@ -256,6 +347,7 @@ impl Batch {
         );
         let assignment = Assignment {
             batch: &self.identifier,
+            alignment_batch: self.alignment_batch.as_deref(),
             workers: self.shards.len(),
             files,
             tasks: &shard.tasks,
@@ -500,6 +592,7 @@ mod tests {
             root: root.clone(),
             output: root.join("merged.vcf"),
             identifier: batch_id(&root).unwrap(),
+            alignment_batch: None,
             authorization: "Bearer test-token".into(),
             sample: "sample".into(),
             names: vec![Some(b"chr1".to_vec()), Some(b"chr2".to_vec())],

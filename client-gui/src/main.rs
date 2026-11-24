@@ -226,6 +226,7 @@ impl App {
             window.set_server_token(token.into());
         }
         window.set_reference_path(settings.reference_path.clone().into());
+        window.set_index_path(settings.index_path.clone().into());
         window.set_executable_path(settings.executable_path.clone().into());
         window.set_worker_index(settings.worker_index.clone().into());
         window.set_worker_count(settings.worker_count.clone().into());
@@ -261,6 +262,7 @@ impl App {
             server_url,
             server_work_directory: window.get_server_work_directory().trim().to_owned(),
             reference_path: window.get_reference_path().to_string(),
+            index_path: window.get_index_path().trim().to_owned(),
             executable_path: window.get_executable_path().to_string(),
             worker_index: window.get_worker_index().to_string(),
             worker_count: window.get_worker_count().to_string(),
@@ -325,6 +327,8 @@ impl App {
                 self.settings.job_directory.trim().into()
             },
             reference: self.settings.reference_path.trim().into(),
+            index: (!self.settings.index_path.is_empty())
+                .then(|| self.settings.index_path.as_str().into()),
             worker_index: index,
             workers,
             remote,
@@ -391,6 +395,7 @@ impl App {
                     genome,
                     sample,
                     total,
+                    unit,
                 } => {
                     if let Some(run) = &mut self.active {
                         run.genome.clone_from(&genome);
@@ -404,7 +409,7 @@ impl App {
                         }
                         .into(),
                     );
-                    window.set_progress_label(format!("0 / {total} contig jobs").into());
+                    window.set_progress_label(format!("0 / {total} {unit}").into());
                     window.set_has_progress(total > 0);
                 }
                 Event::Progress {
@@ -412,6 +417,7 @@ impl App {
                     completed,
                     total,
                     fraction,
+                    unit,
                 } => {
                     if self
                         .active
@@ -423,7 +429,7 @@ impl App {
                     if fraction.is_finite() {
                         window.set_progress(fraction.clamp(0.0, 1.0));
                     }
-                    window.set_progress_label(format!("{completed} / {total} contig jobs").into());
+                    window.set_progress_label(format!("{completed} / {total} {unit}").into());
                 }
                 Event::Phase(phase) => {
                     if self

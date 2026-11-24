@@ -44,18 +44,35 @@ On GNOME, enable support for AppIndicator tray icons.
 
 #### Distributed SOLID server
 
-Export a batch, set `KIRA_SOLID_SERVER_TOKEN` in the server environment to a
-shared random secret, and start the server.
+To distribute paired-end alignment and window BAM export, prepare a fresh job directory.
 
 ```bash
-kira-bt solid --aligner-ref ref.fa --aligner-r1 reads.fq --call --window-mb 1 --mpileup-max-depth 12 --export-jobs jobs
+kira-bt solid-jobs prepare --jobs jobs --aligner-ref ref.fa --aligner-index ref.kiraidx --aligner-r1 r1.fq.gz --aligner-r2 r2.fq.gz --window-mb 32 --mpileup-max-depth 12 --call
+```
+
+Once `jobs/alignment.json` appears, run the server in a second terminal.
+Workers can begin while the coordinator continues reading FASTQ. The coordinator
+retains the calibration alignments. Each worker uses the calibrated insert size
+and its own copy of the reference and alignment index. Set the index path in
+client Settings. Use matching `.alt` annotations and alignment tuning on all hosts.
+`--batches-per-job` controls how many consecutive aligner batches each worker
+receives per task (default 1024). Each compressed BAM upload can contain up to
+4 GiB. Choose fewer batches per task for larger records.
+`KIRA_SOLID_ALIGN_THREADS` sets a client's
+alignment thread budget. Keep the job directory until the final VCF is complete.
+
+To serve a centrally aligned batch, create the job directory with
+`solid --export-jobs jobs` as described under `solid-jobs` below.
+Both batch types use the same server command. Set `KIRA_SOLID_SERVER_TOKEN` in the server environment to a shared random secret.
+
+```bash
 kira-bt solid-jobs serve --jobs jobs --output combined.vcf --listen 127.0.0.1:9020 --workers 2
 ```
 
 In **Settings**, set the server URL, token, worker index, reference FASTA and
 `kira-bt` executable. Use indices `0` and `1` for two clients. Each client needs
 the same reference and `.fai` as the export, if the index was present. Click
-**Start Processing** to download the assigned contigs and submit their VCFs.
+**Start Processing** to process assigned read pairs and contigs.
 The server writes `combined.vcf` when all results arrive. Accepted results stay
 in the job directory and are reused when a client restarts. The token is kept
 in the GUI session and can also be supplied through `KIRA_SOLID_SERVER_TOKEN`.

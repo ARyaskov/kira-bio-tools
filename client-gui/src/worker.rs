@@ -20,6 +20,7 @@ pub struct Config {
     pub executable: PathBuf,
     pub jobs: PathBuf,
     pub reference: PathBuf,
+    pub index: Option<PathBuf>,
     pub worker_index: usize,
     pub workers: usize,
     pub remote: Option<Remote>,
@@ -31,12 +32,14 @@ pub enum Event {
         genome: String,
         sample: String,
         total: usize,
+        unit: &'static str,
     },
     Progress {
         phase: String,
         completed: usize,
         total: usize,
         fraction: f32,
+        unit: &'static str,
     },
     Phase(String),
     Log {
@@ -107,6 +110,7 @@ impl Progress {
             completed: self.completed,
             total: self.jobs.len(),
             fraction,
+            unit: "contig jobs",
         }
     }
 
@@ -339,17 +343,30 @@ fn capture(
     })
 }
 
-fn start_child(config: &Config) -> Result<Child, String> {
+fn spawn_cli(config: &Config, align_job: Option<usize>) -> Result<Child, String> {
     let mut command = Command::new(&config.executable);
     command
-        .args(["solid-jobs", "run", "--jobs"])
+        .args([
+            "solid-jobs",
+            if align_job.is_some() { "align" } else { "run" },
+        ])
+        .arg("--jobs")
         .arg(&config.jobs)
         .arg("--reference")
-        .arg(&config.reference)
-        .arg("--worker-index")
-        .arg(config.worker_index.to_string())
-        .arg("--workers")
-        .arg(config.workers.to_string())
+        .arg(&config.reference);
+    if let Some(job) = align_job {
+        command.arg("--job").arg(job.to_string());
+        if let Some(index) = &config.index {
+            command.arg("--index").arg(index);
+        }
+    } else {
+        command
+            .arg("--worker-index")
+            .arg(config.worker_index.to_string())
+            .arg("--workers")
+            .arg(config.workers.to_string());
+    }
+    command
         .env("KIRA_SOLID_PROGRESS", "1")
         .env("KIRA_BT_NO_PROGRESS", "1")
         .env("KIRA_BT_TIMING", "1")
@@ -384,6 +401,7 @@ fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Out
             genome,
             sample,
             total: progress.jobs.len(),
+            unit: "contig jobs",
         })
         .is_err()
         || stop.load(Ordering::Relaxed)
@@ -391,7 +409,7 @@ fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Out
         return Ok(Outcome::Stopped);
     }
     let _ = events.send(progress.event("Validating reference".into()));
-    let mut child = start_child(config)?;
+    let mut child = spawn_cli(config, None)?;
     run_child(&mut child, config, events, stop, progress)
 }
 
@@ -402,6 +420,34 @@ fn run_child(
     stop: &AtomicBool,
     mut progress: Progress,
 ) -> Result<Outcome, String> {
+    let outcome = supervise(child, config.worker_index, events, stop, |marker| {
+        progress.accept(marker, &config.jobs)
+    })?;
+    if outcome == Outcome::Stopped {
+        return Ok(outcome);
+    }
+    for job in &progress.jobs {
+        if !result_exists(&config.jobs, job.id)? {
+            return Err(format!(
+                "kira-bt finished without publishing job {}",
+                job.id
+            ));
+        }
+    }
+    progress.completed = progress.jobs.len();
+    progress.completed_windows = progress.total_windows;
+    progress.active_windows = 0;
+    let _ = events.send(progress.event("Complete".into()));
+    Ok(Outcome::Completed)
+}
+
+fn supervise(
+    child: &mut Child,
+    worker_index: usize,
+    events: &Sender<Event>,
+    stop: &AtomicBool,
+    mut on_marker: impl FnMut(Marker) -> Option<Event>,
+) -> Result<Outcome, String> {
     let (sender, lines) = mpsc::sync_channel(128);
     let stdout = capture(child.stdout.take().unwrap(), false, sender.clone());
     let stderr = capture(child.stderr.take().unwrap(), true, sender);
@@ -409,12 +455,12 @@ fn run_child(
     let disconnected = Cell::new(false);
     let mut relay = |line: Line| {
         let marker = if line.stderr {
-            parse_marker(&line.text, config.worker_index)
+            parse_marker(&line.text, worker_index)
         } else {
             None
         };
         if let Some(marker) = marker
-            && let Some(event) = progress.accept(marker, &config.jobs)
+            && let Some(event) = on_marker(marker)
             && events.send(event).is_err()
         {
             disconnected.set(true);
@@ -471,18 +517,6 @@ fn run_child(
             |error| format!("kira-bt exited with {status}: {error}"),
         ));
     }
-    for job in &progress.jobs {
-        if !result_exists(&config.jobs, job.id)? {
-            return Err(format!(
-                "kira-bt finished without publishing job {}",
-                job.id
-            ));
-        }
-    }
-    progress.completed = progress.jobs.len();
-    progress.completed_windows = progress.total_windows;
-    progress.active_windows = 0;
-    let _ = events.send(progress.event("Complete".into()));
     Ok(Outcome::Completed)
 }
 
@@ -507,6 +541,7 @@ mod tests {
             executable: root.join("kira-bt"),
             jobs: root.to_path_buf(),
             reference: root.join("GRCh38.fa"),
+            index: None,
             worker_index: 1,
             workers: 2,
             remote: None,

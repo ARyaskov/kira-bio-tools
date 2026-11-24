@@ -40,6 +40,10 @@ use noodles_sam::{self as sam, Header};
 /// Identifies one reference window: `(reference id, window index)`.
 pub type WindowId = (usize, u32);
 
+pub(super) const BGZF_EOF: [u8; 28] = [
+    31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 const MAX_OPEN_SPILL_WRITERS: usize = 128;
 
 /// Writes alignment records into per-window temporary BAMs. Writers are opened
@@ -52,6 +56,7 @@ pub struct WindowSpiller {
     write_order: u64,
     contents: BTreeMap<WindowId, WindowContents>,
     unplaced_count: u64,
+    write_header: bool,
 }
 
 enum SpillMode {
@@ -75,7 +80,7 @@ struct OpenWindow {
 /// one layer deeper than the file it is built from.
 type BamFileWriter = bam::io::Writer<noodles_bgzf::io::Writer<BufWriter<File>>>;
 
-fn window_path(dir: &Path, id: WindowId) -> PathBuf {
+pub(super) fn window_path(dir: &Path, id: WindowId) -> PathBuf {
     dir.join(format!("w_{}_{}.bam", id.0, id.1))
 }
 
@@ -93,30 +98,32 @@ fn unclipped_end<E>(
     reverse: bool,
     cigar: impl Iterator<Item = std::result::Result<Op, E>>,
 ) -> std::result::Result<i32, E> {
-    let mut reference_span = 0;
-    let mut trailing = 0;
-    let mut leading = 0;
+    let mut reference_span = 0_i32;
+    let mut trailing = 0_i32;
+    let mut leading = 0_i32;
     let mut leading_clips = true;
     for op in cigar {
         let op = op?;
         let len = op.len() as i32;
         if matches!(op.kind(), Kind::SoftClip | Kind::HardClip) {
             if leading_clips {
-                leading += len;
+                leading = leading.saturating_add(len);
             }
-            trailing += len;
+            trailing = trailing.saturating_add(len);
         } else {
             leading_clips = false;
             trailing = 0;
             if op.kind().consumes_reference() {
-                reference_span += len;
+                reference_span = reference_span.saturating_add(len);
             }
         }
     }
     Ok(if reverse {
-        start + reference_span - 1 + trailing
+        start
+            .saturating_add(reference_span.saturating_sub(1))
+            .saturating_add(trailing)
     } else {
-        start - leading
+        start.saturating_sub(leading)
     })
 }
 
@@ -154,6 +161,18 @@ fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32
     }
 }
 
+pub(super) fn partition_id(rec: &RecordBuf, window_len: u32, markdup: bool) -> Option<WindowId> {
+    let ref_id = rec.reference_sequence_id()?;
+    let start = usize::from(rec.alignment_start()?) - 1;
+    let (reference, pos) = if markdup {
+        let (reference, pos) = duplicate_anchor(rec, ref_id, start);
+        (reference, pos.saturating_sub(1).max(0) as usize)
+    } else {
+        (ref_id, start)
+    };
+    Some((reference, (pos / window_len as usize) as u32))
+}
+
 impl WindowSpiller {
     pub fn new(dir: PathBuf, window_len: u32) -> Self {
         Self::with_mate_context(dir, window_len, true)
@@ -172,6 +191,7 @@ impl WindowSpiller {
             write_order: 0,
             contents: BTreeMap::new(),
             unplaced_count: 0,
+            write_header: true,
         }
     }
 
@@ -189,6 +209,21 @@ impl WindowSpiller {
         }
     }
 
+    pub(super) fn partitioned(
+        dir: PathBuf,
+        window_len: u32,
+        markdup: bool,
+        write_header: bool,
+    ) -> Self {
+        let mut spiller = if markdup {
+            Self::with_duplicate_anchors(dir, window_len)
+        } else {
+            Self::with_start_positions(dir, window_len)
+        };
+        spiller.write_header = write_header;
+        spiller
+    }
+
     /// Spill one record into every window that needs it.
     pub fn push(&mut self, header: &Header, rec: &RecordBuf) -> Result<()> {
         let (Some(ref_id), Some(start)) = (rec.reference_sequence_id(), rec.alignment_start())
@@ -201,13 +236,10 @@ impl WindowSpiller {
         let wlen = self.window_len as usize;
         let keep_mate_context = match self.mode {
             SpillMode::Coverage { keep_mate_context } => keep_mate_context,
-            SpillMode::DuplicateAnchors => {
-                let (ref_id, pos) = duplicate_anchor(rec, ref_id, start);
-                let window = pos.saturating_sub(1).max(0) as usize / wlen;
-                return self.write_to_window(header, rec, (ref_id, window as u32), true);
-            }
-            SpillMode::StartPositions => {
-                return self.write_to_window(header, rec, (ref_id, (start / wlen) as u32), true);
+            SpillMode::DuplicateAnchors | SpillMode::StartPositions => {
+                let markdup = matches!(self.mode, SpillMode::DuplicateAnchors);
+                let id = partition_id(rec, self.window_len, markdup).unwrap();
+                return self.write_to_window(header, rec, id, true);
             }
         };
         let span = rec
@@ -279,19 +311,14 @@ impl WindowSpiller {
                 let mut eof = [0; 28];
                 file.seek(SeekFrom::End(-28))?;
                 file.read_exact(&mut eof)?;
-                if eof
-                    != [
-                        31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
-                    ]
-                {
+                if eof != BGZF_EOF {
                     anyhow::bail!("window spill has no BGZF terminator");
                 }
                 file.set_len(len - 28)?;
                 file.seek(SeekFrom::End(0))?;
             }
             let mut writer = bam::io::Writer::new(BufWriter::with_capacity(1 << 16, file));
-            if !existing {
+            if !existing && self.write_header {
                 writer.write_header(header).context("write spill header")?;
             }
             self.writers.insert(
@@ -362,6 +389,15 @@ pub struct SpilledWindow {
 }
 
 impl SpilledWindow {
+    pub(super) fn temporary(id: WindowId, path: PathBuf, records: u64, window_len: u32) -> Self {
+        Self {
+            id,
+            path,
+            records,
+            window_len,
+            remove_after_read: true,
+        }
+    }
     pub(super) fn from_export(id: WindowId, path: PathBuf, records: u64, window_len: u32) -> Self {
         Self {
             id,

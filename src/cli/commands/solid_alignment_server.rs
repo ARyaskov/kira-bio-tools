@@ -1,0 +1,443 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::cli::commands::solid_window_archive;
+use anyhow::{Context, Result, ensure};
+use noodles_sam as sam;
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
+use tempfile::NamedTempFile;
+use tiny_http::{Method, Request, Response, ResponseBox, StatusCode};
+
+use super::{Batch, MAX_RESULT_BYTES, batch_id, content_type, download, header, same_bytes, text};
+
+#[derive(Deserialize)]
+struct Input {
+    version: u32,
+    jobs: Vec<Reads>,
+    settings: Settings,
+    sealed: bool,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Settings {
+    window_mb: u32,
+    bam_markdup: bool,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Reads {
+    pair_count: u64,
+    first_pair: u64,
+    sha256: [String; 2],
+}
+
+struct State {
+    input: Input,
+    complete: Vec<bool>,
+}
+
+pub(super) struct AlignmentBatch {
+    root: PathBuf,
+    output: PathBuf,
+    token: String,
+    workers: usize,
+    identifier: String,
+    header: sam::Header,
+    window_len: u32,
+    state: Mutex<State>,
+}
+
+impl AlignmentBatch {
+    pub(super) fn open(
+        root: PathBuf,
+        output: PathBuf,
+        workers: usize,
+        token: String,
+    ) -> Result<Self> {
+        let input: Input =
+            serde_json::from_reader(BufReader::new(File::open(root.join("alignment.json"))?))?;
+        ensure!(input.version == 1, "unsupported SOLID alignment format");
+        let header = sam::io::Reader::new(BufReader::new(File::open(root.join("header.sam"))?))
+            .read_header()?;
+        let window_len = input.settings.window_mb.saturating_mul(1_000_000);
+        ensure!(window_len > 0, "alignment jobs require genomic windows");
+        fs::create_dir_all(root.join("aligned"))?;
+        let mut complete = Vec::with_capacity(input.jobs.len());
+        for (id, job) in input.jobs.iter().enumerate() {
+            let path = root.join("aligned").join(format!("{id:08}.bam"));
+            if path.try_exists()? {
+                solid_window_archive::validate(
+                    &mut File::open(path)?,
+                    &header,
+                    job.pair_count,
+                    id,
+                    window_len,
+                    input.settings.bam_markdup,
+                )
+                .with_context(|| format!("invalid saved alignment job {id}"))?;
+                complete.push(true);
+            } else {
+                complete.push(false);
+            }
+        }
+        Ok(Self {
+            identifier: batch_id(&root)?,
+            root,
+            output,
+            token,
+            workers,
+            header,
+            window_len,
+            state: Mutex::new(State { input, complete }),
+        })
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.input.sealed && state.complete.iter().all(|&done| done)
+    }
+
+    fn refresh(&self, state: &mut State) -> Result<bool> {
+        if !state.input.sealed {
+            ensure!(
+                !self.root.join("prepare.failed").try_exists()?,
+                "SOLID FASTQ preparation failed"
+            );
+            let read = || -> Result<Input> {
+                Ok(serde_json::from_reader(BufReader::new(File::open(
+                    self.root.join("alignment.json"),
+                )?))?)
+            };
+            let mut next = read()?;
+            if !next.sealed {
+                let lock = File::open(self.root.join("prepare.lock"))
+                    .context("open FASTQ preparation lock")?;
+                match lock.try_lock() {
+                    Ok(()) => {
+                        next = read()?;
+                        if !next.sealed {
+                            return Ok(false);
+                        }
+                    }
+                    Err(fs::TryLockError::WouldBlock) => {}
+                    Err(fs::TryLockError::Error(error)) => {
+                        return Err(error).context("check FASTQ preparation lock");
+                    }
+                }
+            }
+            ensure!(
+                next.version == state.input.version
+                    && next.settings == state.input.settings
+                    && next.jobs.starts_with(&state.input.jobs),
+                "published alignment assignment changed"
+            );
+            state.complete.resize(next.jobs.len(), false);
+            state.input = next;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn pileup(&self) -> Result<Batch> {
+        let jobs = self.root.join("pileup");
+        if !jobs.join("manifest.json").try_exists()? {
+            super::super::alignment::collect_windows(&self.root, &jobs)?;
+        }
+        let mut batch = Batch::open(jobs, self.output.clone(), self.workers, self.token.clone())?;
+        batch.alignment_batch = Some(self.identifier.clone());
+        Ok(batch)
+    }
+
+    pub(super) fn route(&self, request: &mut Request) -> Result<ResponseBox> {
+        let auth = header(request, "Authorization").and_then(|value| value.strip_prefix("Bearer "));
+        if !bool::from(
+            auth.unwrap_or_default()
+                .as_bytes()
+                .ct_eq(self.token.as_bytes()),
+        ) {
+            return Ok(text(401, "authentication required"));
+        }
+        let Some((worker, route)) = request
+            .url()
+            .strip_prefix("/v1/workers/")
+            .and_then(|path| path.split_once('/'))
+            .and_then(|(id, route)| Some((id.parse::<usize>().ok()?, route)))
+            .filter(|(id, _)| *id < self.workers)
+        else {
+            return Ok(text(404, "unknown SOLID worker or endpoint"));
+        };
+        if route == "assignment" && *request.method() == Method::Get {
+            let mut state = self.state.lock().unwrap();
+            if !self.refresh(&mut state)? {
+                return Ok(text(
+                    410,
+                    "FASTQ preparation was interrupted. Prepare the batch in a new directory and restart the server.",
+                ));
+            }
+            let tasks: Vec<_> = (worker..state.input.jobs.len())
+                .step_by(self.workers)
+                .collect();
+            let completed: Vec<_> = tasks
+                .iter()
+                .copied()
+                .filter(|&task| state.complete[task])
+                .collect();
+            let data = serde_json::to_vec(&serde_json::json!({
+                "stage": "alignment", "sealed": state.input.sealed, "batch": self.identifier, "workers": self.workers,
+                "tasks": tasks, "completed": completed, "files": ["alignment.json"]
+            }))?;
+            return Ok(Response::from_data(data)
+                .with_header(content_type("application/json"))
+                .boxed());
+        }
+        if header(request, "X-Kira-Solid-Batch") != Some(self.identifier.as_str()) {
+            return Ok(text(409, "SOLID batch has changed; refresh the assignment"));
+        }
+        if route == "files/alignment.json" && *request.method() == Method::Get {
+            return download(&self.root.join("alignment.json"));
+        }
+        let jobs = self.state.lock().unwrap().input.jobs.len();
+        let assigned = |raw: &str| {
+            raw.parse::<usize>()
+                .ok()
+                .filter(|&id| id < jobs && id % self.workers == worker)
+        };
+        if let Some((task, mate)) = route
+            .strip_prefix("alignment/reads/")
+            .and_then(|path| path.split_once('/'))
+            && *request.method() == Method::Get
+            && let Some(id) = assigned(task)
+            && matches!(mate, "1" | "2")
+        {
+            return download(
+                &self
+                    .root
+                    .join("reads")
+                    .join(format!("{id:08}.R{mate}.fq.gz")),
+            );
+        }
+        if let Some(id) = route.strip_prefix("alignment/results/").and_then(assigned)
+            && *request.method() == Method::Put
+        {
+            return self.upload(id, request);
+        }
+        Ok(text(404, "file or result outside the alignment assignment"))
+    }
+
+    fn upload(&self, id: usize, request: &mut Request) -> Result<ResponseBox> {
+        let expected = request.body_length().map(|n| n as u64);
+        if expected.is_some_and(|n| n > MAX_RESULT_BYTES) {
+            return Ok(text(413, "alignment BAM exceeds upload size limit"));
+        }
+        let directory = self.root.join("aligned");
+        let destination = directory.join(format!("{id:08}.bam"));
+        let mut file = NamedTempFile::new_in(directory)?;
+        let bytes = io::copy(
+            &mut request.as_reader().take(MAX_RESULT_BYTES + 1),
+            file.as_file_mut(),
+        )?;
+        if bytes > MAX_RESULT_BYTES {
+            return Ok(text(413, "alignment BAM exceeds upload size limit"));
+        }
+        if expected.is_some_and(|n| n != bytes) {
+            return Ok(text(400, "truncated alignment upload"));
+        }
+        let (pairs, markdup) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.input.jobs[id].pair_count,
+                state.input.settings.bam_markdup,
+            )
+        };
+        if let Err(error) = solid_window_archive::validate(
+            file.as_file_mut(),
+            &self.header,
+            pairs,
+            id,
+            self.window_len,
+            markdup,
+        ) {
+            return Ok(text(422, format!("invalid alignment BAM: {error}")));
+        }
+        file.as_file().sync_all()?;
+        if let Err(mut error) = file.persist_noclobber(&destination) {
+            if error.error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error).context("publish aligned BAM");
+            }
+            error.file.as_file_mut().rewind()?;
+            if !same_bytes(error.file.as_file(), &File::open(destination)?)? {
+                return Ok(text(
+                    409,
+                    "different BAM already stored for this alignment job",
+                ));
+            }
+        }
+        self.state.lock().unwrap().complete[id] = true;
+        Ok(Response::empty(StatusCode(204)).boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tiny_http::{Header, TestRequest};
+
+    #[test]
+    fn workers_discover_new_read_shards_until_the_manifest_is_sealed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(
+            root.join("header.sam"),
+            b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:64\n",
+        )
+        .unwrap();
+        let publish = |jobs: &[Value], sealed| {
+            fs::write(
+                root.join("alignment.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1, "jobs": jobs, "sealed": sealed,
+                    "settings": { "window_mb": 1, "bam_markdup": false }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let producer = File::create(root.join("prepare.lock")).unwrap();
+        producer.lock().unwrap();
+        publish(&[], false);
+        let batch =
+            AlignmentBatch::open(root.to_owned(), root.join("out.vcf"), 2, "test".into()).unwrap();
+        let assignment = || {
+            let mut request = TestRequest::new()
+                .with_path("/v1/workers/1/assignment")
+                .with_header(Header::from_bytes("Authorization", "Bearer test").unwrap())
+                .into();
+            let reply = batch.route(&mut request)?;
+            ensure!(reply.status_code().0 == 200);
+            Ok::<Value, anyhow::Error>(serde_json::from_reader(reply.into_reader())?)
+        };
+        let first = assignment().unwrap();
+        assert_eq!(first["tasks"], json!([]));
+        assert!(!batch.complete());
+        let mut jobs: Vec<_> = (0..3)
+            .map(|id| {
+                json!({
+                    "first_pair": id, "pair_count": 1, "sha256": ["one", "two"]
+                })
+            })
+            .collect();
+        publish(&jobs, false);
+        let next = assignment().unwrap();
+        assert_eq!(next["batch"], first["batch"]);
+        assert_eq!(next["tasks"], json!([1]));
+        fs::write(root.join("prepare.failed"), b"source truncated").unwrap();
+        assert!(assignment().is_err());
+        fs::remove_file(root.join("prepare.failed")).unwrap();
+        jobs[0]["pair_count"] = json!(7);
+        publish(&jobs, true);
+        assert!(assignment().is_err());
+        jobs[0]["pair_count"] = json!(1);
+        publish(&jobs, true);
+        assert_eq!(assignment().unwrap()["sealed"], json!(true));
+        assert!(!batch.complete());
+    }
+
+    #[test]
+    fn unlocked_unsealed_manifest_reports_interrupted_preparation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("header.sam"), b"@HD\tVN:1.6\n")?;
+        let producer = File::create(root.join("prepare.lock"))?;
+        producer.lock()?;
+        fs::write(root.join("alignment.json"), br#"{"version":1,"sealed":false,"settings":{"window_mb":1,"bam_markdup":false},"jobs":[]}"#)?;
+        let batch = AlignmentBatch::open(root.to_owned(), root.join("out.vcf"), 2, "test".into())?;
+        let poll = || -> Result<u16> {
+            let mut request = TestRequest::new()
+                .with_path("/v1/workers/0/assignment")
+                .with_header(Header::from_bytes("Authorization", "Bearer test").unwrap())
+                .into();
+            Ok(batch.route(&mut request)?.status_code().0)
+        };
+        assert_eq!(poll()?, 200);
+        drop(producer);
+        assert_eq!(poll()?, 410);
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_calibration_only_batch_advances_and_recovers_after_restart() -> Result<()> {
+        use super::super::Service;
+        use crate::cli::args::SolidArgs;
+        use clap::Parser;
+
+        let fixture = tempfile::tempdir()?;
+        let dir = fixture.path();
+        let root = dir.join("jobs");
+        let output = dir.join("out.vcf");
+        let mut settings = SolidArgs::try_parse_from([
+            "solid",
+            "--aligner-ref",
+            "ref",
+            "--aligner-r1",
+            "r1",
+            "--window-mb",
+            "1",
+            "--mpileup-max-depth",
+            "12",
+            "--threads",
+            "1",
+            "-o",
+            "unused.vcf",
+        ])?;
+        settings.aligner_ref = dir.join("ref.fa");
+        settings.aligner_r1 = dir.join("r1.fq");
+        settings.aligner_r2 = Some(dir.join("r2.fq"));
+        fs::write(
+            &settings.aligner_ref,
+            format!(">chr1\n{}\n", "ACGT".repeat(256)),
+        )?;
+        let sequence = "ACGT".repeat(25);
+        for (mate, path) in [Some(&settings.aligner_r1), settings.aligner_r2.as_ref()]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            fs::write(
+                path,
+                format!(
+                    "@read/{}\n{sequence}\n+\n{}\n",
+                    mate + 1,
+                    "I".repeat(sequence.len())
+                ),
+            )?;
+        }
+        super::super::super::alignment::prepare(&root, std::num::NonZeroUsize::MIN, settings)?;
+        let open = || Service::open(root.clone(), output.clone(), 2, "token".into());
+        let assignment = |service: &Service| -> Result<Value> {
+            let mut request = TestRequest::new()
+                .with_path("/v1/workers/0/assignment")
+                .with_header(Header::from_bytes("Authorization", "Bearer token").unwrap())
+                .into();
+            let reply = service.route(&mut request)?;
+            ensure!(reply.status_code().0 == 200);
+            Ok(serde_json::from_reader(reply.into_reader())?)
+        };
+        let service = open()?;
+        let reads = assignment(&service)?;
+        assert_eq!(reads["sealed"], true);
+        assert_eq!(reads["tasks"], json!([]));
+        service.advance()?;
+        let pileup = assignment(&service)?;
+        assert!(pileup.get("stage").is_none());
+        assert_eq!(pileup["alignment_batch"], reads["batch"]);
+        assert_eq!(pileup["tasks"], json!([0]));
+        drop(service);
+        let resumed = open()?;
+        resumed.advance()?;
+        assert_eq!(assignment(&resumed)?, pileup);
+        Ok(())
+    }
+}

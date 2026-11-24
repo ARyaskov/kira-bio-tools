@@ -17,6 +17,9 @@ use crate::threads;
 use super::solid::run_exported_contig;
 use super::solid_windows::SpilledWindow;
 
+#[path = "solid_alignment_jobs.rs"]
+mod alignment;
+
 #[path = "solid_jobs_server.rs"]
 mod server;
 
@@ -34,6 +37,37 @@ pub struct SolidJobsArgs {
 
 #[derive(Debug, Subcommand)]
 enum SolidJobsCommand {
+    #[command(
+        about = "Calibrate paired alignment and prepare FASTQ shards for workers",
+        long_about = "Calibrate paired-end alignment and publish FASTQ shards as they become ready. Start solid-jobs serve when alignment.json appears.",
+        mut_arg("output", |arg| arg.default_value("calls.vcf").hide(true))
+    )]
+    Prepare {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(long, default_value = "1024")]
+        batches_per_job: std::num::NonZeroUsize,
+        #[command(flatten)]
+        settings: Box<SolidArgs>,
+    },
+    #[command(about = "Align one paired FASTQ shard with the calibrated insert model")]
+    Align {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(long)]
+        job: usize,
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        index: Option<PathBuf>,
+        #[arg(long, env = "KIRA_SOLID_ALIGN_THREADS")]
+        threads: Option<std::num::NonZeroUsize>,
+    },
+    #[command(about = "Merge completed alignment shards into distributed pileup jobs")]
+    Windows {
+        #[arg(long)]
+        jobs: PathBuf,
+    },
     #[command(about = "Run one worker's assigned contig jobs")]
     Run {
         #[arg(long)]
@@ -95,6 +129,21 @@ struct WindowFile {
 
 pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
     match args.command {
+        SolidJobsCommand::Prepare {
+            jobs,
+            batches_per_job,
+            settings,
+        } => alignment::prepare(&jobs, batches_per_job, *settings),
+        SolidJobsCommand::Align {
+            jobs,
+            job,
+            reference,
+            index,
+            threads,
+        } => alignment::align(&jobs, job, &reference, index.as_deref(), threads),
+        SolidJobsCommand::Windows { jobs } => {
+            alignment::collect_windows(&jobs, &jobs.join("pileup"))
+        }
         SolidJobsCommand::Run {
             jobs,
             reference,

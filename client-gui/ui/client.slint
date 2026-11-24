@@ -119,6 +119,7 @@ export component ClientWindow inherits Window {
     in-out property <string> server-token;
     in-out property <string> server-work-directory;
     in-out property <string> reference-path;
+    in-out property <string> index-path;
     in-out property <string> executable-path;
     in-out property <string> worker-index: "0";
     in-out property <string> worker-count: "1";
@@ -529,6 +530,12 @@ export component ClientWindow inherits Window {
                                 label: "Reference FASTA";
                                 example: "Path to the corresponding reference";
                                 value <=> root.reference-path;
+                                editable: !root.running;
+                            }
+                            if root.server-url != "" : FormField {
+                                label: "Alignment index";
+                                example: "Matching .kiraidx for an indexed alignment job";
+                                value <=> root.index-path;
                                 editable: !root.running;
                             }
                             FormField {
