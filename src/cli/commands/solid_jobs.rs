@@ -40,7 +40,7 @@ enum SolidJobsCommand {
     #[command(
         about = "Calibrate paired alignment and prepare FASTQ shards for workers",
         long_about = "Calibrate paired-end alignment and publish FASTQ shards as they become ready. Start solid-jobs serve when alignment.json appears.",
-        mut_arg("output", |arg| arg.default_value("calls.vcf").hide(true))
+        mut_arg("output", |arg| arg.required_unless_present(clap::builder::Resettable::Reset).default_value("calls.vcf").hide(true))
     )]
     Prepare {
         #[arg(long)]
@@ -53,16 +53,15 @@ enum SolidJobsCommand {
     #[command(about = "Align one paired FASTQ shard with the calibrated insert model")]
     Align {
         #[arg(long)]
-        jobs: PathBuf,
-        #[arg(long)]
         job: usize,
-        #[arg(long)]
-        reference: PathBuf,
-        #[arg(long)]
-        index: Option<PathBuf>,
-        #[arg(long, env = "KIRA_SOLID_ALIGN_THREADS")]
-        threads: Option<std::num::NonZeroUsize>,
+        #[command(flatten)]
+        worker: AlignmentWorkerArgs,
     },
+    #[command(
+        about = "Align multiple shards with one loaded reference index",
+        long_about = "Read one alignment job ID per line on stdin until EOF. On stdout, write ready when the index has loaded and done ID or error ID for each job. Diagnostics are written to stderr."
+    )]
+    AlignSession(AlignmentWorkerArgs),
     #[command(about = "Merge completed alignment shards into distributed pileup jobs")]
     Windows {
         #[arg(long)]
@@ -103,6 +102,18 @@ enum SolidJobsCommand {
     },
 }
 
+#[derive(Debug, Args)]
+struct AlignmentWorkerArgs {
+    #[arg(long)]
+    jobs: PathBuf,
+    #[arg(long)]
+    reference: PathBuf,
+    #[arg(long)]
+    index: Option<PathBuf>,
+    #[arg(long, env = "KIRA_SOLID_ALIGN_THREADS")]
+    threads: Option<std::num::NonZeroUsize>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
@@ -134,13 +145,19 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             batches_per_job,
             settings,
         } => alignment::prepare(&jobs, batches_per_job, *settings),
-        SolidJobsCommand::Align {
-            jobs,
+        SolidJobsCommand::Align { job, worker } => alignment::align(
+            &worker.jobs,
             job,
-            reference,
-            index,
-            threads,
-        } => alignment::align(&jobs, job, &reference, index.as_deref(), threads),
+            &worker.reference,
+            worker.index.as_deref(),
+            worker.threads,
+        ),
+        SolidJobsCommand::AlignSession(worker) => alignment::align_session(
+            &worker.jobs,
+            &worker.reference,
+            worker.index.as_deref(),
+            worker.threads,
+        ),
         SolidJobsCommand::Windows { jobs } => {
             alignment::collect_windows(&jobs, &jobs.join("pileup"))
         }

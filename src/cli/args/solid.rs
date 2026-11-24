@@ -8,7 +8,7 @@ use clap::Parser;
 /// Aligner-stage options use the `--aligner-*` prefix (mirroring kira-ls-aligner
 /// `mem`), the in-memory BAM stage uses `--bam-*`, mpileup uses `--mpileup-*`,
 /// and the optional caller uses `--call-*`.
-#[derive(Parser, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Parser, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolidArgs {
     /// Reference FASTA (shared by the aligner and mpileup/BAQ).
     #[arg(long = "aligner-ref", value_name = "REF")]

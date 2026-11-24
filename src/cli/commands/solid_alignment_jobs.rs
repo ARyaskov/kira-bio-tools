@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +19,15 @@ use crate::cli::args::SolidArgs;
 
 #[derive(Serialize, Deserialize)]
 struct AlignmentManifest {
-    version: u32,
     sealed: bool,
+    #[serde(flatten)]
+    spec: AlignmentSpec,
+    jobs: Vec<AlignmentJob>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct AlignmentSpec {
+    version: u32,
     algorithm: String,
     reference_sha256: String,
     reference_fai_sha256: Option<String>,
@@ -31,10 +38,9 @@ struct AlignmentManifest {
     settings: SolidArgs,
     model: Option<InsertModel>,
     calibrated_pairs: u64,
-    jobs: Vec<AlignmentJob>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct AlignmentJob {
     first_pair: u64,
     pair_count: u64,
@@ -46,6 +52,7 @@ const ALGORITHM: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "/kira-ls-aligner/0.8.3/1"
 );
+const ALIGNMENT_REQUEST_LIMIT: u64 = u64::MAX.ilog10() as u64 + 3;
 
 fn paths(root: &Path, id: usize) -> [PathBuf; 2] {
     [1, 2].map(|mate| root.join(format!("reads/{id:08}.R{mate}.fq.gz")))
@@ -100,13 +107,13 @@ fn alt_contigs(aligner: &kira_ls_aligner::aligner_core::Aligner) -> Vec<String> 
 fn manifest(root: &Path) -> Result<AlignmentManifest> {
     let m: AlignmentManifest = json(root.join("alignment.json"))?;
     ensure!(
-        m.version == 1 && m.algorithm == ALGORITHM,
+        m.spec.version == 1 && m.spec.algorithm == ALGORITHM,
         "incompatible distributed alignment version"
     );
-    let mut next = m.calibrated_pairs;
+    let mut next = m.spec.calibrated_pairs;
     for job in &m.jobs {
         ensure!(
-            job.first_pair == next && job.pair_count > 0 && m.model.is_some(),
+            job.first_pair == next && job.pair_count > 0 && m.spec.model.is_some(),
             "invalid alignment shard range or missing calibration"
         );
         next = next
@@ -217,18 +224,20 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     args.window_tmpdir = None;
     args.output.clear();
     let mut m = AlignmentManifest {
-        version: 1,
         sealed: false,
-        algorithm: ALGORITHM.into(),
-        reference_sha256: fingerprint(&reference)?,
-        reference_fai_sha256: fingerprint_fai(&reference)?,
-        index_sha256: idx.as_deref().map(fingerprint).transpose()?,
-        alt_contigs: alt_contigs(&aligner),
-        tuning: tuning_fingerprint()?,
-        sample,
-        settings: args,
-        model,
-        calibrated_pairs,
+        spec: AlignmentSpec {
+            version: 1,
+            algorithm: ALGORITHM.into(),
+            reference_sha256: fingerprint(&reference)?,
+            reference_fai_sha256: fingerprint_fai(&reference)?,
+            index_sha256: idx.as_deref().map(fingerprint).transpose()?,
+            alt_contigs: alt_contigs(&aligner),
+            tuning: tuning_fingerprint()?,
+            sample,
+            settings: args,
+            model,
+            calibrated_pairs,
+        },
         jobs: Vec::new(),
     };
     fs::rename(dir, root)?;
@@ -271,74 +280,178 @@ pub(super) fn align(
 ) -> Result<()> {
     let m = manifest(root)?;
     let job = m.jobs.get(id).context("unknown alignment job")?;
-    ensure!(
-        m.reference_sha256 == fingerprint(reference)?,
-        "alignment reference SHA-256 mismatch"
+    AlignmentWorker::open(root, &m.spec, reference, index, threads)?.align(id, job, false)
+}
+
+pub(super) fn align_session(
+    root: &Path,
+    reference: &Path,
+    index: Option<&Path>,
+    threads: Option<NonZeroUsize>,
+) -> Result<()> {
+    let mut current = manifest(root)?;
+    let started = std::time::Instant::now();
+    let mut worker = AlignmentWorker::open(root, &current.spec, reference, index, threads)?;
+    eprintln!(
+        "[KIRA_SOLID] alignment session ready in {:.3}s",
+        started.elapsed().as_secs_f64()
     );
-    ensure!(
-        m.tuning == tuning_fingerprint()?,
-        "alignment tuning differs from coordinator"
-    );
-    let reads = paths(root, id);
-    for (file, expected) in reads.iter().zip(&job.sha256) {
-        ensure!(
-            &fingerprint(file)? == expected,
-            "FASTQ shard SHA-256 mismatch"
-        );
-    }
-    let mut args = m.settings;
-    if let Some(threads) = threads {
-        args.threads = threads.get();
-    }
-    crate::threads::set_budget(args.threads);
-    crate::threads::init_rayon();
-    args.aligner_ref = reference.to_owned();
-    args.aligner_index = index.map(Path::to_owned);
-    args.aligner_r2 = Some(reads[1].clone());
-    let (aligner, idx) = solid::make_aligner(&args)?;
-    ensure!(
-        m.alt_contigs == alt_contigs(&aligner),
-        "alternate contig annotations differ"
-    );
-    ensure!(
-        m.index_sha256 == idx.as_deref().map(fingerprint).transpose()?,
-        "alignment index SHA-256 mismatch"
-    );
-    let index = solid::load_index(&args, idx.as_deref())?;
-    let header = solid::parse_header(&aligner.sam_header_bytes(&index)?)?;
-    let mut engine = BatchAligner::new(&aligner, index, m.model)?;
-    let results = root.join("aligned");
-    fs::create_dir_all(&results)?;
-    let tmp = tempfile::NamedTempFile::new_in(&results)?;
-    let mut archive = WindowArchiveWriter::new(
-        &header,
-        &results,
-        args.window_mb.saturating_mul(1_000_000),
-        args.bam_markdup,
-        id,
-    )?;
-    let mut pairs = 0;
-    let mut records = Vec::new();
-    engine.align_files(&reads, |batch| {
-        ensure!(
-            batch.reads.len().is_multiple_of(2),
-            "incomplete paired alignment batch"
-        );
-        pairs += (batch.reads.len() / 2) as u64;
-        records.clear();
-        append_batch_with_markdup(batch, solid::MAX_ALIGNMENTS, args.bam_markdup, &mut records);
-        for record in &mut records {
-            archive.append(record)?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    writeln!(output, "ready")?;
+    output.flush()?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input
+            .by_ref()
+            .take(ALIGNMENT_REQUEST_LIMIT)
+            .read_line(&mut line)?
+            == 0
+        {
+            return Ok(());
         }
-        if std::env::var_os("KIRA_SOLID_PROGRESS").is_some() {
-            eprintln!("[KIRA_SOLID_PROGRESS] {pairs} {}", job.pair_count);
+        let id = line
+            .strip_suffix('\n')
+            .map(|id| id.strip_suffix('\r').unwrap_or(id))
+            .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|id| id.parse::<usize>().ok())
+            .context("expected an alignment job ID followed by a newline")?;
+        match align_session_job(root, &mut current, &mut worker, id) {
+            Ok(()) => writeln!(output, "done {id}")?,
+            Err(error) => {
+                eprintln!("[KIRA_SOLID] alignment job {id}: {error:#}");
+                writeln!(output, "error {id}")?;
+            }
         }
+        output.flush()?;
+    }
+}
+
+fn align_session_job(
+    root: &Path,
+    current: &mut AlignmentManifest,
+    worker: &mut AlignmentWorker<'_>,
+    id: usize,
+) -> Result<()> {
+    let next = manifest(root)?;
+    ensure!(
+        next.spec == current.spec
+            && next.jobs.starts_with(&current.jobs)
+            && (!current.sealed || next.sealed && next.jobs.len() == current.jobs.len()),
+        "alignment manifest changed during the session"
+    );
+    *current = next;
+    let job = current.jobs.get(id).context("unknown alignment job")?;
+    worker.align(id, job, true)
+}
+
+struct AlignmentWorker<'a> {
+    root: &'a Path,
+    results: PathBuf,
+    engine: BatchAligner,
+    header: sam::Header,
+    window_len: u32,
+    markdup: bool,
+    report_progress: bool,
+}
+
+impl<'a> AlignmentWorker<'a> {
+    fn open(
+        root: &'a Path,
+        spec: &AlignmentSpec,
+        reference: &Path,
+        index: Option<&Path>,
+        threads: Option<NonZeroUsize>,
+    ) -> Result<Self> {
+        ensure!(
+            spec.reference_sha256 == fingerprint(reference)?,
+            "alignment reference SHA-256 mismatch"
+        );
+        ensure!(
+            spec.tuning == tuning_fingerprint()?,
+            "alignment tuning differs from coordinator"
+        );
+        let mut args = spec.settings.clone();
+        if let Some(threads) = threads {
+            args.threads = threads.get();
+        }
+        crate::threads::set_budget(args.threads);
+        crate::threads::init_rayon();
+        args.aligner_ref = reference.to_owned();
+        args.aligner_index = index.map(Path::to_owned);
+        args.aligner_r2 = Some(PathBuf::new());
+        let (aligner, idx) = solid::make_aligner(&args)?;
+        ensure!(
+            spec.alt_contigs == alt_contigs(&aligner),
+            "alternate contig annotations differ"
+        );
+        ensure!(
+            spec.index_sha256 == idx.as_deref().map(fingerprint).transpose()?,
+            "alignment index SHA-256 mismatch"
+        );
+        let index = solid::load_index(&args, idx.as_deref())?;
+        let header = solid::parse_header(&aligner.sam_header_bytes(&index)?)?;
+        let engine = BatchAligner::new(&aligner, index, spec.model)?;
+        let results = root.join("aligned");
+        fs::create_dir_all(&results)?;
+        Ok(Self {
+            root,
+            results,
+            engine,
+            header,
+            window_len: args.window_mb.saturating_mul(1_000_000),
+            markdup: args.bam_markdup,
+            report_progress: std::env::var_os("KIRA_SOLID_PROGRESS").is_some(),
+        })
+    }
+
+    fn align(&mut self, id: usize, job: &AlignmentJob, session: bool) -> Result<()> {
+        let reads = paths(self.root, id);
+        for (file, expected) in reads.iter().zip(&job.sha256) {
+            ensure!(
+                &fingerprint(file)? == expected,
+                "FASTQ shard SHA-256 mismatch"
+            );
+        }
+        let tmp = tempfile::NamedTempFile::new_in(&self.results)?;
+        let mut archive = WindowArchiveWriter::new(
+            &self.header,
+            &self.results,
+            self.window_len,
+            self.markdup,
+            id,
+        )?;
+        let mut pairs = 0;
+        let mut records = Vec::new();
+        self.engine.align_files(&reads, |batch| {
+            ensure!(
+                batch.reads.len().is_multiple_of(2),
+                "incomplete paired alignment batch"
+            );
+            pairs += (batch.reads.len() / 2) as u64;
+            records.clear();
+            append_batch_with_markdup(batch, solid::MAX_ALIGNMENTS, self.markdup, &mut records);
+            for record in &mut records {
+                archive.append(record)?;
+            }
+            if self.report_progress {
+                if session {
+                    eprintln!(
+                        "[KIRA_SOLID_ALIGNMENT_PROGRESS] {id} {pairs} {}",
+                        job.pair_count
+                    );
+                } else {
+                    eprintln!("[KIRA_SOLID_PROGRESS] {pairs} {}", job.pair_count);
+                }
+            }
+            Ok(())
+        })?;
+        ensure!(pairs == job.pair_count, "alignment job pair count mismatch");
+        archive.finish(tmp.reopen()?)?;
+        tmp.persist(self.results.join(format!("{id:08}.bam")))?;
         Ok(())
-    })?;
-    ensure!(pairs == job.pair_count, "alignment job pair count mismatch");
-    archive.finish(tmp.reopen()?)?;
-    tmp.persist(results.join(format!("{id:08}.bam")))?;
-    Ok(())
+    }
 }
 
 pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
@@ -346,11 +459,11 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
     ensure!(m.sealed, "FASTQ preparation is incomplete");
     let reference: PathBuf = json(root.join("origin.json"))?;
     ensure!(
-        m.reference_sha256 == fingerprint(&reference)?
-            && m.reference_fai_sha256 == fingerprint_fai(&reference)?,
+        m.spec.reference_sha256 == fingerprint(&reference)?
+            && m.spec.reference_fai_sha256 == fingerprint_fai(&reference)?,
         "reference changed after calibration"
     );
-    let mut args = m.settings;
+    let mut args = m.spec.settings;
     args.aligner_ref = reference;
     if root.join(PLOIDY_NAME).is_file() {
         args.call_ploidy_file = Some(root.join(PLOIDY_NAME));
@@ -364,14 +477,14 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
     let (windows, mean) = solid_window_archive::merge(
         root,
         &pairs,
-        m.calibrated_pairs,
+        m.spec.calibrated_pairs,
         dir,
         &header,
         window_len,
         args.bam_markdup,
     )?;
     let mean = mean.filter(|_| solid::nm_weight_enabled(&args));
-    export_jobs(dir, &args, &bytes, &m.sample, &windows, mean)?;
+    export_jobs(dir, &args, &bytes, &m.spec.sample, &windows, mean)?;
     fs::rename(dir, output)?;
     Ok(())
 }
