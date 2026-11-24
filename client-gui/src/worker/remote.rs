@@ -10,7 +10,11 @@ use serde::Deserialize;
 use ureq::{Agent, Body, SendBody, http::Response};
 use url::{Host, Url};
 
-use super::{Config, Event, Outcome, assigned_jobs, run};
+use super::session::AlignmentSession;
+use super::{Cli, Config, Event, Marker, Outcome, assigned_jobs, run};
+
+mod lease;
+use lease::{Claim, Lease, Scheduler, Stage, lease_result};
 
 pub struct Remote {
     base: Url,
@@ -21,6 +25,9 @@ pub struct Remote {
 struct Assignment {
     #[serde(default)]
     stage: Option<String>,
+    scheduling: Option<String>,
+    #[serde(default)]
+    persistent_alignment: bool,
     #[serde(default)]
     sealed: bool,
     batch: String,
@@ -41,6 +48,33 @@ struct AlignmentInput {
 #[derive(Deserialize)]
 struct Reads {
     pair_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Access<'a> {
+    agent: &'a Agent,
+    worker: &'a str,
+    batch: &'a str,
+    lease: Option<&'a Lease>,
+    stop: &'a Arc<AtomicBool>,
+}
+
+impl<'a> Access<'a> {
+    fn new(
+        agent: &'a Agent,
+        worker: &'a str,
+        batch: &'a str,
+        lease: Option<&'a Lease>,
+        stop: &'a Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            agent,
+            worker,
+            batch,
+            lease,
+            stop: lease.map_or(stop, |lease| &lease.stop),
+        }
+    }
 }
 
 impl Remote {
@@ -115,23 +149,20 @@ impl Remote {
             .map_err(|error| format!("Create client work directory: {error}"))?;
         let workspace = tempfile::Builder::new()
             .prefix("solid-server-")
+            .rand_bytes(16)
             .tempdir_in(&config.jobs)
             .map_err(|error| format!("Create temporary job directory: {error}"))?;
         let mut assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+        if assignment.uses_leases() {
+            let batch = assignment.batch.clone();
+            let access = Access::new(&agent, &worker, &batch, None, stop);
+            return self.process_scheduled(config, events, &access, workspace.path(), assignment);
+        }
+        let mut session = None;
         while assignment.stage.as_deref() == Some("alignment") {
             let batch = assignment.batch.clone();
-            self.download(
-                &agent,
-                &batch,
-                &format!("{worker}/files/alignment.json"),
-                &workspace.path().join("alignment.json"),
-                stop,
-            )?;
-            let input: AlignmentInput = serde_json::from_reader(std::io::BufReader::new(
-                File::open(workspace.path().join("alignment.json"))
-                    .map_err(|error| error.to_string())?,
-            ))
-            .map_err(|error| format!("Invalid alignment manifest: {error}"))?;
+            let access = Access::new(&agent, &worker, &batch, None, stop);
+            let input = self.read_alignment_input(&access, workspace.path())?;
             if input.version != 1
                 || !assignment
                     .tasks
@@ -191,63 +222,14 @@ impl Remote {
                 .iter()
                 .filter(|id| assignment.completed.binary_search(id).is_err())
             {
-                progress(
-                    done,
-                    format!("Downloading read pairs for alignment job {task}"),
-                );
-                let reads = [1, 2].map(|mate| {
-                    workspace
-                        .path()
-                        .join("reads")
-                        .join(format!("{task:08}.R{mate}.fq.gz"))
-                });
-                for (index, path) in reads.iter().enumerate() {
-                    self.download(
-                        &agent,
-                        &batch,
-                        &format!("{worker}/alignment/reads/{task}/{}", index + 1),
-                        path,
-                        stop,
-                    )?;
-                }
-                check_stop(stop).map_err(|error| error.to_string())?;
-                progress(done, format!("Aligning read pairs for job {task}"));
-                let mut child = super::spawn_cli(&local, Some(task))?;
-                let mut previous = 0;
-                if super::supervise(&mut child, config.worker_index, events, stop, |marker| {
-                    if let super::Marker::Windows(current, target) = marker
-                        && target == input.jobs[task].pair_count
-                        && current > previous
-                        && current <= target
-                    {
-                        previous = current;
-                        progress(
-                            done + current,
-                            format!("Aligning job {task} · {current} of {target} read pairs"),
-                        );
-                    }
-                    None
-                })? == Outcome::Stopped
-                {
-                    return Ok(Outcome::Stopped);
-                }
-                let bam = workspace
-                    .path()
-                    .join("aligned")
-                    .join(format!("{task:08}.bam"));
-                phase(events, format!("Uploading aligned BAM for job {task}"));
-                self.upload(
-                    &agent,
-                    &batch,
-                    &format!("{worker}/alignment/results/{task}"),
-                    &bam,
-                    stop,
+                self.align_and_upload(
+                    &access,
+                    &local,
+                    events,
+                    (task, input.jobs[task].pair_count),
+                    assignment.persistent_alignment.then_some(&mut session),
+                    |current, phase| progress(done + current, phase),
                 )?;
-                log(events, format!("Server accepted alignment job {task}"));
-                for path in reads.into_iter().chain([bam]) {
-                    fs::remove_file(path)
-                        .map_err(|error| format!("Release alignment temporary file: {error}"))?;
-                }
                 done += input.jobs[task].pair_count;
                 progress(done, format!("Aligned read pairs for job {task}"));
             }
@@ -281,6 +263,10 @@ impl Remote {
                 pause(stop, 20).map_err(|error| error.to_string())?;
             }
         }
+        if let Some(session) = session {
+            session.close(events)?;
+        }
+        let access = Access::new(&agent, &worker, &assignment.batch, None, stop);
         log(
             events,
             format!("Server assigned contig jobs {:?}", assignment.tasks),
@@ -296,21 +282,17 @@ impl Remote {
                 ),
             );
             self.download(
-                &agent,
-                &assignment.batch,
-                &format!("{worker}/files/{name}"),
+                &access,
+                &format!("files/{name}"),
                 &workspace.path().join(name),
-                stop,
             )?;
         }
         for task in &assignment.completed {
             phase(events, format!("Retrieving completed job {task}"));
             self.download(
-                &agent,
-                &assignment.batch,
-                &format!("{worker}/results/{task}"),
+                &access,
+                &format!("results/{task}"),
                 &result_path(workspace.path(), *task),
-                stop,
             )?;
         }
 
@@ -343,15 +325,317 @@ impl Remote {
             phase(events, format!("Uploading result for job {task}"));
             check_stop(stop).map_err(|error| error.to_string())?;
             self.upload(
-                &agent,
-                &assignment.batch,
-                &format!("{worker}/results/{task}"),
+                &access,
+                &format!("results/{task}"),
                 &result_path(workspace.path(), *task),
-                stop,
             )?;
             log(events, format!("Server accepted contig job {task}"));
         }
         Ok(Outcome::Completed)
+    }
+
+    fn read_alignment_input(
+        &self,
+        access: &Access<'_>,
+        root: &Path,
+    ) -> Result<AlignmentInput, String> {
+        let temporary = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
+        self.download(access, "files/alignment.json", temporary.path())?;
+        let file = temporary.reopen().map_err(|error| error.to_string())?;
+        let input: AlignmentInput = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| format!("Invalid alignment manifest: {error}"))?;
+        if input.version != 1 {
+            return Err("Unsupported alignment manifest format".into());
+        }
+        temporary
+            .persist(root.join("alignment.json"))
+            .map_err(|error| format!("Could not publish alignment manifest: {error}"))?;
+        Ok(input)
+    }
+
+    fn align_and_upload(
+        &self,
+        access: &Access<'_>,
+        local: &Config,
+        events: &Sender<Event>,
+        (task, pairs): (usize, usize),
+        session: Option<&mut Option<AlignmentSession>>,
+        progress: impl Fn(usize, String),
+    ) -> Result<(), String> {
+        let reads = [1, 2].map(|mate| {
+            local
+                .jobs
+                .join("reads")
+                .join(format!("{task:08}.R{mate}.fq.gz"))
+        });
+        let bam = local.jobs.join("aligned").join(format!("{task:08}.bam"));
+        let result = (|| {
+            progress(
+                0,
+                format!("Downloading read pairs for alignment job {task}"),
+            );
+            for (index, path) in reads.iter().enumerate() {
+                self.download(
+                    access,
+                    &format!("alignment/reads/{task}/{}", index + 1),
+                    path,
+                )?;
+            }
+            check_stop(access.stop).map_err(|error| error.to_string())?;
+            progress(0, format!("Aligning read pairs for job {task}"));
+            let mut previous = 0;
+            let mut on_progress = |marker| {
+                if let Marker::Windows(current, target) = marker
+                    && target == pairs
+                    && current > previous
+                    && current <= target
+                {
+                    previous = current;
+                    progress(
+                        current,
+                        format!("Aligning job {task} · {current} of {target} read pairs"),
+                    );
+                }
+            };
+            if let Some(session) = session {
+                if session.is_none() {
+                    *session = Some(AlignmentSession::start(local, events, access.stop)?);
+                }
+                if let Err(error) =
+                    session
+                        .as_mut()
+                        .unwrap()
+                        .align(task, events, access.stop, on_progress)
+                {
+                    drop(session.take());
+                    return Err(error);
+                }
+            } else {
+                let mut child = super::spawn_cli(local, Cli::Align(task))?;
+                if super::supervise(
+                    &mut child,
+                    local.worker_index,
+                    events,
+                    access.stop,
+                    |marker| {
+                        on_progress(marker);
+                        None
+                    },
+                )? == Outcome::Stopped
+                {
+                    return Err("Alignment interrupted".into());
+                }
+            }
+            phase(events, format!("Uploading aligned BAM for job {task}"));
+            self.upload(access, &format!("alignment/results/{task}"), &bam)?;
+            log(events, format!("Server accepted alignment job {task}"));
+            Ok(())
+        })();
+        cleanup(reads.into_iter().chain([bam]), result)
+    }
+
+    fn process_scheduled(
+        &self,
+        config: &Config,
+        events: &Sender<Event>,
+        access: &Access<'_>,
+        root: &Path,
+        mut assignment: Assignment,
+    ) -> Result<Outcome, String> {
+        let instance = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid worker instance identifier")?;
+        let local = Config {
+            jobs: root.to_owned(),
+            executable: config.executable.clone(),
+            reference: config.reference.clone(),
+            index: config.index.clone(),
+            worker_index: config.worker_index,
+            workers: assignment.workers,
+            remote: None,
+        };
+        if assignment.stage.as_deref() == Some("alignment") {
+            let mut session = None;
+            let mut manifest = self.read_alignment_input(access, root)?;
+            let scheduler = Scheduler {
+                remote: self,
+                agent: access.agent,
+                worker: access.worker,
+                instance,
+                batch: access.batch,
+                stage: Stage::Alignment,
+            };
+            loop {
+                match scheduler.claim(access.stop)? {
+                    Claim::Active(task) => {
+                        scheduler.work(&task, events, access.stop, |lease| {
+                            if !task.files.is_empty() {
+                                return Err("Alignment claim contained unexpected files.".into());
+                            }
+                            let task_access = Access::new(
+                                access.agent,
+                                access.worker,
+                                access.batch,
+                                Some(lease),
+                                access.stop,
+                            );
+                            if manifest.jobs.get(task.id).is_none() {
+                                manifest = self.read_alignment_input(&task_access, root)?;
+                            }
+                            let target = manifest
+                                .jobs
+                                .get(task.id)
+                                .ok_or("The server assigned an unknown alignment job")?
+                                .pair_count;
+                            let _ = events.send(Event::Started {
+                                genome: config
+                                    .reference
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                sample: manifest.sample.clone(),
+                                total: target,
+                                unit: "read pairs",
+                            });
+                            log(events, format!("Claimed alignment job {}", task.id));
+                            self.align_and_upload(
+                                &task_access,
+                                &local,
+                                events,
+                                (task.id, target),
+                                Some(&mut session),
+                                |completed, phase| {
+                                    let _ = events.send(Event::Progress {
+                                        phase,
+                                        completed,
+                                        total: target,
+                                        fraction: if target == 0 {
+                                            1.0
+                                        } else {
+                                            completed as f32 / target as f32
+                                        },
+                                        unit: "read pairs",
+                                    });
+                                },
+                            )
+                        })?;
+                    }
+                    Claim::Wait | Claim::Finished => {
+                        phase(events, "Waiting for read pairs or genomic windows".into());
+                        assignment = self.assignment(
+                            access.agent,
+                            access.worker,
+                            config.worker_index,
+                            access.stop,
+                        )?;
+                        if !assignment.uses_leases() || assignment.workers != local.workers {
+                            return Err(
+                                "The server changed the worker scheduling during this run.".into(),
+                            );
+                        }
+                        if assignment.stage.is_none() {
+                            if assignment.alignment_batch.as_deref() != Some(access.batch) {
+                                return Err("The server's genomic windows belong to a different alignment batch.".into());
+                            }
+                            break;
+                        }
+                        if assignment.batch != access.batch {
+                            return Err(
+                                "The server's alignment batch changed during this run.".into()
+                            );
+                        }
+                        pause(access.stop, 10).map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+            if let Some(session) = session {
+                session.close(events)?;
+            }
+        }
+        self.process_scheduled_pileup(events, &local, access, instance, &assignment)
+    }
+
+    fn process_scheduled_pileup(
+        &self,
+        events: &Sender<Event>,
+        config: &Config,
+        access: &Access<'_>,
+        instance: &str,
+        assignment: &Assignment,
+    ) -> Result<Outcome, String> {
+        let access = Access::new(
+            access.agent,
+            access.worker,
+            &assignment.batch,
+            None,
+            access.stop,
+        );
+        for name in &assignment.files {
+            self.download(&access, &format!("files/{name}"), &config.jobs.join(name))?;
+        }
+        fs::create_dir_all(config.jobs.join("results")).map_err(|error| error.to_string())?;
+        let scheduler = Scheduler {
+            remote: self,
+            agent: access.agent,
+            worker: access.worker,
+            instance,
+            batch: access.batch,
+            stage: Stage::Pileup,
+        };
+        loop {
+            match scheduler.claim(access.stop)? {
+                Claim::Finished => return Ok(Outcome::Completed),
+                Claim::Wait => {
+                    phase(events, "Waiting for remaining contig jobs".into());
+                    pause(access.stop, 10).map_err(|error| error.to_string())?;
+                }
+                Claim::Active(task) => {
+                    scheduler.work(&task, events, access.stop, |lease| {
+                        let task_access = Access::new(
+                            access.agent,
+                            access.worker,
+                            access.batch,
+                            Some(lease),
+                            access.stop,
+                        );
+                        if !task.files.iter().all(|name| is_window_file(name))
+                            || task
+                                .files
+                                .iter()
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len()
+                                != task.files.len()
+                        {
+                            return Err("Invalid genomic window files in contig claim.".into());
+                        }
+                        let result_path = result_path(&config.jobs, task.id);
+                        let windows = task.files.iter().map(|name| config.jobs.join(name));
+                        let result = (|| {
+                            log(events, format!("Claimed pileup job {}", task.id));
+                            for (name, path) in task.files.iter().zip(windows.clone()) {
+                                self.download(&task_access, &format!("files/{name}"), &path)?;
+                            }
+                            if super::run_selected(config, events, task_access.stop, Some(task.id))?
+                                != Outcome::Completed
+                            {
+                                return Err("Contig job interrupted".into());
+                            }
+                            phase(events, format!("Uploading result for job {}", task.id));
+                            self.upload(
+                                &task_access,
+                                &format!("results/{}", task.id),
+                                &result_path,
+                            )?;
+                            log(events, format!("Server accepted contig job {}", task.id));
+                            Ok(())
+                        })();
+                        cleanup(windows.chain([result_path]), result)
+                    })?;
+                }
+            }
+        }
     }
 
     fn assignment(
@@ -366,6 +650,7 @@ impl Remote {
                 agent
                     .get(format!("{worker}/assignment"))
                     .header("Authorization", &self.authorization)
+                    .header("X-Kira-Solid-Scheduling", "lease-v1")
                     .call()?,
             )?;
             response
@@ -380,19 +665,20 @@ impl Remote {
         Ok(assignment)
     }
 
-    fn upload(
-        &self,
-        agent: &Agent,
-        batch: &str,
-        url: &str,
-        path: &Path,
-        stop: &Arc<AtomicBool>,
-    ) -> Result<(), String> {
+    fn upload(&self, access: &Access<'_>, route: &str, path: &Path) -> Result<(), String> {
+        let Access {
+            agent,
+            worker,
+            batch,
+            lease,
+            stop,
+        } = *access;
         let mut file = File::open(path).map_err(|error| error.to_string())?;
         let len = file.metadata().map_err(|error| error.to_string())?.len();
         let reply_timeout = Duration::from_secs(120 + len.div_ceil(4 << 20));
         let agent = agent.clone();
-        let url = url.to_owned();
+        let url = format!("{worker}/{route}");
+        let lease = lease.cloned();
         let authorization = self.authorization.clone();
         let batch = batch.to_owned();
         let interrupted = Arc::clone(stop);
@@ -404,7 +690,7 @@ impl Remote {
                     reader: &mut file,
                     stop: &interrupted,
                 };
-                agent
+                let mut request = agent
                     .put(url.as_str())
                     .config()
                     .timeout_recv_response(Some(reply_timeout))
@@ -413,10 +699,17 @@ impl Remote {
                     .header("Authorization", &authorization)
                     .header("X-Kira-Solid-Batch", &batch)
                     .header("Content-Length", len.to_string())
-                    .header("Content-Type", "application/octet-stream")
-                    .send(SendBody::from_reader(&mut reader))
-                    .and_then(success)
-                    .map(|_| ())
+                    .header("Content-Type", "application/octet-stream");
+                if let Some(lease) = &lease {
+                    request = request.header("X-Kira-Solid-Lease", lease.token());
+                }
+                lease_result(
+                    lease.as_ref(),
+                    request
+                        .send(SendBody::from_reader(&mut reader))
+                        .and_then(success),
+                )
+                .map(|_| ())
             });
             let _ = sender.send(result);
         });
@@ -432,23 +725,25 @@ impl Remote {
         }
     }
 
-    fn download(
-        &self,
-        agent: &Agent,
-        batch: &str,
-        url: &str,
-        target: &Path,
-        stop: &AtomicBool,
-    ) -> Result<(), String> {
+    fn download(&self, access: &Access<'_>, route: &str, target: &Path) -> Result<(), String> {
+        let Access {
+            agent,
+            worker,
+            batch,
+            lease,
+            stop,
+        } = *access;
         check_stop(stop).map_err(|error| error.to_string())?;
         fs::create_dir_all(target.parent().unwrap()).map_err(|error| error.to_string())?;
         transfer(stop, "download job file", || {
-            let response = agent
-                .get(url)
+            let mut request = agent
+                .get(format!("{worker}/{route}"))
                 .header("Authorization", &self.authorization)
-                .header("X-Kira-Solid-Batch", batch)
-                .call()
-                .and_then(success)?;
+                .header("X-Kira-Solid-Batch", batch);
+            if let Some(lease) = lease {
+                request = request.header("X-Kira-Solid-Lease", lease.token());
+            }
+            let response = lease_result(lease, request.call().and_then(success))?;
             let mut file = File::create(target)?;
             let mut reader = Cancellable {
                 reader: response.into_body().into_reader(),
@@ -461,6 +756,10 @@ impl Remote {
 }
 
 impl Assignment {
+    fn uses_leases(&self) -> bool {
+        self.scheduling.as_deref() == Some("lease")
+    }
+
     fn validate(&self, worker: usize) -> Result<(), String> {
         if worker >= self.workers
             || self.batch.is_empty()
@@ -468,6 +767,17 @@ impl Assignment {
                 .batch
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || self
+                .scheduling
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "lease" | "static"))
+            || (self.uses_leases()
+                && (!self.tasks.is_empty()
+                    || !self.completed.is_empty()
+                    || (self.stage.is_none()
+                        && (self.files.iter().any(|name| is_window_file(name))
+                            || !self.files.iter().any(|name| name == "manifest.json")
+                            || !self.files.iter().any(|name| name == "header.sam")))))
             || match self.stage.as_deref() {
                 Some("alignment") => self.files != ["alignment.json"],
                 None => !self.files.iter().all(|name| is_job_file(name)),
@@ -488,9 +798,10 @@ impl Assignment {
 }
 
 fn is_job_file(path: &str) -> bool {
-    if matches!(path, "manifest.json" | "header.sam" | "ploidy.txt") {
-        return true;
-    }
+    matches!(path, "manifest.json" | "header.sam" | "ploidy.txt") || is_window_file(path)
+}
+
+fn is_window_file(path: &str) -> bool {
     let path = path.strip_prefix("coordinate/").unwrap_or(path);
     path.strip_prefix("w_")
         .and_then(|path| path.strip_suffix(".bam"))
@@ -500,6 +811,21 @@ fn is_job_file(path: &str) -> bool {
                 !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
             })
         })
+}
+
+fn cleanup(
+    files: impl IntoIterator<Item = std::path::PathBuf>,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let mut cleanup_error = None;
+    for path in files {
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            cleanup_error = Some(format!("Could not remove {}: {error}", path.display()));
+        }
+    }
+    result.and(cleanup_error.map_or(Ok(()), Err))
 }
 
 fn success(response: Response<Body>) -> Result<Response<Body>, ureq::Error> {
@@ -581,6 +907,39 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
 
     #[test]
+    fn assignment_preserves_legacy_static_scheduling_and_validates_lease_mode() {
+        let mut assignment = serde_json::json!({
+            "stage": "alignment",
+            "batch": "batch",
+            "workers": 2,
+            "files": ["alignment.json"],
+            "tasks": [1, 3],
+            "completed": [1],
+        });
+        let read = |assignment: &serde_json::Value| {
+            serde_json::from_value::<Assignment>(assignment.clone()).unwrap()
+        };
+        let legacy = read(&assignment);
+        assert!(legacy.validate(1).is_ok());
+        assert!(!legacy.persistent_alignment);
+
+        assignment["scheduling"] = "static".into();
+        assignment["persistent_alignment"] = true.into();
+        let static_session = read(&assignment);
+        assert!(static_session.validate(1).is_ok());
+        assert!(static_session.persistent_alignment);
+        assert!(!static_session.uses_leases());
+
+        assignment["scheduling"] = "lease".into();
+        assert!(read(&assignment).validate(1).is_err());
+        assignment["tasks"] = serde_json::json!([]);
+        assignment["completed"] = serde_json::json!([]);
+        let leased = read(&assignment);
+        assert!(leased.validate(1).is_ok());
+        assert!(leased.uses_leases());
+    }
+
+    #[test]
     fn remote_url_does_not_allow_plain_http_off_host_or_embedded_credentials() {
         for url in [
             "http://127.0.0.1:9020/",
@@ -659,7 +1018,11 @@ mod tests {
                 let remote = Remote::new(&url, "test").unwrap();
                 let agent = Agent::config_builder().proxy(None).build().new_agent();
                 finished
-                    .send(remote.upload(&agent, "batch", &url, &archive, &flag))
+                    .send(remote.upload(
+                        &Access::new(&agent, &url, "batch", None, &flag),
+                        "upload",
+                        &archive,
+                    ))
                     .unwrap();
             });
             accepted.recv_timeout(Duration::from_secs(5)).unwrap();

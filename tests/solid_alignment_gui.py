@@ -115,6 +115,7 @@ def main():
     oracle.add_argument("--bcftools", type=Path)
     oracle.add_argument("--wsl-bcftools", action="store_true")
     parser.add_argument("--markdup", action="store_true")
+    parser.add_argument("--disconnect", action="store_true")
     args = parser.parse_args()
     cli, gui = args.cli.resolve(strict=True), args.gui.resolve(strict=True)
     args.workdir.mkdir(parents=True, exist_ok=True)
@@ -162,11 +163,15 @@ def main():
     assert manifest["calibrated_pairs"] == CALIBRATION_PAIRS, manifest["calibrated_pairs"]
     assert manifest["model"]["mean"] == 380, manifest["model"]
     assert [job["pair_count"] for job in manifest["jobs"]] == [PAIRS_PER_BATCH] * 2
+    if args.disconnect:
+        from solid_worker_disconnect import check_disconnected_worker
+        check_disconnected_worker(cli, gui, folder, jobs, reference, whole, env)
+        return
     merged = folder / "distributed.vcf"
     server_log = folder / "server.log"
     with ExitStack() as stack:
         server = start(stack, [cli, "solid-jobs", "serve", "--jobs", jobs, "--output", merged,
-                               "--listen", "127.0.0.1:0", "--workers", "2"], env, server_log)
+                               "--listen", "127.0.0.1:0", "--workers", "2", "--static-alignment"], env, server_log)
         socket = wait_for(
             "server to listen",
             lambda: re.search(r"listening on (127\.0\.0\.1:\d+)", text(server_log)),

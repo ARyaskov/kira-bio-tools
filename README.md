@@ -61,6 +61,15 @@ receives per task (default 1024). Each compressed BAM upload can contain up to
 `KIRA_SOLID_ALIGN_THREADS` sets a client's
 alignment thread budget. Keep the job directory until the final VCF is complete.
 
+Each connected client keeps its alignment index and calibrated aligner in one
+process until the calling stage starts. An idle client claims the next available
+read shard or whole contig. While it works, it renews its lease. After a
+disconnect the server can reassign the task once the lease expires (60 seconds
+by default, adjustable with `solid-jobs serve --alignment-lease-seconds`).
+Use a different worker index on each participating client. To serve older
+clients with fixed round-robin assignments, add `--static-alignment` to
+`solid-jobs serve`. Shared-directory one-shot jobs remain available.
+
 To serve a centrally aligned batch, create the job directory with
 `solid --export-jobs jobs` as described under `solid-jobs` below.
 Both batch types use the same server command. Set `KIRA_SOLID_SERVER_TOKEN` in the server environment to a shared random secret.

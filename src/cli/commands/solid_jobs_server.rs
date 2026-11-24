@@ -25,6 +25,10 @@ const MAX_WORKERS: usize = 256;
 #[path = "solid_alignment_server.rs"]
 mod alignment;
 
+#[path = "solid_job_leases.rs"]
+mod leases;
+use leases::LeaseQueue;
+
 #[derive(Default)]
 struct Shard {
     tasks: Vec<usize>,
@@ -43,6 +47,7 @@ struct Assignment<'a> {
 }
 
 struct Progress {
+    leases: Option<LeaseQueue>,
     complete: Vec<bool>,
     header: Option<Vec<u8>>,
     published: bool,
@@ -67,6 +72,8 @@ pub(super) fn serve(
     listen: SocketAddr,
     workers: usize,
     token: String,
+    static_alignment: bool,
+    alignment_lease_seconds: u64,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_WORKERS).contains(&workers),
@@ -76,12 +83,18 @@ pub(super) fn serve(
         !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "SOLID server token must contain printable ASCII without spaces"
     );
-    let service = Service::open(root, output, workers, token)?;
+    let service = Service::open(
+        root,
+        output,
+        workers,
+        token,
+        (!static_alignment).then(|| Duration::from_secs(alignment_lease_seconds)),
+    )?;
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
     eprintln!("SOLID job server listening on {}", server.server_addr());
     std::thread::scope(|scope| {
-        for _ in 1..workers.clamp(2, 32) {
+        for _ in 1..workers.saturating_add(4) {
             scope.spawn(|| serve_requests(&server, &service));
         }
         serve_requests(&server, &service)
@@ -102,11 +115,17 @@ struct Merge {
 }
 
 impl Service {
-    fn open(root: PathBuf, output: PathBuf, workers: usize, token: String) -> Result<Self> {
+    fn open(
+        root: PathBuf,
+        output: PathBuf,
+        workers: usize,
+        token: String,
+        lease_ttl: Option<Duration>,
+    ) -> Result<Self> {
         let pileup = OnceLock::new();
         let alignment = if root.join("alignment.json").try_exists()? {
             Some(alignment::AlignmentBatch::open(
-                root, output, workers, token,
+                root, output, workers, token, lease_ttl,
             )?)
         } else {
             let _ = pileup.set(Batch::open(root, output, workers, token)?);
@@ -209,6 +228,7 @@ impl Batch {
         let mut shards: Vec<Shard> = (0..workers).map(|_| Shard::default()).collect();
         let mut names = Vec::with_capacity(manifest.jobs.len());
         let mut progress = Progress {
+            leases: None,
             complete: vec![false; manifest.jobs.len()],
             header: None,
             published: false,
@@ -302,21 +322,64 @@ impl Batch {
             if *request.method() != Method::Get {
                 return Ok(text(405, "assignment requires GET"));
             }
+            if self.progress.lock().unwrap().leases.is_some()
+                && header(request, "X-Kira-Solid-Scheduling") != Some("lease-v1")
+            {
+                return Ok(text(
+                    426,
+                    "Update the SOLID client for leased jobs or restart the server with --static-alignment.",
+                ));
+            }
             return self.assignment(shard);
         }
         if header(request, "X-Kira-Solid-Batch") != Some(self.identifier.as_str()) {
             return Ok(text(409, "SOLID batch has changed; refresh the assignment"));
         }
+        if let Some(action) = route.strip_prefix("pileup/") {
+            let mut progress = self.progress.lock().unwrap();
+            if action == "claim" && progress.leases.is_some() {
+                self.collect_if_complete(&mut progress)?;
+            }
+            let finished = progress.published;
+            if let Some(queue) = &mut progress.leases {
+                return queue.endpoint(request, worker, action, finished, |task| {
+                    self.shards[task % self.shards.len()]
+                        .windows
+                        .iter()
+                        .filter(|(_, (_, id))| *id == task)
+                        .map(|(name, _)| name.to_owned())
+                        .collect()
+                });
+            }
+            return Ok(text(404, "unknown pileup operation"));
+        }
         if let Some(file) = route.strip_prefix("files/") {
             if *request.method() != Method::Get {
                 return Ok(text(405, "file download requires GET"));
             }
-            return match self
-                .shared_files
-                .get(file)
-                .or_else(|| shard.windows.get(file).map(|(path, _)| path))
-            {
-                Some(path) => download(path),
+            if let Some(path) = self.shared_files.get(file) {
+                return download(path);
+            }
+            let progress = self.progress.lock().unwrap();
+            if let Some(queue) = &progress.leases {
+                let Some((path, task)) =
+                    self.shards.iter().find_map(|shard| shard.windows.get(file))
+                else {
+                    return Ok(text(404, "unknown window"));
+                };
+                if !queue.allows(
+                    worker,
+                    *task,
+                    header(request, "X-Kira-Solid-Lease"),
+                    Instant::now(),
+                ) {
+                    return Ok(text(412, "SOLID lease expired or replaced"));
+                }
+                drop(progress);
+                return download(path);
+            }
+            return match shard.windows.get(file) {
+                Some((path, _)) => download(path),
                 None => Ok(text(404, "file is outside the assignment")),
             };
         }
@@ -326,13 +389,29 @@ impl Batch {
         else {
             return Ok(text(404, "unknown SOLID endpoint"));
         };
-        if shard.tasks.binary_search(&task).is_err() {
+        let allowed = {
+            let progress = self.progress.lock().unwrap();
+            if let Some(queue) = &progress.leases {
+                if !queue.allows(
+                    worker,
+                    task,
+                    header(request, "X-Kira-Solid-Lease"),
+                    Instant::now(),
+                ) {
+                    return Ok(text(412, "SOLID lease expired or replaced"));
+                }
+                true
+            } else {
+                shard.tasks.binary_search(&task).is_ok()
+            }
+        };
+        if !allowed {
             return Ok(text(404, "result is outside the assignment"));
         }
         let destination = result_path(&self.root, task);
         match request.method() {
             Method::Get => download(&destination),
-            Method::Put => self.upload(request, task, &destination),
+            Method::Put => self.upload(request, worker, task, &destination),
             _ => Ok(text(405, "result requires GET or PUT")),
         }
     }
@@ -340,6 +419,15 @@ impl Batch {
     fn assignment(&self, shard: &Shard) -> Result<ResponseBox> {
         let progress = self.progress.lock().unwrap();
         let mut files: Vec<_> = self.shared_files.keys().copied().collect();
+        if progress.leases.is_some() {
+            let data = serde_json::to_vec(
+                &serde_json::json!({"batch":self.identifier,"alignment_batch":self.alignment_batch,
+                "workers":self.shards.len(),"scheduling":"lease","tasks":[],"completed":[],"files":files}),
+            )?;
+            return Ok(Response::from_data(data)
+                .with_header(content_type("application/json"))
+                .boxed());
+        }
         files.extend(
             shard.windows.iter().filter_map(|(name, (_, task))| {
                 (!progress.complete[*task]).then_some(name.as_str())
@@ -367,6 +455,7 @@ impl Batch {
     fn upload(
         &self,
         request: &mut Request,
+        worker: usize,
         task: usize,
         destination: &Path,
     ) -> Result<ResponseBox> {
@@ -394,13 +483,28 @@ impl Batch {
             Ok(header) => header,
             Err(error) => return Ok(text(422, format!("invalid SOLID result: {error}"))),
         };
+        temporary.as_file().sync_all()?;
         let mut progress = self.progress.lock().unwrap();
+        if progress.leases.as_ref().is_some_and(|q| {
+            !q.allows(
+                worker,
+                task,
+                header(request, "X-Kira-Solid-Lease"),
+                Instant::now(),
+            )
+        }) {
+            return Ok(text(412, "SOLID lease expired or replaced"));
+        }
         if progress
             .header
             .as_ref()
             .is_some_and(|header| *header != uploaded_header)
         {
             return Ok(text(422, "SOLID result header differs from the batch"));
+        }
+        if progress.complete[task] {
+            drop(progress);
+            return replay_upload(&mut temporary, destination);
         }
         if result_exists(destination)? {
             temporary.as_file_mut().rewind()?;
@@ -411,12 +515,14 @@ impl Batch {
                 ));
             }
         } else {
-            temporary.as_file().sync_all()?;
             temporary
                 .persist_noclobber(destination)
                 .context("publish uploaded SOLID result")?;
         }
         progress.record(task, uploaded_header)?;
+        if let Some(queue) = &mut progress.leases {
+            queue.finish(worker, task);
+        }
         Ok(Response::empty(StatusCode(204)).boxed())
     }
 }
@@ -510,6 +616,18 @@ fn verify_collected(root: &Path, output: &Path) -> Result<()> {
         "unexpected data at the end of the VCF"
     );
     Ok(())
+}
+
+fn replay_upload(file: &mut NamedTempFile, destination: &Path) -> Result<ResponseBox> {
+    file.as_file_mut().rewind()?;
+    if same_bytes(file.as_file(), &File::open(destination)?)? {
+        Ok(Response::empty(StatusCode(204)).boxed())
+    } else {
+        Ok(text(
+            409,
+            "a different result is already stored for this task",
+        ))
+    }
 }
 
 fn same_bytes(left: &File, right: &File) -> io::Result<bool> {
@@ -608,6 +726,7 @@ mod tests {
                 },
             ],
             progress: Mutex::new(Progress {
+                leases: None,
                 complete: vec![false, false],
                 header: None,
                 published: false,

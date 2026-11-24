@@ -1,7 +1,9 @@
+use super::LeaseQueue;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::cli::commands::solid_window_archive;
 use anyhow::{Context, Result, ensure};
@@ -35,6 +37,7 @@ struct Reads {
 }
 
 struct State {
+    leases: Option<LeaseQueue>,
     input: Input,
     complete: Vec<bool>,
 }
@@ -47,6 +50,7 @@ pub(super) struct AlignmentBatch {
     identifier: String,
     header: sam::Header,
     window_len: u32,
+    lease_ttl: Option<Duration>,
     state: Mutex<State>,
 }
 
@@ -56,6 +60,7 @@ impl AlignmentBatch {
         output: PathBuf,
         workers: usize,
         token: String,
+        lease_ttl: Option<Duration>,
     ) -> Result<Self> {
         let input: Input =
             serde_json::from_reader(BufReader::new(File::open(root.join("alignment.json"))?))?;
@@ -91,7 +96,12 @@ impl AlignmentBatch {
             workers,
             header,
             window_len,
-            state: Mutex::new(State { input, complete }),
+            lease_ttl,
+            state: Mutex::new(State {
+                leases: lease_ttl.map(|ttl| LeaseQueue::new(workers, ttl, &complete)),
+                input,
+                complete,
+            }),
         })
     }
 
@@ -135,6 +145,9 @@ impl AlignmentBatch {
                 "published alignment assignment changed"
             );
             state.complete.resize(next.jobs.len(), false);
+            if let Some(queue) = &mut state.leases {
+                queue.discover(&state.complete);
+            }
             state.input = next;
         }
         Ok(true)
@@ -146,6 +159,10 @@ impl AlignmentBatch {
             super::super::alignment::collect_windows(&self.root, &jobs)?;
         }
         let mut batch = Batch::open(jobs, self.output.clone(), self.workers, self.token.clone())?;
+        if let Some(ttl) = self.lease_ttl {
+            let progress = batch.progress.get_mut().unwrap();
+            progress.leases = Some(LeaseQueue::new(self.workers, ttl, &progress.complete));
+        }
         batch.alignment_batch = Some(self.identifier.clone());
         Ok(batch)
     }
@@ -170,22 +187,34 @@ impl AlignmentBatch {
         };
         if route == "assignment" && *request.method() == Method::Get {
             let mut state = self.state.lock().unwrap();
+            if state.leases.is_some()
+                && header(request, "X-Kira-Solid-Scheduling") != Some("lease-v1")
+            {
+                return Ok(text(
+                    426,
+                    "Update the SOLID client for leased jobs or restart the server with --static-alignment.",
+                ));
+            }
             if !self.refresh(&mut state)? {
                 return Ok(text(
                     410,
                     "FASTQ preparation was interrupted. Prepare the batch in a new directory and restart the server.",
                 ));
             }
-            let tasks: Vec<_> = (worker..state.input.jobs.len())
-                .step_by(self.workers)
-                .collect();
+            let tasks: Vec<_> = if state.leases.is_some() {
+                Vec::new()
+            } else {
+                (worker..state.input.jobs.len())
+                    .step_by(self.workers)
+                    .collect()
+            };
             let completed: Vec<_> = tasks
                 .iter()
                 .copied()
                 .filter(|&task| state.complete[task])
                 .collect();
             let data = serde_json::to_vec(&serde_json::json!({
-                "stage": "alignment", "sealed": state.input.sealed, "batch": self.identifier, "workers": self.workers,
+                "stage": "alignment", "scheduling": if state.leases.is_some() {"lease"} else {"static"}, "persistent_alignment":true, "sealed": state.input.sealed, "batch": self.identifier, "workers": self.workers,
                 "tasks": tasks, "completed": completed, "files": ["alignment.json"]
             }))?;
             return Ok(Response::from_data(data)
@@ -198,19 +227,41 @@ impl AlignmentBatch {
         if route == "files/alignment.json" && *request.method() == Method::Get {
             return download(&self.root.join("alignment.json"));
         }
-        let jobs = self.state.lock().unwrap().input.jobs.len();
-        let assigned = |raw: &str| {
-            raw.parse::<usize>()
-                .ok()
-                .filter(|&id| id < jobs && id % self.workers == worker)
+        let Some(route) = route.strip_prefix("alignment/") else {
+            return Ok(text(404, "unknown alignment operation"));
         };
-        if let Some((task, mate)) = route
-            .strip_prefix("alignment/reads/")
+        let mut state = self.state.lock().unwrap();
+        if route == "claim" || route.starts_with("renew/") || route.starts_with("release/") {
+            if let Some(queue) = &mut state.leases {
+                return queue.endpoint(request, worker, route, false, |_| Vec::new());
+            }
+            return Ok(text(404, "static worker assignment"));
+        }
+        let token = header(request, "X-Kira-Solid-Lease");
+        let check = |id: usize| -> Option<ResponseBox> {
+            if id >= state.input.jobs.len() {
+                return Some(text(404, "unknown alignment job"));
+            }
+            if let Some(queue) = &state.leases {
+                if !queue.allows(worker, id, token, Instant::now()) {
+                    return Some(text(412, "SOLID lease expired or replaced"));
+                }
+            } else if id % self.workers != worker {
+                return Some(text(404, "job outside the alignment assignment"));
+            }
+            None
+        };
+        if let Some((id, mate)) = route
+            .strip_prefix("reads/")
             .and_then(|path| path.split_once('/'))
+            .and_then(|(id, mate)| Some((id.parse::<usize>().ok()?, mate)))
             && *request.method() == Method::Get
-            && let Some(id) = assigned(task)
             && matches!(mate, "1" | "2")
         {
+            if let Some(reply) = check(id) {
+                return Ok(reply);
+            }
+            drop(state);
             return download(
                 &self
                     .root
@@ -218,15 +269,21 @@ impl AlignmentBatch {
                     .join(format!("{id:08}.R{mate}.fq.gz")),
             );
         }
-        if let Some(id) = route.strip_prefix("alignment/results/").and_then(assigned)
+        if let Some(id) = route
+            .strip_prefix("results/")
+            .and_then(|id| id.parse::<usize>().ok())
             && *request.method() == Method::Put
         {
-            return self.upload(id, request);
+            if let Some(reply) = check(id) {
+                return Ok(reply);
+            }
+            drop(state);
+            return self.upload(worker, id, request);
         }
         Ok(text(404, "file or result outside the alignment assignment"))
     }
 
-    fn upload(&self, id: usize, request: &mut Request) -> Result<ResponseBox> {
+    fn upload(&self, worker: usize, id: usize, request: &mut Request) -> Result<ResponseBox> {
         let expected = request.body_length().map(|n| n as u64);
         if expected.is_some_and(|n| n > MAX_RESULT_BYTES) {
             return Ok(text(413, "alignment BAM exceeds upload size limit"));
@@ -262,6 +319,21 @@ impl AlignmentBatch {
             return Ok(text(422, format!("invalid alignment BAM: {error}")));
         }
         file.as_file().sync_all()?;
+        let mut state = self.state.lock().unwrap();
+        if state.leases.as_ref().is_some_and(|q| {
+            !q.allows(
+                worker,
+                id,
+                header(request, "X-Kira-Solid-Lease"),
+                Instant::now(),
+            )
+        }) {
+            return Ok(text(412, "SOLID lease expired or replaced"));
+        }
+        if state.complete[id] {
+            drop(state);
+            return super::replay_upload(&mut file, &destination);
+        }
         if let Err(mut error) = file.persist_noclobber(&destination) {
             if error.error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error).context("publish aligned BAM");
@@ -274,7 +346,10 @@ impl AlignmentBatch {
                 ));
             }
         }
-        self.state.lock().unwrap().complete[id] = true;
+        state.complete[id] = true;
+        if let Some(queue) = &mut state.leases {
+            queue.finish(worker, id);
+        }
         Ok(Response::empty(StatusCode(204)).boxed())
     }
 }
@@ -308,8 +383,14 @@ mod tests {
         let producer = File::create(root.join("prepare.lock")).unwrap();
         producer.lock().unwrap();
         publish(&[], false);
-        let batch =
-            AlignmentBatch::open(root.to_owned(), root.join("out.vcf"), 2, "test".into()).unwrap();
+        let batch = AlignmentBatch::open(
+            root.to_owned(),
+            root.join("out.vcf"),
+            2,
+            "test".into(),
+            None,
+        )
+        .unwrap();
         let assignment = || {
             let mut request = TestRequest::new()
                 .with_path("/v1/workers/1/assignment")
@@ -353,7 +434,13 @@ mod tests {
         let producer = File::create(root.join("prepare.lock"))?;
         producer.lock()?;
         fs::write(root.join("alignment.json"), br#"{"version":1,"sealed":false,"settings":{"window_mb":1,"bam_markdup":false},"jobs":[]}"#)?;
-        let batch = AlignmentBatch::open(root.to_owned(), root.join("out.vcf"), 2, "test".into())?;
+        let batch = AlignmentBatch::open(
+            root.to_owned(),
+            root.join("out.vcf"),
+            2,
+            "test".into(),
+            None,
+        )?;
         let poll = || -> Result<u16> {
             let mut request = TestRequest::new()
                 .with_path("/v1/workers/0/assignment")
@@ -415,7 +502,7 @@ mod tests {
             )?;
         }
         super::super::super::alignment::prepare(&root, std::num::NonZeroUsize::MIN, settings)?;
-        let open = || Service::open(root.clone(), output.clone(), 2, "token".into());
+        let open = || Service::open(root.clone(), output.clone(), 2, "token".into(), None);
         let assignment = |service: &Service| -> Result<Value> {
             let mut request = TestRequest::new()
                 .with_path("/v1/workers/0/assignment")

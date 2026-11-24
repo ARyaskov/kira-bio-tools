@@ -99,6 +99,18 @@ enum SolidJobsCommand {
         workers: usize,
         #[arg(long, env = "KIRA_SOLID_SERVER_TOKEN", hide_env_values = true)]
         token: String,
+        #[arg(
+            long,
+            help = "Use fixed slots for read shards and contigs of a prepared alignment batch"
+        )]
+        static_alignment: bool,
+        #[arg(
+            long,
+            default_value_t = 60,
+            value_parser = clap::value_parser!(u64).range(3..=86400),
+            help = "Reassign a read shard or contig after this many seconds without renewal"
+        )]
+        alignment_lease_seconds: u64,
     },
 }
 
@@ -175,7 +187,17 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             listen,
             workers,
             token,
-        } => server::serve(jobs, output, listen, workers, token),
+            static_alignment,
+            alignment_lease_seconds,
+        } => server::serve(
+            jobs,
+            output,
+            listen,
+            workers,
+            token,
+            static_alignment,
+            alignment_lease_seconds,
+        ),
     }
 }
 

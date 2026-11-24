@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 mod remote;
+mod session;
 pub use remote::Remote;
 
 pub struct Config {
@@ -224,6 +225,10 @@ fn result_exists(root: &Path, id: usize) -> Result<bool, String> {
 }
 
 fn assigned_jobs(config: &Config) -> Result<(String, Vec<Job>), String> {
+    jobs_for(config, None)
+}
+
+fn jobs_for(config: &Config, task: Option<usize>) -> Result<(String, Vec<Job>), String> {
     if config.workers == 0 || config.worker_index >= config.workers {
         return Err("Worker index must be zero-based and less than the worker count".into());
     }
@@ -238,6 +243,9 @@ fn assigned_jobs(config: &Config) -> Result<(String, Vec<Job>), String> {
     if manifest.jobs.is_empty() {
         return Err("The job manifest has no contig jobs".into());
     }
+    if task.is_some_and(|task| task >= manifest.jobs.len()) {
+        return Err("The server assigned an unknown contig job".into());
+    }
     let contigs = File::open(config.jobs.join("header.sam"))
         .map(BufReader::new)
         .map(contig_names)
@@ -246,8 +254,11 @@ fn assigned_jobs(config: &Config) -> Result<(String, Vec<Job>), String> {
         .jobs
         .into_iter()
         .enumerate()
-        .skip(config.worker_index)
-        .step_by(config.workers)
+        .filter(|(id, _)| {
+            task.map_or(*id % config.workers == config.worker_index, |task| {
+                *id == task
+            })
+        })
         .map(|(id, job)| {
             let label = match job.ref_id {
                 Some(reference) => contigs
@@ -343,35 +354,59 @@ fn capture(
     })
 }
 
-fn spawn_cli(config: &Config, align_job: Option<usize>) -> Result<Child, String> {
+#[derive(Clone, Copy)]
+enum Cli {
+    Run,
+    RunJob(usize),
+    Align(usize),
+    AlignSession,
+}
+
+fn spawn_cli(config: &Config, mode: Cli) -> Result<Child, String> {
     let mut command = Command::new(&config.executable);
     command
         .args([
             "solid-jobs",
-            if align_job.is_some() { "align" } else { "run" },
+            match mode {
+                Cli::Run | Cli::RunJob(_) => "run",
+                Cli::Align(_) => "align",
+                Cli::AlignSession => "align-session",
+            },
         ])
         .arg("--jobs")
         .arg(&config.jobs)
         .arg("--reference")
         .arg(&config.reference);
-    if let Some(job) = align_job {
-        command.arg("--job").arg(job.to_string());
-        if let Some(index) = &config.index {
-            command.arg("--index").arg(index);
+    match mode {
+        Cli::Run => {
+            command
+                .arg("--worker-index")
+                .arg(config.worker_index.to_string())
+                .arg("--workers")
+                .arg(config.workers.to_string());
         }
-    } else {
-        command
-            .arg("--worker-index")
-            .arg(config.worker_index.to_string())
-            .arg("--workers")
-            .arg(config.workers.to_string());
+        Cli::RunJob(job) => {
+            command.arg("--job").arg(job.to_string());
+        }
+        Cli::Align(_) | Cli::AlignSession => {
+            if let Cli::Align(job) = mode {
+                command.arg("--job").arg(job.to_string());
+            }
+            if let Some(index) = &config.index {
+                command.arg("--index").arg(index);
+            }
+        }
     }
     command
         .env("KIRA_SOLID_PROGRESS", "1")
         .env("KIRA_BT_NO_PROGRESS", "1")
         .env("KIRA_BT_TIMING", "1")
         .env_remove("KIRA_SOLID_SERVER_TOKEN")
-        .stdin(Stdio::null())
+        .stdin(if matches!(mode, Cli::AlignSession) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -386,10 +421,19 @@ fn spawn_cli(config: &Config, align_job: Option<usize>) -> Result<Child, String>
 }
 
 fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Outcome, String> {
+    run_selected(config, events, stop, None)
+}
+
+fn run_selected(
+    config: &Config,
+    events: &Sender<Event>,
+    stop: &AtomicBool,
+    task: Option<usize>,
+) -> Result<Outcome, String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(Outcome::Stopped);
     }
-    let (sample, jobs) = assigned_jobs(config)?;
+    let (sample, jobs) = jobs_for(config, task)?;
     let genome = config
         .reference
         .file_name()
@@ -409,18 +453,35 @@ fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Out
         return Ok(Outcome::Stopped);
     }
     let _ = events.send(progress.event("Validating reference".into()));
-    let mut child = spawn_cli(config, None)?;
-    run_child(&mut child, config, events, stop, progress)
+    let mut child = spawn_cli(config, task.map_or(Cli::Run, Cli::RunJob))?;
+    let reporting_worker = if task.is_some() {
+        0
+    } else {
+        config.worker_index
+    };
+    run_child_for(&mut child, config, events, stop, progress, reporting_worker)
 }
 
+#[cfg(test)]
 fn run_child(
     child: &mut Child,
     config: &Config,
     events: &Sender<Event>,
     stop: &AtomicBool,
-    mut progress: Progress,
+    progress: Progress,
 ) -> Result<Outcome, String> {
-    let outcome = supervise(child, config.worker_index, events, stop, |marker| {
+    run_child_for(child, config, events, stop, progress, config.worker_index)
+}
+
+fn run_child_for(
+    child: &mut Child,
+    config: &Config,
+    events: &Sender<Event>,
+    stop: &AtomicBool,
+    mut progress: Progress,
+    reporting_worker: usize,
+) -> Result<Outcome, String> {
+    let outcome = supervise(child, reporting_worker, events, stop, |marker| {
         progress.accept(marker, &config.jobs)
     })?;
     if outcome == Outcome::Stopped {
@@ -607,6 +668,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, "chr2", 2), (3, "chr4", 1)]
         );
+        let (_, claimed) = jobs_for(&config(dir.path()), Some(2)).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!((claimed[0].id, claimed[0].label.as_str()), (2, "chr3"));
+        assert!(jobs_for(&config(dir.path()), Some(4)).is_err());
         let mut invalid = config(dir.path());
         invalid.workers = 1;
         assert!(assigned_jobs(&invalid).is_err());
