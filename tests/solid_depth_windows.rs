@@ -94,15 +94,7 @@ impl Fixture {
         })
     }
 
-    fn solid(
-        &self,
-        name: &str,
-        windows: &str,
-        cap: &str,
-        bam: Option<&Path>,
-        markdup: bool,
-    ) -> (Vec<u8>, String) {
-        let vcf = self.directory.path().join(name);
+    fn command(&self, windows: &str, cap: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
         command
             .args(["solid", "--aligner-ref"])
@@ -122,11 +114,23 @@ impl Fixture {
                 "off",
                 "--mpileup-indel-realign",
                 "off",
-                "-o",
             ])
-            .arg(&vcf)
             .env("KIRA_BT_NO_PROGRESS", "1")
             .env_remove("KIRA_SOLID_DUMP_BAM");
+        command
+    }
+
+    fn solid(
+        &self,
+        name: &str,
+        windows: &str,
+        cap: &str,
+        bam: Option<&Path>,
+        markdup: bool,
+    ) -> (Vec<u8>, String) {
+        let vcf = self.directory.path().join(name);
+        let mut command = self.command(windows, cap);
+        command.arg("-o").arg(&vcf);
         if markdup {
             command.arg("--bam-markdup");
         }
@@ -237,6 +241,54 @@ fn capped_windows_preserve_deletion_anchored_at_last_base_and_flanking_snvs() {
         ]
     );
     assert_eq!(windowed, whole);
+}
+
+#[test]
+fn independent_ranges_emit_the_boundary_deletion_once_in_coordinate_order() {
+    let fixture = Fixture::with_boundary_deletion();
+    let (whole, _) = fixture.solid("whole.vcf", "0", "12", None, false);
+    let dir = fixture.directory.path();
+    let jobs = dir.join("jobs");
+    require_success(
+        fixture
+            .command("1", "12")
+            .arg("--export-jobs")
+            .arg(&jobs)
+            .output()
+            .unwrap(),
+    );
+    for (job, expected_positions) in [(1, vec![BOUNDARY + 39]), (0, vec![BOUNDARY - 34, BOUNDARY])]
+    {
+        require_success(
+            Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+                .args(["solid-jobs", "run", "--jobs"])
+                .arg(&jobs)
+                .arg("--reference")
+                .arg(&fixture.reference)
+                .arg("--job")
+                .arg(job.to_string())
+                .output()
+                .unwrap(),
+        );
+        let part = fs::read_to_string(jobs.join(format!("results/{job:08}.vcf"))).unwrap();
+        let positions: Vec<usize> = part
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(positions, expected_positions);
+    }
+    let merged = dir.join("merged.vcf");
+    require_success(
+        Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+            .args(["solid-jobs", "collect", "--jobs"])
+            .arg(&jobs)
+            .arg("--output")
+            .arg(&merged)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fs::read(merged).unwrap(), whole);
 }
 
 #[test]

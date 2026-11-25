@@ -91,6 +91,7 @@ def main():
     parser = argparse.ArgumentParser()
     for flag in ["cli", "gui", "workdir"]:
         parser.add_argument(f"--{flag}", required=True, type=Path)
+    parser.add_argument("--disconnect", action="store_true")
     args = parser.parse_args()
     cli, gui = args.cli.resolve(strict=True), args.gui.resolve(strict=True)
     args.workdir.mkdir(parents=True, exist_ok=True)
@@ -109,21 +110,32 @@ def main():
         with (folder / f"{label}.log").open("wb") as log:
             subprocess.run(command + options, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
 
+    if args.disconnect:
+        from solid_worker_disconnect import check_disconnected_worker
+        check_disconnected_worker(cli, gui, folder, jobs, reference, whole, env, pileup=True)
+        return
+
+    manifest = json.loads(text(jobs / "manifest.json"))
+    assert manifest["version"] == 2
+    task_count = len(manifest["jobs"])
+    assert task_count > len(CONTIGS), manifest
     merged = folder / "distributed.vcf"
     log = folder / "server.log"
     with ExitStack() as stack:
         server = start(stack, [cli, "solid-jobs", "serve", "--jobs", jobs, "--output", merged,
-                               "--listen", "127.0.0.1:0", "--workers", "2"], env, log)
+                               "--listen", "127.0.0.1:0", "--workers", "2", "--static-alignment"], env, log)
         socket = wait_for(
             "server to listen", lambda: re.search(r"listening on (127\.0\.0\.1:\d+)", text(log)), [(server, log)]
         )
         url = f"http://{socket.group(1)}"
         request(f"{url}/v1/workers/0/assignment", expected=401)
         shards = [json.loads(request(f"{url}/v1/workers/{index}/assignment", token)) for index in range(2)]
-        assert [shard["tasks"] for shard in shards] == [[0], [1]], shards
+        assert [shard["tasks"] for shard in shards] == [list(range(i, task_count, 2)) for i in range(2)], shards
         assert all(not shard["completed"] for shard in shards)
-        foreign_window = next(name for name in shards[1]["files"] if name.endswith(".bam"))
-        request(f"{url}/v1/workers/0/files/{foreign_window}", token, shards[0]["batch"], expected=404)
+        for i in range(2):
+            foreign = set(shards[1 - i]["files"]) - set(shards[i]["files"])
+            for name in foreign:
+                request(f"{url}/v1/workers/{i}/files/{name}", token, shards[i]["batch"], expected=404)
         request(f"{url}/v1/workers/0/files/manifest.json", token, "stale-batch", expected=409)
         request(f"{url}/v1/workers/0/results/0", token, shards[0]["batch"], expected=422, data=b"partial VCF\n")
         clients = []
@@ -143,10 +155,11 @@ def main():
                  [(server, log), *pending])
         for index, (_, profile) in enumerate(clients):
             assert json.loads(text(profile / "history.json"))[0]["status"] == "Completed", text(profile / "client.log")
-            assert f"Server accepted contig job {index}" in text(profile / "client.log")
+            for task in shards[index]["tasks"]:
+                assert f"Server accepted pileup job {task}" in text(profile / "client.log")
         wait_for("server to publish the VCF", merged.is_file, [(server, log)])
         resumed = json.loads(request(f"{url}/v1/workers/0/assignment", token))
-        assert resumed["completed"] == [0] and not any(name.endswith(".bam") for name in resumed["files"])
+        assert resumed["completed"] == shards[0]["tasks"] and not any(name.endswith(".bam") for name in resumed["files"])
         result_url = f"{url}/v1/workers/0/results/0"
         data = request(result_url, token, resumed["batch"])
         request(result_url, token, resumed["batch"], expected=204, data=data)

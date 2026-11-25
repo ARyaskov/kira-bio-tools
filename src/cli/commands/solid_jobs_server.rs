@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::SocketAddr;
@@ -29,10 +29,15 @@ mod alignment;
 mod leases;
 use leases::LeaseQueue;
 
-#[derive(Default)]
-struct Shard {
-    tasks: Vec<usize>,
-    windows: BTreeMap<String, (PathBuf, usize)>,
+struct PileupTask {
+    contig: Option<Vec<u8>>,
+    range: Option<(u64, u64)>,
+    windows: Vec<String>,
+}
+
+struct WindowInput {
+    path: PathBuf,
+    static_workers: BTreeSet<usize>,
 }
 
 #[derive(Serialize)]
@@ -60,9 +65,10 @@ struct Batch {
     alignment_batch: Option<String>,
     authorization: String,
     sample: String,
-    names: Vec<Option<Vec<u8>>>,
+    tasks: Vec<PileupTask>,
+    windows: BTreeMap<String, WindowInput>,
     shared_files: BTreeMap<&'static str, PathBuf>,
-    shards: Vec<Shard>,
+    shards: Vec<Vec<usize>>,
     progress: Mutex<Progress>,
 }
 
@@ -128,7 +134,7 @@ impl Service {
                 root, output, workers, token, lease_ttl,
             )?)
         } else {
-            let _ = pileup.set(Batch::open(root, output, workers, token)?);
+            let _ = pileup.set(Batch::open(root, output, workers, token, lease_ttl, None)?);
             None
         };
         Ok(Self {
@@ -212,7 +218,14 @@ fn serve_requests(server: &Server, service: &Service) {
 }
 
 impl Batch {
-    fn open(root: PathBuf, output: PathBuf, workers: usize, token: String) -> Result<Self> {
+    fn open(
+        root: PathBuf,
+        output: PathBuf,
+        workers: usize,
+        token: String,
+        lease_ttl: Option<Duration>,
+        alignment_batch: Option<String>,
+    ) -> Result<Self> {
         let (manifest, sam_header) = load_jobs(&root)?;
         ensure!(
             root.join(RESULTS_NAME).is_dir(),
@@ -225,8 +238,9 @@ impl Batch {
         if manifest.has_ploidy_file {
             shared_files.insert(PLOIDY_NAME, root.join(PLOIDY_NAME));
         }
-        let mut shards: Vec<Shard> = (0..workers).map(|_| Shard::default()).collect();
-        let mut names = Vec::with_capacity(manifest.jobs.len());
+        let mut shards = vec![Vec::new(); workers];
+        let mut tasks = Vec::with_capacity(manifest.jobs.len());
+        let mut windows = BTreeMap::new();
         let mut progress = Progress {
             leases: None,
             complete: vec![false; manifest.jobs.len()],
@@ -234,8 +248,7 @@ impl Batch {
             published: false,
         };
         for (task, job) in manifest.jobs.iter().enumerate() {
-            let shard = &mut shards[task % workers];
-            shard.tasks.push(task);
+            shards[task % workers].push(task);
             let name = job.ref_id.map(|id| {
                 let (name, _) = sam_header.reference_sequences().get_index(id).unwrap();
                 let bytes: &[u8] = name.as_ref();
@@ -243,10 +256,16 @@ impl Batch {
             });
             let path = result_path(&root, task);
             if result_exists(&path)? {
-                let header = validate_result(&File::open(path)?, name.as_deref(), &manifest.sample)
-                    .with_context(|| format!("invalid existing SOLID job result {task}"))?;
+                let header = validate_result(
+                    &File::open(path)?,
+                    name.as_deref(),
+                    job.range,
+                    &manifest.sample,
+                )
+                .with_context(|| format!("invalid existing SOLID job result {task}"))?;
                 progress.record(task, header)?;
             }
+            let mut inputs = Vec::with_capacity(job.windows.len());
             for window in &job.windows {
                 let reference = job.ref_id.context("window without an assigned contig")?;
                 let path = window_path(
@@ -261,9 +280,24 @@ impl Batch {
                 } else {
                     file
                 };
-                shard.windows.insert(relative, (path, task));
+                let input = windows
+                    .entry(relative.clone())
+                    .or_insert_with(|| WindowInput {
+                        path,
+                        static_workers: BTreeSet::new(),
+                    });
+                input.static_workers.insert(task % workers);
+                inputs.push(relative);
             }
-            names.push(name);
+            tasks.push(PileupTask {
+                contig: name,
+                range: job.range,
+                windows: inputs,
+            });
+        }
+        if let Some(ttl) = lease_ttl.filter(|_| alignment_batch.is_some() || manifest.version >= 2)
+        {
+            progress.leases = Some(LeaseQueue::new(workers, ttl, &progress.complete));
         }
         let identifier = batch_id(&root)?;
         if output.try_exists()? {
@@ -281,10 +315,11 @@ impl Batch {
             root,
             output,
             identifier,
-            alignment_batch: None,
+            alignment_batch,
             authorization: format!("Bearer {token}"),
             sample: manifest.sample,
-            names,
+            tasks,
+            windows,
             shared_files,
             shards,
             progress: Mutex::new(progress),
@@ -343,12 +378,7 @@ impl Batch {
             let finished = progress.published;
             if let Some(queue) = &mut progress.leases {
                 return queue.endpoint(request, worker, action, finished, |task| {
-                    self.shards[task % self.shards.len()]
-                        .windows
-                        .iter()
-                        .filter(|(_, (_, id))| *id == task)
-                        .map(|(name, _)| name.to_owned())
-                        .collect()
+                    self.tasks[task].windows.clone()
                 });
             }
             return Ok(text(404, "unknown pileup operation"));
@@ -360,28 +390,26 @@ impl Batch {
             if let Some(path) = self.shared_files.get(file) {
                 return download(path);
             }
+            let Some(input) = self.windows.get(file) else {
+                return Ok(text(404, "unknown window"));
+            };
             let progress = self.progress.lock().unwrap();
             if let Some(queue) = &progress.leases {
-                let Some((path, task)) =
-                    self.shards.iter().find_map(|shard| shard.windows.get(file))
-                else {
-                    return Ok(text(404, "unknown window"));
-                };
-                if !queue.allows(
+                let Some(task) = queue.active_task(
                     worker,
-                    *task,
                     header(request, "X-Kira-Solid-Lease"),
                     Instant::now(),
-                ) {
+                ) else {
                     return Ok(text(412, "SOLID lease expired or replaced"));
+                };
+                if !self.tasks[task].windows.iter().any(|name| name == file) {
+                    return Ok(text(404, "file is outside the assignment"));
                 }
-                drop(progress);
-                return download(path);
+            } else if !input.static_workers.contains(&worker) {
+                return Ok(text(404, "file is outside the assignment"));
             }
-            return match shard.windows.get(file) {
-                Some((path, _)) => download(path),
-                None => Ok(text(404, "file is outside the assignment")),
-            };
+            drop(progress);
+            return download(&input.path);
         }
         let Some(task) = route
             .strip_prefix("results/")
@@ -402,7 +430,7 @@ impl Batch {
                 }
                 true
             } else {
-                shard.tasks.binary_search(&task).is_ok()
+                shard.binary_search(&task).is_ok()
             }
         };
         if !allowed {
@@ -416,7 +444,7 @@ impl Batch {
         }
     }
 
-    fn assignment(&self, shard: &Shard) -> Result<ResponseBox> {
+    fn assignment(&self, shard: &[usize]) -> Result<ResponseBox> {
         let progress = self.progress.lock().unwrap();
         let mut files: Vec<_> = self.shared_files.keys().copied().collect();
         if progress.leases.is_some() {
@@ -428,19 +456,20 @@ impl Batch {
                 .with_header(content_type("application/json"))
                 .boxed());
         }
-        files.extend(
-            shard.windows.iter().filter_map(|(name, (_, task))| {
-                (!progress.complete[*task]).then_some(name.as_str())
-            }),
-        );
+        let windows: BTreeSet<_> = shard
+            .iter()
+            .copied()
+            .filter(|&task| !progress.complete[task])
+            .flat_map(|task| self.tasks[task].windows.iter().map(String::as_str))
+            .collect();
+        files.extend(windows);
         let assignment = Assignment {
             batch: &self.identifier,
             alignment_batch: self.alignment_batch.as_deref(),
             workers: self.shards.len(),
             files,
-            tasks: &shard.tasks,
+            tasks: shard,
             completed: shard
-                .tasks
                 .iter()
                 .copied()
                 .filter(|&task| progress.complete[task])
@@ -477,7 +506,8 @@ impl Batch {
         temporary.as_file_mut().rewind()?;
         let uploaded_header = match validate_result(
             temporary.as_file(),
-            self.names[task].as_deref(),
+            self.tasks[task].contig.as_deref(),
+            self.tasks[task].range,
             &self.sample,
         ) {
             Ok(header) => header,
@@ -568,7 +598,12 @@ fn batch_id(root: &Path) -> Result<String> {
     Ok(stored)
 }
 
-fn validate_result(file: &File, contig: Option<&[u8]>, sample: &str) -> Result<Vec<u8>> {
+fn validate_result(
+    file: &File,
+    contig: Option<&[u8]>,
+    range: Option<(u64, u64)>,
+    sample: &str,
+) -> Result<Vec<u8>> {
     let mut reader = BufReader::new(file);
     let header = vcf_header::<true>(&mut reader)?;
     ensure!(
@@ -583,7 +618,7 @@ fn validate_result(file: &File, contig: Option<&[u8]>, sample: &str) -> Result<V
         sample_column == Some(sample.as_bytes()),
         "result sample does not match the batch"
     );
-    copy_vcf_records::<true>(&mut reader, &mut io::sink(), contig)?;
+    copy_vcf_records::<true>(&mut reader, &mut io::sink(), contig, range)?;
     Ok(header)
 }
 
@@ -706,6 +741,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
         fs::create_dir(root.join(RESULTS_NAME)).unwrap();
+        let mut windows = BTreeMap::new();
+        for (name, workers) in [
+            ("w_0_0.bam", vec![0]),
+            ("w_0_1.bam", vec![0, 1]),
+            ("w_0_2.bam", vec![1]),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, name).unwrap();
+            windows.insert(
+                name.to_string(),
+                WindowInput {
+                    path,
+                    static_workers: workers.into_iter().collect(),
+                },
+            );
+        }
         let batch = Batch {
             root: root.clone(),
             output: root.join("merged.vcf"),
@@ -713,18 +764,21 @@ mod tests {
             alignment_batch: None,
             authorization: "Bearer test-token".into(),
             sample: "sample".into(),
-            names: vec![Some(b"chr1".to_vec()), Some(b"chr2".to_vec())],
-            shared_files: BTreeMap::new(),
-            shards: vec![
-                Shard {
-                    tasks: vec![0],
-                    windows: BTreeMap::new(),
+            tasks: vec![
+                PileupTask {
+                    contig: Some(b"chr1".to_vec()),
+                    range: Some((1, 2)),
+                    windows: vec!["w_0_0.bam".into(), "w_0_1.bam".into()],
                 },
-                Shard {
-                    tasks: vec![1],
-                    windows: BTreeMap::new(),
+                PileupTask {
+                    contig: Some(b"chr1".to_vec()),
+                    range: Some((3, 4)),
+                    windows: vec!["w_0_1.bam".into(), "w_0_2.bam".into()],
                 },
             ],
+            shared_files: BTreeMap::new(),
+            windows,
+            shards: vec![vec![0], vec![1]],
             progress: Mutex::new(Progress {
                 leases: None,
                 complete: vec![false, false],
@@ -755,6 +809,8 @@ mod tests {
         );
         let put = |body| status(authorized(Method::Put, URL, &batch.identifier).with_body(body));
         assert_eq!(put(WRONG_CONTIG), 422);
+        const OUTSIDE: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nchr1\t3\t.\tA\tC\t20\tPASS\t.\tGT\t0/1\n";
+        assert_eq!(put(OUTSIDE), 422);
         assert!(!result_path(&root, 0).exists());
         assert_eq!(put(VCF), 204);
         assert_eq!(put(VCF), 204);
@@ -768,5 +824,37 @@ mod tests {
         let body: serde_json::Value = serde_json::from_reader(assignment.into_reader()).unwrap();
         assert_eq!(body["tasks"], serde_json::json!([0]));
         assert_eq!(body["completed"], serde_json::json!([0]));
+        {
+            let mut progress = batch.progress.lock().unwrap();
+            progress.leases = Some(LeaseQueue::new(
+                2,
+                Duration::from_secs(60),
+                &progress.complete,
+            ));
+        }
+        let claim = authorized(
+            Method::Post,
+            "/v1/workers/0/pileup/claim",
+            &batch.identifier,
+        )
+        .with_header(Header::from_bytes("X-Kira-Solid-Client", "survivor").unwrap());
+        let claim: serde_json::Value =
+            serde_json::from_reader(batch.route(&mut claim.into()).unwrap().into_reader()).unwrap();
+        assert_eq!(claim["task"], 1);
+        assert_eq!(
+            claim["files"],
+            serde_json::json!(["w_0_1.bam", "w_0_2.bam"])
+        );
+        let lease =
+            Header::from_bytes("X-Kira-Solid-Lease", claim["lease"].as_str().unwrap()).unwrap();
+        for (window, expected) in [("w_0_0.bam", 404), ("w_0_1.bam", 200), ("w_0_2.bam", 200)] {
+            let path = format!("/v1/workers/0/files/{window}");
+            assert_eq!(
+                status(
+                    authorized(Method::Get, &path, &batch.identifier).with_header(lease.clone())
+                ),
+                expected
+            );
+        }
     }
 }

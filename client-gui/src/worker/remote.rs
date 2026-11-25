@@ -269,7 +269,7 @@ impl Remote {
         let access = Access::new(&agent, &worker, &assignment.batch, None, stop);
         log(
             events,
-            format!("Server assigned contig jobs {:?}", assignment.tasks),
+            format!("Server assigned pileup jobs {:?}", assignment.tasks),
         );
         fs::create_dir(workspace.path().join("results")).map_err(|error| error.to_string())?;
         for (index, name) in assignment.files.iter().enumerate() {
@@ -329,7 +329,7 @@ impl Remote {
                 &format!("results/{task}"),
                 &result_path(workspace.path(), *task),
             )?;
-            log(events, format!("Server accepted contig job {task}"));
+            log(events, format!("Server accepted pileup job {task}"));
         }
         Ok(Outcome::Completed)
     }
@@ -588,7 +588,7 @@ impl Remote {
             match scheduler.claim(access.stop)? {
                 Claim::Finished => return Ok(Outcome::Completed),
                 Claim::Wait => {
-                    phase(events, "Waiting for remaining contig jobs".into());
+                    phase(events, "Waiting for remaining pileup jobs".into());
                     pause(access.stop, 10).map_err(|error| error.to_string())?;
                 }
                 Claim::Active(task) => {
@@ -608,7 +608,7 @@ impl Remote {
                                 .len()
                                 != task.files.len()
                         {
-                            return Err("Invalid genomic window files in contig claim.".into());
+                            return Err("Invalid genomic window files in pileup claim.".into());
                         }
                         let result_path = result_path(&config.jobs, task.id);
                         let windows = task.files.iter().map(|name| config.jobs.join(name));
@@ -620,7 +620,7 @@ impl Remote {
                             if super::run_selected(config, events, task_access.stop, Some(task.id))?
                                 != Outcome::Completed
                             {
-                                return Err("Contig job interrupted".into());
+                                return Err("Pileup job interrupted".into());
                             }
                             phase(events, format!("Uploading result for job {}", task.id));
                             self.upload(
@@ -628,7 +628,7 @@ impl Remote {
                                 &format!("results/{}", task.id),
                                 &result_path,
                             )?;
-                            log(events, format!("Server accepted contig job {}", task.id));
+                            log(events, format!("Server accepted pileup job {}", task.id));
                             Ok(())
                         })();
                         cleanup(windows.chain([result_path]), result)

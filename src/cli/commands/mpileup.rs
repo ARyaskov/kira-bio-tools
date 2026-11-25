@@ -1006,6 +1006,7 @@ pub(super) enum WindowOutput<'a> {
     },
     Batches {
         reads: &'a mut dyn Iterator<Item = Result<Vec<LiveRead>>>,
+        region: Option<&'a RegionSet>,
         write_header: bool,
     },
 }
@@ -1122,8 +1123,9 @@ pub(super) fn run_mpileup_from_bams_with_reference<W: Write>(
         }) => (Some(region), write_header, None),
         Some(WindowOutput::Batches {
             reads,
+            region,
             write_header,
-        }) => (None, write_header, Some(reads)),
+        }) => (region, write_header, Some(reads)),
         None => (None, true, None),
     };
     let mut batch_source = batches.map(|reads| {

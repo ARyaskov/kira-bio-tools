@@ -494,6 +494,7 @@ fn run_windowed(
         sample,
         &windows,
         mean_read_len,
+        None,
         &mut out,
     )?;
     out.flush().context("flush VCF")?;
@@ -506,12 +507,19 @@ fn run_windowed(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PileupRange {
+    pub(super) emit: (u64, u64),
+    pub(super) starts: (u64, u64),
+}
+
 pub(super) fn run_exported_contig<W: Write>(
     args: &SolidArgs,
     header: &sam::Header,
     sample: &str,
     windows: &[SpilledWindow],
     mean_read_len: Option<usize>,
+    range: Option<PileupRange>,
     out: &mut W,
 ) -> Result<()> {
     let mp_args = build_mpileup_args(args)?;
@@ -523,6 +531,7 @@ pub(super) fn run_exported_contig<W: Write>(
         sample,
         windows,
         mean_read_len,
+        range,
         out,
     )
 }
@@ -534,6 +543,7 @@ fn write_windowed_vcf<W: Write>(
     sample: &str,
     windows: &[SpilledWindow],
     mean_read_len: Option<usize>,
+    range: Option<PileupRange>,
     out: &mut W,
 ) -> Result<()> {
     if let Some(cfg) = call_cfg {
@@ -545,11 +555,21 @@ fn write_windowed_vcf<W: Write>(
             sample,
             windows,
             mean_read_len,
+            range,
             &mut sink,
         )?;
         sink.finish().context("call stage")?;
     } else {
-        run_windowed_pileup(args, mp_args, header, sample, windows, mean_read_len, out)?;
+        run_windowed_pileup(
+            args,
+            mp_args,
+            header,
+            sample,
+            windows,
+            mean_read_len,
+            range,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -589,6 +609,7 @@ fn run_windowed_pileup<W: Write>(
     sample: &str,
     windows: &[SpilledWindow],
     mean_read_len: Option<usize>,
+    range: Option<PileupRange>,
     out: &mut W,
 ) -> Result<()> {
     let ref_names: Vec<String> = header
@@ -627,12 +648,23 @@ fn run_windowed_pileup<W: Write>(
                 .get(ref_id)
                 .with_context(|| format!("unknown reference sequence ID {ref_id}"))?;
             fasta.evict_except(name);
+            let region = range
+                .map(|r| {
+                    let mut set = RegionSet::default();
+                    set.add(name, u32::try_from(r.emit.0)?, u32::try_from(r.emit.1)?);
+                    Ok::<_, anyhow::Error>(set)
+                })
+                .transpose()?;
             let mut reads = contig_windows.iter().map(|window| {
                 if report_progress {
                     eprintln!("[KIRA_SOLID_PROGRESS] {loaded_windows} {}", windows.len());
                 }
                 let load_start = report_timing.then(std::time::Instant::now);
-                let (window_header, mut records) = window.load().context("load window")?;
+                let starts = range
+                    .filter(|_| mean_read_len.is_some() || !nm_weight_enabled(args))
+                    .map(|r| r.starts);
+                let (window_header, mut records) =
+                    window.load_starts(starts).context("load window")?;
                 if let Some(start) = load_start {
                     eprintln!(
                         "[KIRA_SOLID] Window BAM load: {:.3}s",
@@ -662,6 +694,7 @@ fn run_windowed_pileup<W: Write>(
                 mean_read_len,
                 Some(WindowOutput::Batches {
                     reads: &mut reads,
+                    region: region.as_ref(),
                     write_header: i == 0,
                 }),
                 out,

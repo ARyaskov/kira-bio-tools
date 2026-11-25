@@ -64,6 +64,19 @@ impl LeaseQueue {
         }
     }
 
+    pub(super) fn active_task(
+        &self,
+        worker: usize,
+        token: Option<&str>,
+        now: Instant,
+    ) -> Option<usize> {
+        let token = token?;
+        self.workers[worker]
+            .as_ref()
+            .filter(|lease| lease.token == token && now < lease.until)
+            .map(|lease| lease.task)
+    }
+
     pub(super) fn allows(
         &self,
         worker: usize,
@@ -76,9 +89,7 @@ impl LeaseQueue {
             .get(task)
             .and_then(Option::as_ref)
             .is_some_and(|(owner, key)| *owner == worker && key == token)
-            || self.workers[worker].as_ref().is_some_and(|lease| {
-                lease.task == task && lease.token == token && now < lease.until
-            })
+            || self.active_task(worker, Some(token), now) == Some(task)
     }
 
     pub(super) fn finish(&mut self, worker: usize, task: usize) {

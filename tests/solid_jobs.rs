@@ -182,12 +182,24 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
 
     let result = worker(&jobs_dir, &fixture.reference, "0");
     let stderr = String::from_utf8_lossy(&result.stderr);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(jobs_dir.join("manifest.json")).unwrap()).unwrap();
+    let tasks = manifest["jobs"].as_array().unwrap();
+    assert_eq!(tasks.len(), 4);
+    let expected_progress: Vec<_> = tasks
+        .iter()
+        .step_by(2)
+        .flat_map(|task| {
+            let count = task["windows"].as_array().unwrap().len();
+            (0..=count).map(move |done| format!("{done} {count}"))
+        })
+        .collect();
     assert_eq!(
         stderr
             .lines()
             .filter_map(|line| line.strip_prefix("[KIRA_SOLID_PROGRESS] "))
             .collect::<Vec<_>>(),
-        ["0 2", "1 2", "2 2"],
+        expected_progress,
         "{stderr}"
     );
     require_success(result);
@@ -201,7 +213,7 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     fs::copy(&fixture.reference, &other_reference).unwrap();
     require_success(worker(&jobs_dir, &other_reference, "1"));
     let worker_one = fs::read_to_string(jobs_dir.join("results/00000001.vcf")).unwrap();
-    assert!(worker_one.lines().any(|line| line.starts_with("chrA\t")));
+    assert!(worker_one.lines().any(|line| line.starts_with("chrZ\t")));
     fs::write(dir.join("worker-1-ref.fa.fai"), b"").unwrap();
     let wrong_index = worker(&jobs_dir, &other_reference, "1");
     assert!(!wrong_index.status.success());
@@ -218,4 +230,35 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     ));
     require_success(collect(&jobs_dir, &merged));
     assert_eq!(fs::read(merged).unwrap(), baseline.as_bytes());
+
+    let legacy = dir.join("legacy");
+    fs::create_dir_all(legacy.join("results")).unwrap();
+    fs::copy(jobs_dir.join("header.sam"), legacy.join("header.sam")).unwrap();
+    let mut contigs = Vec::new();
+    for (ref_id, pair) in tasks.chunks_exact(2).enumerate() {
+        let mut windows = std::collections::BTreeMap::new();
+        for job in pair {
+            for window in job["windows"].as_array().unwrap() {
+                let index = window["index"].as_u64().unwrap();
+                windows.insert(index, window.clone());
+            }
+        }
+        for index in windows.keys() {
+            let bam = format!("w_{ref_id}_{index}.bam");
+            fs::copy(jobs_dir.join(&bam), legacy.join(&bam)).unwrap();
+        }
+        contigs.push(serde_json::json!({"ref_id": ref_id, "windows": windows.into_values().collect::<Vec<_>>()}));
+    }
+    manifest["version"] = 1.into();
+    manifest["jobs"] = contigs.into();
+    fs::write(
+        legacy.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    require_success(worker(&legacy, &fixture.reference, "0"));
+    require_success(worker(&legacy, &fixture.reference, "1"));
+    let legacy_vcf = dir.join("legacy.vcf");
+    require_success(collect(&legacy, &legacy_vcf));
+    assert_eq!(fs::read(legacy_vcf).unwrap(), baseline.as_bytes());
 }

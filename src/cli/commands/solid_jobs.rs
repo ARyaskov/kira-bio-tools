@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use crate::cli::args::SolidArgs;
 use crate::threads;
 
-use super::solid::run_exported_contig;
+use super::solid::{PileupRange, run_exported_contig};
 use super::solid_windows::SpilledWindow;
 
 #[path = "solid_alignment_jobs.rs"]
@@ -27,7 +27,7 @@ const MANIFEST_NAME: &str = "manifest.json";
 const HEADER_NAME: &str = "header.sam";
 const PLOIDY_NAME: &str = "ploidy.txt";
 const RESULTS_NAME: &str = "results";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Args)]
 pub struct SolidJobsArgs {
@@ -67,7 +67,7 @@ enum SolidJobsCommand {
         #[arg(long)]
         jobs: PathBuf,
     },
-    #[command(about = "Run one worker's assigned contig jobs")]
+    #[command(about = "Run one worker's assigned coordinate jobs")]
     Run {
         #[arg(long)]
         jobs: PathBuf,
@@ -80,7 +80,7 @@ enum SolidJobsCommand {
         #[arg(long, conflicts_with_all = ["worker_index", "workers"])]
         job: Option<usize>,
     },
-    #[command(about = "Collect all completed contig jobs into one VCF")]
+    #[command(about = "Collect all completed coordinate jobs into one VCF")]
     Collect {
         #[arg(long)]
         jobs: PathBuf,
@@ -101,14 +101,14 @@ enum SolidJobsCommand {
         token: String,
         #[arg(
             long,
-            help = "Use fixed slots for read shards and contigs of a prepared alignment batch"
+            help = "Use fixed worker slots for alignment shards and pileup ranges"
         )]
         static_alignment: bool,
         #[arg(
             long,
             default_value_t = 60,
             value_parser = clap::value_parser!(u64).range(3..=86400),
-            help = "Reassign a read shard or contig after this many seconds without renewal"
+            help = "Reassign an alignment shard or pileup range after this many seconds without renewal"
         )]
         alignment_lease_seconds: u64,
     },
@@ -141,10 +141,14 @@ struct Manifest {
 #[derive(Debug, Serialize, Deserialize)]
 struct ContigJob {
     ref_id: Option<usize>,
+    #[serde(default)]
+    range: Option<(u64, u64)>,
+    #[serde(default)]
+    read_starts: Option<(u64, u64)>,
     windows: Vec<WindowFile>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WindowFile {
     index: u32,
     records: u64,
@@ -238,6 +242,7 @@ pub(super) fn export_jobs(
             .context("copy solid ploidy file into exported jobs")?;
     }
 
+    let header = super::solid::parse_header(sam_header_bytes)?;
     let mut jobs = Vec::new();
     for group in windows.chunk_by(|a, b| a.id.0 == b.id.0) {
         let ref_id = group[0].id.0;
@@ -254,14 +259,21 @@ pub(super) fn export_jobs(
                 records: window.records,
             });
         }
-        jobs.push(ContigJob {
-            ref_id: Some(ref_id),
-            windows: files,
-        });
+        let length = usize::from(
+            header
+                .reference_sequences()
+                .get_index(ref_id)
+                .context("unknown reference in exported windows")?
+                .1
+                .length(),
+        ) as u64;
+        jobs.extend(coordinate_jobs(group, &files, length)?);
     }
     if jobs.is_empty() {
         jobs.push(ContigJob {
             ref_id: None,
+            range: None,
+            read_starts: None,
             windows: Vec::new(),
         });
     }
@@ -281,6 +293,50 @@ pub(super) fn export_jobs(
     let mut writer = BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, &manifest).context("write solid job manifest")?;
     writer.flush().context("flush solid job manifest")
+}
+
+fn coordinate_jobs(
+    group: &[SpilledWindow],
+    files: &[WindowFile],
+    length: u64,
+) -> Result<Vec<ContigJob>> {
+    let ref_id = Some(group[0].id.0);
+    let width = group[0].window_len() as u64;
+    let mut jobs = Vec::with_capacity(group.len());
+    let mut restart = 1;
+    let mut furthest_end = 0u64;
+    for (index, window) in group.iter().enumerate() {
+        let lo = if index == 0 {
+            1
+        } else {
+            u64::from(window.id.1) * width + 1
+        };
+        let hi = group
+            .get(index + 1)
+            .map_or(length, |next| u64::from(next.id.1) * width);
+        if lo > furthest_end + 1 {
+            restart = lo;
+        }
+        let left = restart;
+        if index + 1 < group.len() {
+            for (start, end) in window.sorted_spans()? {
+                if u64::from(start) > furthest_end + 1 {
+                    restart = u64::from(start);
+                }
+                furthest_end = furthest_end.max(u64::from(end));
+            }
+        }
+        let right = hi.max(furthest_end).min(length);
+        let first = files.partition_point(|w| (u64::from(w.index) + 1) * width < left);
+        let last = files.partition_point(|w| u64::from(w.index) * width < right);
+        jobs.push(ContigJob {
+            ref_id,
+            range: Some((lo, hi)),
+            read_starts: Some((left, right)),
+            windows: files[first..last].to_vec(),
+        });
+    }
+    Ok(jobs)
 }
 
 fn fingerprint(path: &Path) -> Result<String> {
@@ -320,7 +376,7 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
     let manifest: Manifest = serde_json::from_reader(BufReader::new(manifest_file))
         .context("read solid job manifest")?;
     ensure!(
-        manifest.version == FORMAT_VERSION,
+        matches!(manifest.version, 1 | FORMAT_VERSION),
         "unsupported solid job format version {}",
         manifest.version
     );
@@ -337,7 +393,7 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
         .read_header()
         .context("parse exported SAM header")?;
     let width = u64::from(manifest.settings.window_mb.saturating_mul(1_000_000));
-    let mut previous_ref = None;
+    let mut previous = None;
     for job in &manifest.jobs {
         if let Some(ref_id) = job.ref_id {
             let (_, reference) = header
@@ -345,10 +401,37 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
                 .get_index(ref_id)
                 .with_context(|| format!("unknown contig ID {ref_id}"))?;
             let length = usize::from(reference.length()) as u64;
-            ensure!(
-                previous_ref.is_none_or(|previous| previous < ref_id),
-                "solid jobs must follow reference order"
-            );
+            let (lo, hi) = match (manifest.version, job.range, job.read_starts) {
+                (1, None, None) => (1, length),
+                (FORMAT_VERSION, Some((lo, hi)), Some((left, right))) => {
+                    ensure!(
+                        0 < left && left <= lo && lo <= hi && hi <= right && right <= length,
+                        "invalid solid job coordinate range"
+                    );
+                    ensure!(
+                        (lo - 1).is_multiple_of(width)
+                            && (hi == length || hi.is_multiple_of(width)),
+                        "solid job range splits an input window"
+                    );
+                    (lo, hi)
+                }
+                _ => bail!(
+                    "invalid coordinate bounds for solid job format {}",
+                    manifest.version
+                ),
+            };
+            let expected_lo = match previous {
+                Some((id, end, _)) if id == ref_id => end + 1,
+                Some((id, end, len)) => {
+                    ensure!(
+                        id < ref_id && end == len,
+                        "solid jobs must cover contigs in reference order"
+                    );
+                    1
+                }
+                None => 1,
+            };
+            ensure!(lo == expected_lo, "non-contiguous solid job ranges");
             ensure!(!job.windows.is_empty(), "solid contig job has no windows");
             ensure!(
                 job.windows
@@ -362,15 +445,59 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
                     .all(|window| window.records > 0 && u64::from(window.index) * width < length),
                 "invalid BAM window for solid contig ID {ref_id}"
             );
-            previous_ref = Some(ref_id);
+            previous = Some((ref_id, hi, length));
         } else {
             ensure!(
-                manifest.jobs.len() == 1 && job.windows.is_empty(),
+                manifest.jobs.len() == 1
+                    && job.windows.is_empty()
+                    && job.range.is_none()
+                    && job.read_starts.is_none(),
                 "invalid empty solid job"
             );
         }
     }
+    ensure!(
+        previous.is_none_or(|(_, end, len)| end == len),
+        "incomplete solid job ranges"
+    );
+    if manifest.version == FORMAT_VERSION {
+        for contig in manifest.jobs.chunk_by(|a, b| a.ref_id == b.ref_id) {
+            if contig[0].ref_id.is_some() {
+                validate_context_windows(contig, width)?;
+            }
+        }
+    }
     Ok((manifest, header))
+}
+
+fn validate_context_windows(jobs: &[ContigJob], width: u64) -> Result<()> {
+    let mut owners = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let (lo, hi) = job.range.context("missing solid job range")?;
+        let mut owned = job
+            .windows
+            .iter()
+            .filter(|w| (lo..=hi).contains(&(u64::from(w.index) * width + 1)));
+        let owner = owned.next().context("missing owned solid BAM window")?;
+        ensure!(
+            owned.next().is_none(),
+            "multiple owned BAM windows in solid job"
+        );
+        owners.push(owner);
+    }
+    for job in jobs {
+        let (left, right) = job.read_starts.context("missing solid job read context")?;
+        let first = owners.partition_point(|w| (u64::from(w.index) + 1) * width < left);
+        let expected = owners[first..]
+            .iter()
+            .copied()
+            .take_while(|w| u64::from(w.index) * width < right);
+        ensure!(
+            expected.eq(&job.windows),
+            "solid job input windows differ from the declared read context"
+        );
+    }
+    Ok(())
 }
 
 fn run_worker(
@@ -438,6 +565,9 @@ fn run_worker(
                 &manifest.sample,
                 &windows,
                 manifest.mean_read_len,
+                job.range
+                    .zip(job.read_starts)
+                    .map(|(emit, starts)| PileupRange { emit, starts }),
                 &mut writer,
             )
             .with_context(|| format!("run solid job {task}"))?;
@@ -522,7 +652,7 @@ fn write_collected(root: &Path, writer: &mut impl Write) -> Result<()> {
                 "header of solid job {task} differs from job 0"
             );
         }
-        copy_vcf_records::<false>(&mut reader, writer, name)
+        copy_vcf_records::<false>(&mut reader, writer, name, job.range)
             .with_context(|| format!("collect solid job {task}"))?;
     }
     Ok(())
@@ -555,6 +685,7 @@ fn copy_vcf_records<const BOUNDED: bool>(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     name: Option<&[u8]>,
+    range: Option<(u64, u64)>,
 ) -> Result<()> {
     let mut line = Vec::new();
     let mut previous_pos = 0;
@@ -569,6 +700,10 @@ fn copy_vcf_records<const BOUNDED: bool>(
             .parse()
             .context("invalid VCF POS")?;
         let rest = columns.next().context("missing VCF columns")?;
+        ensure!(
+            range.is_none_or(|(lo, hi)| (lo..=hi).contains(&pos)),
+            "VCF record lies outside its assigned range"
+        );
         ensure!(
             memchr::memchr_iter(b'\t', rest).count() == 7 && pos > 0 && pos >= previous_pos,
             "invalid or unsorted VCF record"
@@ -595,4 +730,33 @@ fn read_vcf_line<const BOUNDED: bool>(
         "solid VCF line exceeds the size limit"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn job(lo: u64, hi: u64, windows: &[u32]) -> ContigJob {
+        ContigJob {
+            ref_id: Some(0),
+            range: Some((lo, hi)),
+            read_starts: Some((1, 200)),
+            windows: windows
+                .iter()
+                .map(|&index| WindowFile { index, records: 5 })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn context_must_contain_every_required_window_with_its_original_count() {
+        let mut jobs = [job(1, 100, &[0, 1]), job(101, 200, &[0, 1])];
+        validate_context_windows(&jobs, 100).unwrap();
+        jobs[1].windows[0].records = 4;
+        assert!(validate_context_windows(&jobs, 100).is_err());
+        jobs[1].windows.remove(0);
+        assert!(validate_context_windows(&jobs, 100).is_err());
+        jobs[1] = job(101, 200, &[0]);
+        assert!(validate_context_windows(&jobs, 100).is_err());
+    }
 }

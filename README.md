@@ -63,12 +63,14 @@ alignment thread budget. Keep the job directory until the final VCF is complete.
 
 Each connected client keeps its alignment index and calibrated aligner in one
 process until the calling stage starts. An idle client claims the next available
-read shard or whole contig. While it works, it renews its lease. After a
+read shard or coordinate range. Two clients can call variants on the same
+chromosome. While a client works, it renews its lease. After a
 disconnect the server can reassign the task once the lease expires (60 seconds
 by default, adjustable with `solid-jobs serve --alignment-lease-seconds`).
-Use a different worker index on each participating client. To serve older
-clients with fixed round-robin assignments, add `--static-alignment` to
-`solid-jobs serve`. Shared-directory one-shot jobs remain available.
+Use a different worker index on each participating client. For fixed
+round-robin assignments, add `--static-alignment` to `solid-jobs serve`.
+New range manifests require a range-capable CLI and client even with fixed
+assignments. Previously exported version 1 manifests retain whole-contig jobs.
 
 To serve a centrally aligned batch, create the job directory with
 `solid --export-jobs jobs` as described under `solid-jobs` below.
@@ -81,7 +83,7 @@ kira-bt solid-jobs serve --jobs jobs --output combined.vcf --listen 127.0.0.1:90
 In **Settings**, set the server URL, token, worker index, reference FASTA and
 `kira-bt` executable. Use indices `0` and `1` for two clients. Each client needs
 the same reference and `.fai` as the export, if the index was present. Click
-**Start Processing** to process assigned read pairs and contigs.
+**Start Processing** to process assigned read pairs and coordinate ranges.
 The server writes `combined.vcf` when all results arrive. Accepted results stay
 in the job directory and are reused when a client restarts. The token is kept
 in the GUI session and can also be supplied through `KIRA_SOLID_SERVER_TOKEN`.
@@ -228,8 +230,10 @@ Commands: `query`, `cnv`.
 - `solid-jobs`
 
   Shared-directory execution for the capped, windowed `solid` pileup and caller.
-  The coordinator aligns and exports the work once. Each worker processes complete
-  contigs in windows so the depth limit carries across window boundaries. Use the
+  The coordinator aligns and exports the work once. Each range job emits only
+  positions it owns and reads neighboring BAM windows when needed to reproduce
+  depth selection and base alignment qualities at the boundary. On continuously
+  covered stretches, jobs may reread earlier windows to recover that state. Use the
   same `kira-bt` build, reference FASTA and, when present, its `.fai` on each worker.
 
   ```bash
@@ -242,7 +246,8 @@ Commands: `query`, `cnv`.
 
   Workers may be restarted with the same job directory. Keep the exported BAMs and
   manifest available until collection. The manifest is published when export is
-  complete, and collection requires every contig result.
+  complete, and collection requires every range result. Collection follows
+  reference and position order regardless of the order in which workers finish.
   Use `solid-jobs run --jobs shared/jobs --reference ref.fa --job 0` to run an
   individual job by its zero-based index in the manifest.
 

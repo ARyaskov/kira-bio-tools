@@ -158,13 +158,14 @@ impl AlignmentBatch {
         if !jobs.join("manifest.json").try_exists()? {
             super::super::alignment::collect_windows(&self.root, &jobs)?;
         }
-        let mut batch = Batch::open(jobs, self.output.clone(), self.workers, self.token.clone())?;
-        if let Some(ttl) = self.lease_ttl {
-            let progress = batch.progress.get_mut().unwrap();
-            progress.leases = Some(LeaseQueue::new(self.workers, ttl, &progress.complete));
-        }
-        batch.alignment_batch = Some(self.identifier.clone());
-        Ok(batch)
+        Batch::open(
+            jobs,
+            self.output.clone(),
+            self.workers,
+            self.token.clone(),
+            self.lease_ttl,
+            Some(self.identifier.clone()),
+        )
     }
 
     pub(super) fn route(&self, request: &mut Request) -> Result<ResponseBox> {

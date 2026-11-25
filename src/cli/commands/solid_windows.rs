@@ -429,15 +429,59 @@ impl SpilledWindow {
 
     /// Read this window's records back.
     pub fn load(&self) -> Result<(Header, Vec<RecordBuf>)> {
+        self.load_starts(None)
+    }
+
+    pub(super) fn sorted_spans(&self) -> Result<Vec<(u32, u32)>> {
+        use noodles_sam::alignment::Record as _;
+        let mut reader = bam::io::Reader::new(File::open(&self.path)?);
+        reader.read_header()?;
+        let mut record = bam::Record::default();
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(usize::try_from(self.records)?)?;
+        while reader.read_record(&mut record)? > 0 {
+            let start = record
+                .alignment_start()
+                .transpose()?
+                .context("missing window record start")?;
+            let end = record
+                .alignment_end()
+                .transpose()?
+                .context("missing window record end")?;
+            spans.push((
+                u32::try_from(usize::from(start))?,
+                u32::try_from(usize::from(end))?,
+            ));
+        }
+        anyhow::ensure!(
+            spans.len() as u64 == self.records,
+            "wrong record count in {}",
+            self.path.display()
+        );
+        spans.sort_unstable();
+        Ok(spans)
+    }
+
+    pub(super) fn load_starts(
+        &self,
+        starts: Option<(u64, u64)>,
+    ) -> Result<(Header, Vec<RecordBuf>)> {
         let file = File::open(&self.path)
             .with_context(|| format!("open window spill {}", self.path.display()))?;
         let mut reader = bam::io::Reader::new(file);
         let header = reader.read_header().context("read spill header")?;
         let mut out = Vec::new();
-        out.try_reserve_exact(usize::try_from(self.records)?)
-            .context("reserve spill records")?;
+        let first = u64::from(self.id.1) * u64::from(self.window_len) + 1;
+        let full = starts
+            .is_none_or(|(lo, hi)| lo <= first && hi >= first + u64::from(self.window_len) - 1);
+        if full {
+            out.try_reserve_exact(usize::try_from(self.records)?)
+                .context("reserve spill records")?;
+        }
+        let mut count = 0u64;
         for rec in reader.record_bufs(&header) {
             let rec = rec.context("read spill record")?;
+            count += 1;
             if !self.remove_after_read {
                 let start_window = rec
                     .alignment_start()
@@ -449,10 +493,17 @@ impl SpilledWindow {
                     self.id
                 );
             }
-            out.push(rec);
+            if full
+                || starts.is_some_and(|(lo, hi)| {
+                    rec.alignment_start()
+                        .is_some_and(|p| (lo..=hi).contains(&(usize::from(p) as u64)))
+                })
+            {
+                out.push(rec);
+            }
         }
         anyhow::ensure!(
-            out.len() as u64 == self.records,
+            count == self.records,
             "wrong record count in spill {}",
             self.path.display()
         );

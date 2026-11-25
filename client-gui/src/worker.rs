@@ -63,11 +63,12 @@ pub enum Outcome {
 struct Manifest {
     version: u32,
     sample: String,
-    jobs: Vec<ContigJob>,
+    jobs: Vec<PileupJob>,
 }
 
 #[derive(Deserialize)]
-struct ContigJob {
+struct PileupJob {
+    range: Option<(u64, u64)>,
     ref_id: Option<usize>,
     windows: Vec<serde::de::IgnoredAny>,
 }
@@ -111,7 +112,7 @@ impl Progress {
             completed: self.completed,
             total: self.jobs.len(),
             fraction,
-            unit: "contig jobs",
+            unit: "pileup jobs",
         }
     }
 
@@ -237,14 +238,14 @@ fn jobs_for(config: &Config, task: Option<usize>) -> Result<(String, Vec<Job>), 
         File::open(&path).map_err(|error| format!("Could not open {}: {error}", path.display()))?;
     let manifest: Manifest = serde_json::from_reader(BufReader::new(file))
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    if manifest.version != 1 {
+    if !matches!(manifest.version, 1 | 2) {
         return Err(format!("Unsupported SOLID job format {}", manifest.version));
     }
     if manifest.jobs.is_empty() {
-        return Err("The job manifest has no contig jobs".into());
+        return Err("The job manifest has no pileup jobs".into());
     }
     if task.is_some_and(|task| task >= manifest.jobs.len()) {
-        return Err("The server assigned an unknown contig job".into());
+        return Err("The server assigned an unknown pileup job".into());
     }
     let contigs = File::open(config.jobs.join("header.sam"))
         .map(BufReader::new)
@@ -260,13 +261,16 @@ fn jobs_for(config: &Config, task: Option<usize>) -> Result<(String, Vec<Job>), 
             })
         })
         .map(|(id, job)| {
-            let label = match job.ref_id {
+            let mut label = match job.ref_id {
                 Some(reference) => contigs
                     .get(reference)
                     .cloned()
                     .unwrap_or_else(|| format!("contig {reference}")),
                 None => "header-only job".into(),
             };
+            if let Some((start, end)) = job.range {
+                label = format!("{label}:{start}-{end}");
+            }
             Job {
                 id,
                 label,
@@ -445,7 +449,7 @@ fn run_selected(
             genome,
             sample,
             total: progress.jobs.len(),
-            unit: "contig jobs",
+            unit: "pileup jobs",
         })
         .is_err()
         || stop.load(Ordering::Relaxed)
@@ -675,6 +679,19 @@ mod tests {
         let mut invalid = config(dir.path());
         invalid.workers = 1;
         assert!(assigned_jobs(&invalid).is_err());
+    }
+
+    #[test]
+    fn coordinate_jobs_display_their_inclusive_range() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("manifest.json"), br#"{"version":2,"sample":"HG002","jobs":[{"ref_id":0,"range":[1000001,2000000],"windows":[{}]}]}"#).unwrap();
+        fs::write(
+            dir.path().join("header.sam"),
+            "@SQ\tSN:chr20\tLN:64000000\n",
+        )
+        .unwrap();
+        let (_, jobs) = jobs_for(&config(dir.path()), Some(0)).unwrap();
+        assert_eq!(jobs[0].label, "chr20:1000001-2000000");
     }
 
     #[test]
