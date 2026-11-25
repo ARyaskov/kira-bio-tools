@@ -6,6 +6,8 @@ use tiny_http::{Method, Request, Response, ResponseBox, StatusCode};
 
 use super::{content_type, header, text};
 
+const PILEUP_AFFINITY_GRACE: Duration = Duration::from_secs(5);
+
 struct Lease {
     task: usize,
     client: String,
@@ -13,11 +15,101 @@ struct Lease {
     until: Instant,
 }
 
+struct CachedJob {
+    task: usize,
+    client: String,
+    until: Instant,
+}
+
+struct PileupAffinity {
+    windows: Vec<Vec<(usize, u64)>>,
+    cached: Vec<Option<CachedJob>>,
+    defer_until: Vec<Option<Instant>>,
+}
+
+impl PileupAffinity {
+    fn select(
+        &mut self,
+        pending: &VecDeque<usize>,
+        workers: &[Option<Lease>],
+        worker: usize,
+        client: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<usize> {
+        let cached = &mut self.cached[worker];
+        let previous_task = match cached.as_mut() {
+            Some(previous) if previous.client == client => {
+                previous.until = now + ttl;
+                Some(previous.task)
+            }
+            _ => {
+                *cached = None;
+                None
+            }
+        };
+        if pending.is_empty() {
+            return None;
+        }
+        let peer_tasks: Vec<_> = workers
+            .iter()
+            .zip(&self.cached)
+            .enumerate()
+            .filter(|&(index, _)| index != worker)
+            .filter_map(|(_, (lease, cached))| {
+                if let (Some(_), Some(lease)) = (previous_task, lease) {
+                    Some(lease.task)
+                } else {
+                    cached
+                        .as_ref()
+                        .filter(|cached| now < cached.until)
+                        .map(|cached| cached.task)
+                }
+            })
+            .collect();
+        let max_saved = previous_task.map_or(0, |previous| {
+            self.windows[previous]
+                .iter()
+                .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes))
+        });
+        let mut best = None;
+        for (index, &task) in pending.iter().enumerate() {
+            let saved =
+                previous_task.map_or(0, |previous| saved_bytes(&self.windows, previous, task));
+            if best.is_some_and(|(_, best_saved)| saved <= best_saved) {
+                continue;
+            }
+            let until = &mut self.defer_until[task];
+            if until.is_none_or(|until| now < until)
+                && peer_tasks
+                    .iter()
+                    .any(|&peer| saved_bytes(&self.windows, peer, task) > saved)
+            {
+                until.get_or_insert(now + PILEUP_AFFINITY_GRACE.min(ttl));
+                continue;
+            }
+            best = Some((index, saved));
+            if saved == max_saved {
+                break;
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+}
+
+fn saved_bytes(windows: &[Vec<(usize, u64)>], previous: usize, task: usize) -> u64 {
+    windows[task]
+        .iter()
+        .filter(|file| windows[previous].contains(file))
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes))
+}
+
 pub(super) struct LeaseQueue {
     ttl: Duration,
     pending: VecDeque<usize>,
     workers: Vec<Option<Lease>>,
     receipts: Vec<Option<(usize, String)>>,
+    affinity: Option<PileupAffinity>,
 }
 
 impl LeaseQueue {
@@ -27,8 +119,24 @@ impl LeaseQueue {
             pending: VecDeque::new(),
             workers: (0..workers).map(|_| None).collect(),
             receipts: Vec::new(),
+            affinity: None,
         };
         queue.discover(complete);
+        queue
+    }
+
+    pub(super) fn for_pileup(
+        workers: usize,
+        ttl: Duration,
+        complete: &[bool],
+        windows: Vec<Vec<(usize, u64)>>,
+    ) -> Self {
+        let mut queue = Self::new(workers, ttl, complete);
+        queue.affinity = Some(PileupAffinity {
+            windows,
+            cached: (0..workers).map(|_| None).collect(),
+            defer_until: vec![None; complete.len()],
+        });
         queue
     }
 
@@ -44,13 +152,23 @@ impl LeaseQueue {
                 self.pending.push_front(slot.take().unwrap().task);
             }
         }
+        let index = if self.workers[worker].is_some() {
+            None
+        } else if let Some(affinity) = &mut self.affinity {
+            affinity.select(&self.pending, &self.workers, worker, client, now, self.ttl)
+        } else {
+            (!self.pending.is_empty()).then_some(0)
+        };
         let slot = &mut self.workers[worker];
-        if slot.is_none() && !self.pending.is_empty() {
+        if let Some(index) = index {
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes)
                 .map_err(|error| anyhow::anyhow!("generate SOLID lease: {error}"))?;
+            if let Some(affinity) = &mut self.affinity {
+                affinity.cached[worker] = None;
+            }
             *slot = Some(Lease {
-                task: self.pending.pop_front().unwrap(),
+                task: self.pending.remove(index).unwrap(),
                 client: client.to_owned(),
                 token: format!("{:032x}", u128::from_be_bytes(bytes)),
                 until: now + self.ttl,
@@ -97,6 +215,13 @@ impl LeaseQueue {
             let lease = self.workers[worker]
                 .take()
                 .expect("completed task has an active lease");
+            if let Some(affinity) = &mut self.affinity {
+                affinity.cached[worker] = Some(CachedJob {
+                    task,
+                    client: lease.client,
+                    until: lease.until,
+                });
+            }
             self.receipts[task] = Some((worker, lease.token));
         }
     }
@@ -187,6 +312,98 @@ mod tests {
         queue.finish(1, 1);
         queue.discover(&[true, true, true, false]);
         assert_eq!(queue.claim(0, "restarted", now)?.unwrap().task, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_the_last_range_for_the_worker_with_all_neighboring_windows() -> Result<()> {
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let left = (0, 100);
+        let middle = (1, 200);
+        let right = (2, 300);
+        let mut queue = LeaseQueue::for_pileup(
+            2,
+            ttl,
+            &[false; 3],
+            vec![
+                vec![left, middle],
+                vec![left, middle, right],
+                vec![middle, right],
+            ],
+        );
+        assert_eq!(queue.claim(0, "left", start)?.unwrap().task, 0);
+        assert_eq!(queue.claim(1, "middle", start)?.unwrap().task, 1);
+        queue.finish(0, 0);
+        assert!(queue.claim(0, "left", start)?.is_none());
+        queue.finish(1, 1);
+        assert!(queue.claim(0, "left", start)?.is_none());
+        assert_eq!(queue.claim(1, "middle", start)?.unwrap().task, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_range_does_not_block_other_work_or_wait_past_the_grace() -> Result<()> {
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let small = (0, 1);
+        let large = (1, 50);
+        let isolated = (2, 10);
+        let mut queue = LeaseQueue::for_pileup(
+            2,
+            ttl,
+            &[false; 4],
+            vec![vec![small], vec![large], vec![small, large], vec![isolated]],
+        );
+        assert_eq!(queue.claim(0, "early", start)?.unwrap().task, 0);
+        assert_eq!(queue.claim(1, "working", start)?.unwrap().task, 1);
+        queue.finish(0, 0);
+        assert_eq!(queue.claim(0, "early", start)?.unwrap().task, 3);
+        queue.finish(0, 3);
+        assert!(queue.claim(0, "early", start)?.is_none());
+        let after_grace = start + PILEUP_AFFINITY_GRACE;
+        assert_eq!(queue.claim(0, "early", after_grace)?.unwrap().task, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn scores_only_the_current_session_and_keeps_queue_order_for_equal_scores() -> Result<()> {
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let cached = (0, 100);
+        let fresh = (1, 100);
+        let mut queue = LeaseQueue::for_pileup(
+            1,
+            ttl,
+            &[false; 4],
+            vec![vec![cached], vec![fresh], vec![cached], vec![cached]],
+        );
+        assert_eq!(queue.claim(0, "first", start)?.unwrap().task, 0);
+        queue.finish(0, 0);
+        assert_eq!(queue.claim(0, "first", start)?.unwrap().task, 2);
+        queue.finish(0, 2);
+        assert_eq!(queue.claim(0, "restarted", start)?.unwrap().task, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cold_worker_leaves_a_range_for_a_peer_with_cached_windows() -> Result<()> {
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let cached = (0, 100);
+        let unrelated = (1, 100);
+        let mut queue = LeaseQueue::for_pileup(
+            2,
+            ttl,
+            &[false; 3],
+            vec![vec![cached], vec![cached], vec![unrelated]],
+        );
+        assert_eq!(queue.claim(0, "ready", start)?.unwrap().task, 0);
+        queue.finish(0, 0);
+        assert_eq!(queue.claim(1, "cold", start)?.unwrap().task, 2);
+        queue.finish(1, 2);
+        assert!(queue.claim(1, "restarted", start)?.is_none());
+        assert_eq!(queue.claim(0, "ready", start)?.unwrap().task, 1);
         Ok(())
     }
 }

@@ -297,7 +297,29 @@ impl Batch {
         }
         if let Some(ttl) = lease_ttl.filter(|_| alignment_batch.is_some() || manifest.version >= 2)
         {
-            progress.leases = Some(LeaseQueue::new(workers, ttl, &progress.complete));
+            let inputs: BTreeMap<_, _> = windows
+                .iter()
+                .enumerate()
+                .map(|(id, (name, input))| {
+                    let bytes = input.path.metadata().map_or(0, |metadata| metadata.len());
+                    (name.as_str(), (id, bytes))
+                })
+                .collect();
+            let task_inputs = tasks
+                .iter()
+                .map(|task| {
+                    task.windows
+                        .iter()
+                        .map(|name| inputs[name.as_str()])
+                        .collect()
+                })
+                .collect();
+            progress.leases = Some(LeaseQueue::for_pileup(
+                workers,
+                ttl,
+                &progress.complete,
+                task_inputs,
+            ));
         }
         let identifier = batch_id(&root)?;
         if output.try_exists()? {

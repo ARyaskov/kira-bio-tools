@@ -92,6 +92,9 @@ For leased coordinate jobs, each client keeps the previous job's window BAMs
 in its temporary directory. When the next job arrives, the client removes
 unused windows and downloads only the missing BAMs. The files are local to
 that client and batch and are removed when the run ends.
+The server uses the sizes of the shared BAMs to choose the next pileup job.
+If another client has more of the required bytes, the server can reserve that
+job for up to five seconds while offering other jobs to the requesting client.
 
 The server serves one exported batch with a fixed worker count. Clients use
 HTTPS through a reverse proxy for remote access. A blank server URL selects
