@@ -1,4 +1,4 @@
-import { AboutSlint, Button, ComboBox, LineEdit, ListView, Palette, ScrollView, Switch, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, ComboBox, LineEdit, ListView, Palette, ScrollView, SpinBox, Switch, TextEdit } from "std-widgets.slint";
 
 export struct HistoryEntry {
     genome: string,
@@ -101,6 +101,24 @@ component FormField inherits VerticalLayout {
     }
 }
 
+component ResourceLimit inherits VerticalLayout {
+    in property <string> label;
+    in property <string> description;
+    in property <bool> editable;
+    in-out property <int> value;
+    spacing: 6px;
+
+    Text { text: root.label; color: Skin.ink; font-size: 13px; font-weight: 600; }
+    SpinBox {
+        value <=> root.value;
+        minimum: 5;
+        maximum: 90;
+        enabled: root.editable;
+        accessible-label: root.label;
+    }
+    Text { text: root.description; color: Skin.quiet; font-size: 12px; wrap: word-wrap; }
+}
+
 export component ClientWindow inherits Window {
     title: "kira-bt distributed client";
     icon: @image-url("../assets/solid.png");
@@ -123,6 +141,8 @@ export component ClientWindow inherits Window {
     in-out property <string> executable-path;
     in-out property <string> worker-index: "0";
     in-out property <string> worker-count: "1";
+    in-out property <int> cpu-percent: 10;
+    in-out property <int> ram-percent: 10;
 
     in property <bool> running;
     in property <bool> has-progress;
@@ -486,6 +506,34 @@ export component ClientWindow inherits Window {
                                         current-index: 0;
                                         accessible-label: "Language";
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        min-height: 152px;
+                        border-radius: 11px;
+                        border-color: Skin.line;
+                        border-width: 1px;
+                        background: Skin.panel;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            SectionTitle { text: "Resource limits"; }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                ResourceLimit {
+                                    label: "CPU limit (%)";
+                                    description: "Share of total CPU capacity";
+                                    value <=> root.cpu-percent;
+                                    editable: !root.running;
+                                }
+                                ResourceLimit {
+                                    label: "RAM limit (%)";
+                                    description: "Share of physical RAM, minimum 1 GiB";
+                                    value <=> root.ram-percent;
+                                    editable: !root.running;
                                 }
                             }
                         }

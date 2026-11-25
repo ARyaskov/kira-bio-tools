@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(test)]
+use std::process::Command;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -14,8 +16,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 mod remote;
+mod resources;
 mod session;
 pub use remote::Remote;
+use resources::{Limits, ManagedChild};
 
 pub struct Config {
     pub executable: PathBuf,
@@ -24,6 +28,8 @@ pub struct Config {
     pub index: Option<PathBuf>,
     pub worker_index: usize,
     pub workers: usize,
+    pub cpu_percent: u8,
+    pub ram_percent: u8,
     pub remote: Option<Remote>,
 }
 
@@ -366,8 +372,10 @@ enum Cli {
     AlignSession,
 }
 
-fn spawn_cli(config: &Config, mode: Cli) -> Result<Child, String> {
-    let mut command = Command::new(&config.executable);
+fn spawn_cli(config: &Config, mode: Cli, events: &Sender<Event>) -> Result<ManagedChild, String> {
+    let limits = Limits::new(config.cpu_percent, config.ram_percent)
+        .map_err(|error| format!("Could not determine computation limits: {error}"))?;
+    let mut command = limits.command(&config.executable);
     command
         .args([
             "solid-jobs",
@@ -393,6 +401,12 @@ fn spawn_cli(config: &Config, mode: Cli) -> Result<Child, String> {
             command.arg("--job").arg(job.to_string());
         }
         Cli::Align(_) | Cli::AlignSession => {
+            let threads = std::env::var("KIRA_SOLID_ALIGN_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|threads| *threads > 0)
+                .map_or(limits.threads(), |threads| threads.min(limits.threads()));
+            command.env("KIRA_SOLID_ALIGN_THREADS", threads.to_string());
             if let Cli::Align(job) = mode {
                 command.arg("--job").arg(job.to_string());
             }
@@ -413,15 +427,16 @@ fn spawn_cli(config: &Config, mode: Cli) -> Result<Child, String> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        command.creation_flags(0x08000000);
-    }
-    command
-        .spawn()
-        .map_err(|error| format!("Could not start {}: {error}", config.executable.display()))
+    let _ = events.send(Event::Log {
+        message: limits.description(),
+        detailed: false,
+    });
+    limits.spawn(command).map_err(|error| {
+        format!(
+            "Could not start {} with resource limits: {error}",
+            config.executable.display()
+        )
+    })
 }
 
 fn run(config: &Config, events: &Sender<Event>, stop: &AtomicBool) -> Result<Outcome, String> {
@@ -457,7 +472,7 @@ fn run_selected(
         return Ok(Outcome::Stopped);
     }
     let _ = events.send(progress.event("Validating reference".into()));
-    let mut child = spawn_cli(config, task.map_or(Cli::Run, Cli::RunJob))?;
+    let mut child = spawn_cli(config, task.map_or(Cli::Run, Cli::RunJob), events)?;
     let reporting_worker = if task.is_some() {
         0
     } else {
@@ -468,7 +483,7 @@ fn run_selected(
 
 #[cfg(test)]
 fn run_child(
-    child: &mut Child,
+    child: &mut ManagedChild,
     config: &Config,
     events: &Sender<Event>,
     stop: &AtomicBool,
@@ -478,7 +493,7 @@ fn run_child(
 }
 
 fn run_child_for(
-    child: &mut Child,
+    child: &mut ManagedChild,
     config: &Config,
     events: &Sender<Event>,
     stop: &AtomicBool,
@@ -507,7 +522,7 @@ fn run_child_for(
 }
 
 fn supervise(
-    child: &mut Child,
+    child: &mut ManagedChild,
     worker_index: usize,
     events: &Sender<Event>,
     stop: &AtomicBool,
@@ -609,6 +624,8 @@ mod tests {
             index: None,
             worker_index: 1,
             workers: 2,
+            cpu_percent: 10,
+            ram_percent: 10,
             remote: None,
         }
     }
@@ -774,15 +791,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let namespace = module_path!().split_once("::").unwrap().1;
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .arg(format!("{namespace}::stops_and_waits_for_active_child"))
             .args(["--exact", "--nocapture"])
             .env(CHILD, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        let mut child = ManagedChild::test_child(command);
         let (events, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);

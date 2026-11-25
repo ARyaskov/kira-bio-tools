@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::process::{Child, ChildStdin};
+use std::process::ChildStdin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
@@ -7,12 +7,12 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Cli, Config, Event, Line, Marker, capture, number, spawn_cli};
+use super::{Cli, Config, Event, Line, ManagedChild, Marker, capture, number, spawn_cli};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) struct AlignmentSession {
-    child: Child,
+    child: ManagedChild,
     input: Option<ChildStdin>,
     lines: Option<Receiver<Line>>,
     readers: [Option<JoinHandle<()>>; 2],
@@ -25,7 +25,7 @@ impl AlignmentSession {
         events: &Sender<Event>,
         stop: &AtomicBool,
     ) -> Result<Self, String> {
-        let child = spawn_cli(config, Cli::AlignSession)?;
+        let child = spawn_cli(config, Cli::AlignSession, events)?;
         let mut session = Self::attach(child);
         session.expect("ready", None, events, stop, |_| ())?;
         let _ = events.send(Event::Log {
@@ -35,7 +35,7 @@ impl AlignmentSession {
         Ok(session)
     }
 
-    fn attach(mut child: Child) -> Self {
+    fn attach(mut child: ManagedChild) -> Self {
         let (sender, lines) = mpsc::sync_channel(128);
         let stdout = capture(child.stdout.take().unwrap(), false, sender.clone());
         let stderr = capture(child.stderr.take().unwrap(), true, sender);
@@ -80,6 +80,9 @@ impl AlignmentSession {
     ) -> Result<(), String> {
         let failed = task.map(|task| format!("error {task}"));
         while !stop.load(Ordering::Relaxed) {
+            self.child
+                .check_limits()
+                .map_err(|error| error.to_string())?;
             match self.lines.as_ref().unwrap().recv_timeout(POLL_INTERVAL) {
                 Ok(line) if !line.stderr && line.text == expected => return Ok(()),
                 Ok(line) if !line.stderr && Some(line.text.as_str()) == failed.as_deref() => {
@@ -205,7 +208,8 @@ mod tests {
         }
 
         let namespace = module_path!().split_once("::").unwrap().1;
-        let child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .arg(format!(
                 "{namespace}::one_alignment_child_accepts_multiple_jobs_and_exits_on_eof"
             ))
@@ -213,12 +217,10 @@ mod tests {
             .env(CHILD, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
         let (events, _receiver) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let mut session = AlignmentSession::attach(child);
+        let mut session = AlignmentSession::attach(ManagedChild::test_child(command));
         session
             .expect("ready", None, &events, &stop, |_| ())
             .unwrap();

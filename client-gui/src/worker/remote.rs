@@ -203,6 +203,8 @@ impl Remote {
                 index: config.index.clone(),
                 worker_index: config.worker_index,
                 workers: assignment.workers,
+                cpu_percent: config.cpu_percent,
+                ram_percent: config.ram_percent,
                 jobs: workspace.path().to_owned(),
                 remote: None,
             };
@@ -305,6 +307,8 @@ impl Remote {
             index: config.index.clone(),
             worker_index: config.worker_index,
             workers: assignment.workers,
+            cpu_percent: config.cpu_percent,
+            ram_percent: config.ram_percent,
             remote: None,
         };
         let (_, jobs) = assigned_jobs(&local)?;
@@ -413,7 +417,7 @@ impl Remote {
                     return Err(error);
                 }
             } else {
-                let mut child = super::spawn_cli(local, Cli::Align(task))?;
+                let mut child = super::spawn_cli(local, Cli::Align(task), events)?;
                 if super::supervise(
                     &mut child,
                     local.worker_index,
@@ -455,6 +459,8 @@ impl Remote {
             index: config.index.clone(),
             worker_index: config.worker_index,
             workers: assignment.workers,
+            cpu_percent: config.cpu_percent,
+            ram_percent: config.ram_percent,
             remote: None,
         };
         if assignment.stage.as_deref() == Some("alignment") {

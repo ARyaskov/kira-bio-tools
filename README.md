@@ -42,6 +42,19 @@ On Windows, run `kira-bt-distributed-client.exe` directly. It opens as a GUI
 and registers its notification sender for the current user when needed.
 On GNOME, enable support for AppIndicator tray icons.
 
+In **Settings**, CPU and RAM limits apply to the client's local computation,
+including alignment and pileup. Each limit defaults to 10% and accepts 5–90%.
+CPU is a percentage of the whole computer. The memory budget is the larger
+of 1 GiB and the selected share of physical RAM. Limits apply per client
+when processing starts. Diagnostics records the effective limits.
+
+Windows enforces CPU rate and committed memory with a Job Object. Linux
+requires a systemd user manager with cgroup v2 CPU and memory controllers;
+the worker checks the limits before launching the computation. On macOS the
+client throttles CPU from periodic samples and stops a worker whose memory
+footprint exceeds the budget. Its memory usage can briefly exceed the limit
+between samples.
+
 #### Distributed SOLID server
 
 To distribute paired-end alignment and window BAM export, prepare a fresh job directory.

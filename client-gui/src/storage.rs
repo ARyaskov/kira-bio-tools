@@ -1,7 +1,21 @@
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::Path;
+
+const MIN_RESOURCE_PERCENT: i64 = 5;
+const MAX_RESOURCE_PERCENT: i64 = 90;
+const DEFAULT_RESOURCE_PERCENT: u8 = 10;
+
+pub fn resource_percent(value: impl Into<i64>) -> u8 {
+    value
+        .into()
+        .clamp(MIN_RESOURCE_PERCENT, MAX_RESOURCE_PERCENT) as u8
+}
+
+fn deserialize_resource_percent<'de, D: Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
+    i64::deserialize(input).map(resource_percent)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +30,10 @@ pub struct Settings {
     pub executable_path: String,
     pub worker_index: String,
     pub worker_count: String,
+    #[serde(deserialize_with = "deserialize_resource_percent")]
+    pub cpu_percent: u8,
+    #[serde(deserialize_with = "deserialize_resource_percent")]
+    pub ram_percent: u8,
 }
 
 impl Default for Settings {
@@ -44,6 +62,8 @@ impl Default for Settings {
             executable_path,
             worker_index: "0".to_owned(),
             worker_count: "1".to_owned(),
+            cpu_percent: DEFAULT_RESOURCE_PERCENT,
+            ram_percent: DEFAULT_RESOURCE_PERCENT,
         }
     }
 }
@@ -93,8 +113,22 @@ mod tests {
         };
         save(&path, &settings).unwrap();
         settings.verbose = true;
+        settings.cpu_percent = 5;
+        settings.ram_percent = 90;
         save(&path, &settings).unwrap();
         let restored: Settings = load(&path).unwrap();
         assert!(restored.dark && restored.verbose);
+        assert_eq!((restored.cpu_percent, restored.ram_percent), (5, 90));
+    }
+
+    #[test]
+    fn resource_percent_defaults_and_preserves_other_preferences() {
+        let legacy: Settings = serde_json::from_str(r#"{"worker_index":"2"}"#).unwrap();
+        assert_eq!((legacy.cpu_percent, legacy.ram_percent), (10, 10));
+        let bounded: Settings =
+            serde_json::from_str(r#"{"worker_index":"2","cpu_percent":-10,"ram_percent":300}"#)
+                .unwrap();
+        assert_eq!(bounded.worker_index, "2");
+        assert_eq!((bounded.cpu_percent, bounded.ram_percent), (5, 90));
     }
 }

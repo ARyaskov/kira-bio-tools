@@ -230,6 +230,8 @@ impl App {
         window.set_executable_path(settings.executable_path.clone().into());
         window.set_worker_index(settings.worker_index.clone().into());
         window.set_worker_count(settings.worker_count.clone().into());
+        window.set_cpu_percent(i32::from(settings.cpu_percent));
+        window.set_ram_percent(i32::from(settings.ram_percent));
         window.set_log_location(log_path.to_string_lossy().into_owned().into());
         let mut app = Self {
             directory,
@@ -266,6 +268,8 @@ impl App {
             executable_path: window.get_executable_path().to_string(),
             worker_index: window.get_worker_index().to_string(),
             worker_count: window.get_worker_count().to_string(),
+            cpu_percent: storage::resource_percent(window.get_cpu_percent()),
+            ram_percent: storage::resource_percent(window.get_ram_percent()),
         };
         storage::save(&self.directory.join("settings.json"), &settings)
             .map_err(|error| format!("Cannot save settings: {error}"))?;
@@ -332,6 +336,8 @@ impl App {
             worker_index: index,
             workers,
             remote,
+            cpu_percent: self.settings.cpu_percent,
+            ram_percent: self.settings.ram_percent,
         };
         let genome = config
             .reference
@@ -638,5 +644,51 @@ mod tests {
             window.dispatch_event(WindowEvent::PointerReleased { position, button });
             assert_eq!(client.get_page(), page);
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn resource_limit_controls_bound_values_and_save_them() {
+        use i_slint_backend_testing::ElementHandle;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let directory = tempfile::tempdir().unwrap();
+        let client = ClientWindow::new().unwrap();
+        client.window().set_size(LogicalSize::new(840.0, 590.0));
+        let mut app = App::open(directory.path().to_owned(), &client);
+        client.show().unwrap();
+
+        ElementHandle::find_by_accessible_label(&client, "Settings")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert_eq!(client.get_page(), 1);
+        let limits = ["CPU limit (%)", "RAM limit (%)"].map(|label| {
+            ElementHandle::find_by_accessible_label(&client, label)
+                .find(|element| element.accessible_value().is_some())
+                .unwrap_or_else(|| panic!("No resource control for {label}"))
+        });
+        for limit in &limits {
+            assert_eq!(limit.accessible_value().unwrap().as_str(), "10");
+            assert_eq!(limit.accessible_value_minimum(), Some(5.0));
+            assert_eq!(limit.accessible_value_maximum(), Some(90.0));
+        }
+        limits[0].set_accessible_value("1");
+        limits[1].set_accessible_value("99");
+        client.set_running(true);
+        limits[0].set_accessible_value("20");
+        assert_eq!(
+            (client.get_cpu_percent(), client.get_ram_percent()),
+            (5, 90)
+        );
+        client.set_running(false);
+
+        app.save_settings(&client).unwrap();
+        let restored = ClientWindow::new().unwrap();
+        App::open(directory.path().to_owned(), &restored);
+        assert_eq!(
+            (restored.get_cpu_percent(), restored.get_ram_percent()),
+            (5, 90)
+        );
     }
 }
