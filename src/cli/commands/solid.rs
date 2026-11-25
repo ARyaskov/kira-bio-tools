@@ -596,7 +596,7 @@ pub(super) fn mark_duplicates_and_rebucket(
     spiller.finish_covered().context("finish coordinate spill")
 }
 
-fn spill_order(record: &RecordBuf) -> u64 {
+pub(super) fn spill_order(record: &RecordBuf) -> u64 {
     let data = record.data();
     let part = |tag| data.get(&tag).and_then(Value::as_int).unwrap_or_default() as u64;
     (part(SPILL_ORDER_HIGH) << 32) | part(SPILL_ORDER_LOW)
@@ -659,33 +659,20 @@ fn run_windowed_pileup<W: Write>(
                 if report_progress {
                     eprintln!("[KIRA_SOLID_PROGRESS] {loaded_windows} {}", windows.len());
                 }
-                let load_start = report_timing.then(std::time::Instant::now);
                 let starts = range
                     .filter(|_| mean_read_len.is_some() || !nm_weight_enabled(args))
                     .map(|r| r.starts);
-                let (window_header, mut records) =
-                    window.load_starts(starts).context("load window")?;
-                if let Some(start) = load_start {
-                    eprintln!(
-                        "[KIRA_SOLID] Window BAM load: {:.3}s",
-                        start.elapsed().as_secs_f64()
-                    );
-                }
+                let (window_header, reads) = window
+                    .load_pileup(starts, args.bam_markdup, report_timing)
+                    .context("load pileup window")?;
                 anyhow::ensure!(
                     window_header.reference_sequences() == header.reference_sequences(),
                     "reference dictionary differs in spill {}",
                     window.path.display()
                 );
-                if args.bam_markdup {
-                    records.sort_unstable_by_key(spill_order);
-                }
-                let sorted = super::solid_sort::sort_and_markdup(records, false).context("sort")?;
                 window.remove();
                 loaded_windows += 1;
-                Ok(sorted
-                    .into_iter()
-                    .filter_map(|rb| build_live_from_cram(&rb, 0))
-                    .collect())
+                Ok(reads)
             });
             run_mpileup_from_bams_with_reference(
                 vec![make_bam(Vec::new())],

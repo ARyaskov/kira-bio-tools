@@ -36,6 +36,10 @@ use noodles_sam::alignment::record::{
 };
 use noodles_sam::alignment::record_buf::data::field::Value;
 use noodles_sam::{self as sam, Header};
+use rayon::prelude::*;
+
+use super::solid::spill_order;
+use crate::bam::pileup::{LiveRead, build_live_from_cram};
 
 /// Identifies one reference window: `(reference id, window index)`.
 pub type WindowId = (usize, u32);
@@ -429,7 +433,13 @@ impl SpilledWindow {
 
     /// Read this window's records back.
     pub fn load(&self) -> Result<(Header, Vec<RecordBuf>)> {
-        self.load_starts(None)
+        let mut records = Vec::new();
+        records.try_reserve_exact(usize::try_from(self.records)?)?;
+        let header = self.visit_records(None, |record| {
+            records.push(std::mem::take(record));
+            Ok(())
+        })?;
+        Ok((header, records))
     }
 
     pub(super) fn sorted_spans(&self) -> Result<Vec<(u32, u32)>> {
@@ -462,26 +472,102 @@ impl SpilledWindow {
         Ok(spans)
     }
 
-    pub(super) fn load_starts(
+    pub(super) fn load_pileup(
         &self,
         starts: Option<(u64, u64)>,
-    ) -> Result<(Header, Vec<RecordBuf>)> {
+        marked: bool,
+        report_timing: bool,
+    ) -> Result<(Header, Vec<LiveRead>)> {
+        let started = report_timing.then(std::time::Instant::now);
+        let total = usize::try_from(self.records)?;
+        let width = u64::from(self.window_len);
+        let first = u64::from(self.id.1) * width + 1;
+        let overlap = starts.map_or(width, |(lo, hi)| {
+            (first + width)
+                .min(hi.saturating_add(1))
+                .saturating_sub(first.max(lo))
+        });
+        let reserve = if overlap * 4 >= width * 3 {
+            total
+        } else {
+            (u128::from(self.records) * u128::from(overlap) / u128::from(width)) as usize
+        };
+        let mut reads = Vec::new();
+        let mut order = Vec::new();
+        reads.try_reserve_exact(reserve)?;
+        order.try_reserve_exact(reserve)?;
+        let header = self.visit_records(starts, |record| {
+            if let Some(read) = build_live_from_cram(record, 0) {
+                let index = reads.len();
+                if index == reads.capacity() {
+                    let additional = total.saturating_sub(index).min(index.max(4));
+                    reads.try_reserve_exact(additional)?;
+                    order.try_reserve_exact(additional)?;
+                }
+                let ordinal = if marked { spill_order(record) } else { 0 };
+                order.push((
+                    read.ref_start,
+                    record.flags().is_reverse_complemented(),
+                    ordinal,
+                    index,
+                ));
+                reads.push(read);
+            }
+            Ok(())
+        })?;
+        if let Some(start) = started {
+            eprintln!(
+                "[KIRA_SOLID] Window BAM load: {:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let started = report_timing.then(std::time::Instant::now);
+        order.par_sort_unstable();
+        for start in 0..order.len() {
+            let mut current = start;
+            loop {
+                let source = std::mem::replace(&mut order[current].3, current);
+                if source == start {
+                    break;
+                }
+                reads.swap(current, source);
+                current = source;
+            }
+        }
+        if let Some(start) = started {
+            eprintln!(
+                "[KIRA_SOLID] Window pileup sort: {:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Ok((header, reads))
+    }
+
+    fn visit_records(
+        &self,
+        starts: Option<(u64, u64)>,
+        mut visit: impl FnMut(&mut RecordBuf) -> Result<()>,
+    ) -> Result<Header> {
         let file = File::open(&self.path)
             .with_context(|| format!("open window spill {}", self.path.display()))?;
         let mut reader = bam::io::Reader::new(file);
         let header = reader.read_header().context("read spill header")?;
-        let mut out = Vec::new();
         let first = u64::from(self.id.1) * u64::from(self.window_len) + 1;
         let full = starts
             .is_none_or(|(lo, hi)| lo <= first && hi >= first + u64::from(self.window_len) - 1);
-        if full {
-            out.try_reserve_exact(usize::try_from(self.records)?)
-                .context("reserve spill records")?;
-        }
         let mut count = 0u64;
-        for rec in reader.record_bufs(&header) {
-            let rec = rec.context("read spill record")?;
+        let mut rec = RecordBuf::default();
+        while reader
+            .read_record_buf(&header, &mut rec)
+            .context("read spill record")?
+            != 0
+        {
             count += 1;
+            anyhow::ensure!(
+                count <= self.records,
+                "too many records in spill {}",
+                self.path.display()
+            );
             if !self.remove_after_read {
                 let start_window = rec
                     .alignment_start()
@@ -499,7 +585,7 @@ impl SpilledWindow {
                         .is_some_and(|p| (lo..=hi).contains(&(usize::from(p) as u64)))
                 })
             {
-                out.push(rec);
+                visit(&mut rec)?;
             }
         }
         anyhow::ensure!(
@@ -507,7 +593,7 @@ impl SpilledWindow {
             "wrong record count in spill {}",
             self.path.display()
         );
-        Ok((header, out))
+        Ok(header)
     }
 
     pub fn remove(&self) {
@@ -587,6 +673,52 @@ mod tests {
         let windows = spiller.finish_covered().unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!((windows[0].id, windows[0].records), ((0, 0), 1));
+    }
+
+    #[test]
+    fn pileup_window_preserves_strand_and_spill_order_for_tied_starts() {
+        use super::super::solid::{SPILL_ORDER_HIGH, SPILL_ORDER_LOW};
+        use noodles_sam::alignment::record::Flags;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spiller = WindowSpiller::with_start_positions(dir.path().to_owned(), 100);
+        for (id, (pos, reverse, ordinal)) in [
+            (30, false, 0u64),
+            (15, true, 7),
+            (15, false, 1 << 32),
+            (5, false, 6),
+            (15, false, 4),
+            (15, true, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut record = rec(pos, 4, None);
+            *record.flags_mut() = if reverse {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            };
+            *record.sequence_mut() = b"ACGT".to_vec().into();
+            *record.quality_scores_mut() = vec![30; 4].into();
+            record
+                .data_mut()
+                .insert(Tag::EDIT_DISTANCE, Value::from(id as u8));
+            record
+                .data_mut()
+                .insert(SPILL_ORDER_LOW, Value::from(ordinal as u32));
+            record
+                .data_mut()
+                .insert(SPILL_ORDER_HIGH, Value::from((ordinal >> 32) as u32));
+            spiller.push(&header(), &record).unwrap();
+        }
+        let windows = spiller.finish().unwrap();
+        let ordered_ids = |range, marked| {
+            let (_, reads) = windows[0].load_pileup(range, marked, false).unwrap();
+            reads.iter().map(|read| read.nm).collect::<Vec<_>>()
+        };
+        assert_eq!(ordered_ids(None, false), [3, 2, 4, 1, 5, 0]);
+        assert_eq!(ordered_ids(Some((16, 16)), true), [4, 2, 5, 1]);
     }
 
     #[test]
