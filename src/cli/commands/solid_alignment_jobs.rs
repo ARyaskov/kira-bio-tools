@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,10 @@ use super::super::solid_alignment::{BatchAligner, InsertModel, tuning_fingerprin
 use super::super::solid_fastq::PairedFastqSharder;
 use super::super::solid_records::append_batch_with_markdup;
 use super::super::solid_window_archive::{self, WindowArchiveWriter};
-use super::{HEADER_NAME, PLOIDY_NAME, export_jobs, fingerprint, fingerprint_fai};
+use super::{
+    HEADER_NAME, PLOIDY_NAME, PloidyInput, export_jobs, fingerprint, fingerprint_fai,
+    fingerprint_file, new_batch_id,
+};
 use crate::cli::args::SolidArgs;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +39,10 @@ struct AlignmentSpec {
     tuning: String,
     sample: String,
     settings: SolidArgs,
+    #[serde(default, skip_serializing_if = "PloidyInput::is_legacy")]
+    ploidy: PloidyInput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
     model: Option<InsertModel>,
     calibrated_pairs: u64,
 }
@@ -105,7 +112,16 @@ fn alt_contigs(aligner: &kira_ls_aligner::aligner_core::Aligner) -> Vec<String> 
 }
 
 fn manifest(root: &Path) -> Result<AlignmentManifest> {
-    let m: AlignmentManifest = json(root.join("alignment.json"))?;
+    let path = root.join("alignment.json");
+    read_manifest(BufReader::new(File::open(&path)?))
+        .with_context(|| format!("read {}", path.display()))
+}
+
+fn read_manifest(reader: impl Read) -> Result<AlignmentManifest> {
+    let m: AlignmentManifest = serde_json::from_reader(reader)?;
+    m.spec
+        .ploidy
+        .validate_alignment_id(m.spec.source_id.as_deref())?;
     ensure!(
         m.spec.version == 1 && m.spec.algorithm == ALGORITHM,
         "incompatible distributed alignment version"
@@ -213,9 +229,8 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     prefix.finish()?;
     let reference = args.aligner_ref.canonicalize()?;
     save(dir.join("origin.json"), &reference)?;
-    if let Some(path) = args.call_ploidy_file.take().filter(|_| args.call) {
-        fs::copy(path, dir.join(PLOIDY_NAME))?;
-    }
+    let ploidy_file = args.call_ploidy_file.take().filter(|_| args.call);
+    let ploidy = PloidyInput::copy(ploidy_file.as_deref(), dir)?;
     let sample = solid::sample_name(&args);
     args.aligner_ref.clear();
     args.aligner_index = None;
@@ -235,6 +250,8 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
             tuning: tuning_fingerprint()?,
             sample,
             settings: args,
+            ploidy,
+            source_id: Some(new_batch_id()?),
             model,
             calibrated_pairs,
         },
@@ -455,8 +472,17 @@ impl<'a> AlignmentWorker<'a> {
 }
 
 pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
-    let m = manifest(root)?;
+    let path = root.join("alignment.json");
+    let mut source = File::open(&path)?;
+    let m = read_manifest(BufReader::new(&mut source))
+        .with_context(|| format!("read {}", path.display()))?;
     ensure!(m.sealed, "FASTQ preparation is incomplete");
+    let alignment_manifest_sha256 = if m.spec.ploidy.is_legacy() {
+        None
+    } else {
+        source.rewind()?;
+        Some(fingerprint_file(source)?)
+    };
     let reference: PathBuf = json(root.join("origin.json"))?;
     ensure!(
         m.spec.reference_sha256 == fingerprint(&reference)?
@@ -465,6 +491,7 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
     );
     let mut args = m.spec.settings;
     args.aligner_ref = reference;
+    m.spec.ploidy.validate(root)?;
     if root.join(PLOIDY_NAME).is_file() {
         args.call_ploidy_file = Some(root.join(PLOIDY_NAME));
     }
@@ -484,7 +511,16 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
         args.bam_markdup,
     )?;
     let mean = mean.filter(|_| solid::nm_weight_enabled(&args));
-    export_jobs(dir, &args, &bytes, &m.spec.sample, &windows, mean)?;
+    export_jobs(
+        dir,
+        &args,
+        &bytes,
+        &m.spec.sample,
+        &windows,
+        mean,
+        alignment_manifest_sha256,
+    )?;
+    m.spec.ploidy.validate(dir)?;
     fs::rename(dir, output)?;
     Ok(())
 }

@@ -251,6 +251,7 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     }
     manifest["version"] = 1.into();
     manifest["jobs"] = contigs.into();
+    manifest.as_object_mut().unwrap().remove("ploidy");
     fs::write(
         legacy.join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),
@@ -261,4 +262,89 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     let legacy_vcf = dir.join("legacy.vcf");
     require_success(collect(&legacy, &legacy_vcf));
     assert_eq!(fs::read(legacy_vcf).unwrap(), baseline.as_bytes());
+}
+
+#[test]
+fn paired_jobs_reject_missing_changed_and_unexpected_ploidy_files() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let custom = dir.join("custom");
+    let default = dir.join("default");
+    let ploidy = dir.join("source-ploidy.txt");
+    let r2 = dir.join("r2.fq");
+    fs::copy(&fixture.reads, &r2).unwrap();
+    let specified = b"*\t*\t*\tF\t1\n";
+    let altered = b"*\t*\t*\tF\t2\n";
+    fs::write(&ploidy, specified).unwrap();
+
+    for path in [&custom, &default] {
+        let mut prepare = command();
+        prepare
+            .args(["solid-jobs", "prepare", "--jobs"])
+            .arg(path)
+            .arg("--aligner-ref")
+            .arg(&fixture.reference)
+            .arg("--aligner-r1")
+            .arg(&fixture.reads)
+            .arg("--aligner-r2")
+            .arg(&r2)
+            .args([
+                "--window-mb",
+                "1",
+                "--mpileup-max-depth",
+                "12",
+                "--threads",
+                "1",
+                "--call",
+            ]);
+        if path == &custom {
+            prepare.arg("--call-ploidy-file").arg(&ploidy);
+        }
+        require_success(prepare.output().unwrap());
+    }
+    let expect_failure = |output: Output, message: &str| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+        assert!(stderr.contains("ploidy.txt"), "{stderr}");
+    };
+    let input = custom.join("ploidy.txt");
+    let pileup = custom.join("pileup");
+    fs::remove_file(&input).unwrap();
+    expect_failure(jobs("windows", &custom, &[]), "open SOLID ploidy file");
+    fs::write(&input, altered).unwrap();
+    expect_failure(jobs("windows", &custom, &[]), "SHA-256 mismatch");
+    assert!(!pileup.exists());
+    fs::write(&input, specified).unwrap();
+    require_success(jobs("windows", &custom, &[]));
+
+    let exported = pileup.join("ploidy.txt");
+    fs::remove_file(&exported).unwrap();
+    expect_failure(
+        worker(&pileup, &fixture.reference, "0"),
+        "open SOLID ploidy file",
+    );
+    fs::write(&exported, altered).unwrap();
+    expect_failure(worker(&pileup, &fixture.reference, "0"), "SHA-256 mismatch");
+    assert_eq!(fs::read_dir(pileup.join("results")).unwrap().count(), 0);
+    fs::write(&exported, specified).unwrap();
+    require_success(worker(&pileup, &fixture.reference, "0"));
+
+    fs::write(default.join("ploidy.txt"), specified).unwrap();
+    expect_failure(
+        jobs("windows", &default, &[]),
+        "unexpected SOLID ploidy file",
+    );
+    assert!(!default.join("pileup").exists());
+    fs::remove_file(default.join("ploidy.txt")).unwrap();
+    require_success(jobs("windows", &default, &[]));
+    let pileup = default.join("pileup");
+    fs::write(pileup.join("ploidy.txt"), specified).unwrap();
+    expect_failure(
+        worker(&pileup, &fixture.reference, "0"),
+        "unexpected SOLID ploidy file",
+    );
+    assert_eq!(fs::read_dir(pileup.join("results")).unwrap().count(), 0);
 }

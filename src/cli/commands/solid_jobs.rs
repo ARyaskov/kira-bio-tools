@@ -135,7 +135,77 @@ struct Manifest {
     sample: String,
     mean_read_len: Option<usize>,
     has_ploidy_file: bool,
+    #[serde(default, skip_serializing_if = "PloidyInput::is_legacy")]
+    ploidy: PloidyInput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alignment_manifest_sha256: Option<String>,
     jobs: Vec<ContigJob>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PloidyInput {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    Absent,
+    Sha256(String),
+}
+
+impl PloidyInput {
+    fn validate_alignment_id(&self, id: Option<&str>) -> Result<()> {
+        let valid = match id {
+            None => self.is_legacy(),
+            Some(id) => {
+                !self.is_legacy() && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+        };
+        ensure!(
+            valid,
+            "incomplete or invalid SOLID alignment source metadata"
+        );
+        Ok(())
+    }
+
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    fn copy(source: Option<&Path>, root: &Path) -> Result<Self> {
+        let input = if let Some(source) = source {
+            let path = root.join(PLOIDY_NAME);
+            fs::copy(source, &path).context("copy SOLID ploidy file")?;
+            Self::Sha256(fingerprint_file(File::open(&path)?)?)
+        } else {
+            Self::Absent
+        };
+        Ok(input)
+    }
+
+    fn validate(&self, root: &Path) -> Result<()> {
+        let path = root.join(PLOIDY_NAME);
+        match self {
+            Self::Legacy => {}
+            Self::Absent => match fs::symlink_metadata(&path) {
+                Ok(_) => bail!("unexpected SOLID ploidy file {}", path.display()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("check SOLID ploidy file {}", path.display()));
+                }
+            },
+            Self::Sha256(expected) => {
+                let file = File::open(&path)
+                    .with_context(|| format!("open SOLID ploidy file {}", path.display()))?;
+                ensure!(
+                    fingerprint_file(file)? == *expected,
+                    "SOLID ploidy file SHA-256 mismatch: {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -225,6 +295,7 @@ pub(super) fn export_jobs(
     sample: &str,
     windows: &[SpilledWindow],
     mean_read_len: Option<usize>,
+    alignment_manifest_sha256: Option<String>,
 ) -> Result<()> {
     let reference_sha256 = fingerprint(&args.aligner_ref)?;
     let reference_fai_sha256 = fingerprint_fai(&args.aligner_ref)?;
@@ -237,10 +308,7 @@ pub(super) fn export_jobs(
     settings.window_tmpdir = None;
     settings.export_jobs = None;
     let ploidy_file = settings.call_ploidy_file.take().filter(|_| settings.call);
-    if let Some(path) = &ploidy_file {
-        fs::copy(path, root.join(PLOIDY_NAME))
-            .context("copy solid ploidy file into exported jobs")?;
-    }
+    let ploidy = PloidyInput::copy(ploidy_file.as_deref(), root)?;
 
     let header = super::solid::parse_header(sam_header_bytes)?;
     let mut jobs = Vec::new();
@@ -285,6 +353,8 @@ pub(super) fn export_jobs(
         sample: sample.to_owned(),
         mean_read_len,
         has_ploidy_file: ploidy_file.is_some(),
+        ploidy,
+        alignment_manifest_sha256,
         jobs,
     };
     fs::write(root.join(HEADER_NAME), sam_header_bytes).context("write exported SAM header")?;
@@ -344,6 +414,13 @@ fn fingerprint(path: &Path) -> Result<String> {
     fingerprint_file(file).with_context(|| format!("read reference {}", path.display()))
 }
 
+fn new_batch_id() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("generate SOLID batch ID: {error}"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
 fn fingerprint_fai(reference: &Path) -> Result<Option<String>> {
     let mut path = reference.as_os_str().to_os_string();
     path.push(".fai");
@@ -380,6 +457,12 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
         "unsupported solid job format version {}",
         manifest.version
     );
+    ensure!(
+        manifest.ploidy.is_legacy()
+            || manifest.has_ploidy_file == matches!(manifest.ploidy, PloidyInput::Sha256(_)),
+        "inconsistent SOLID ploidy file metadata"
+    );
+    manifest.ploidy.validate(root)?;
     ensure!(
         !manifest.jobs.is_empty(),
         "solid job manifest contains no jobs"

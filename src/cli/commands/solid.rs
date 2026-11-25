@@ -469,6 +469,7 @@ fn run_windowed(
             sample,
             &windows,
             mean_read_len,
+            None,
         )?;
         std::fs::create_dir(dir)
             .with_context(|| format!("reserve job directory {}", dir.display()))?;

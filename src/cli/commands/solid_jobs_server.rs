@@ -14,8 +14,8 @@ use tempfile::NamedTempFile;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
 use super::{
-    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, RESULTS_NAME, collect, copy_vcf_records, load_jobs,
-    result_exists, result_path, vcf_header, window_path, write_collected,
+    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, RESULTS_NAME, collect, copy_vcf_records,
+    load_jobs, new_batch_id, result_exists, result_path, vcf_header, window_path, write_collected,
 };
 
 const BATCH_NAME: &str = "server-batch-id";
@@ -38,6 +38,12 @@ struct PileupTask {
 struct WindowInput {
     path: PathBuf,
     static_workers: BTreeSet<usize>,
+}
+
+struct AlignmentOrigin {
+    batch: String,
+    ploidy: PloidyInput,
+    manifest_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -224,9 +230,20 @@ impl Batch {
         workers: usize,
         token: String,
         lease_ttl: Option<Duration>,
-        alignment_batch: Option<String>,
+        origin: Option<AlignmentOrigin>,
     ) -> Result<Self> {
         let (manifest, sam_header) = load_jobs(&root)?;
+        if let Some(origin) = &origin {
+            ensure!(
+                manifest.alignment_manifest_sha256 == origin.manifest_sha256,
+                "SOLID pileup manifest does not match its sealed alignment manifest"
+            );
+            ensure!(
+                origin.ploidy.is_legacy() || manifest.ploidy == origin.ploidy,
+                "SOLID pileup ploidy does not match its alignment batch"
+            );
+        }
+        let alignment_batch = origin.map(|origin| origin.batch);
         ensure!(
             root.join(RESULTS_NAME).is_dir(),
             "missing SOLID results directory"
@@ -597,13 +614,8 @@ impl Progress {
 fn batch_id(root: &Path) -> Result<String> {
     let path = root.join(BATCH_NAME);
     if !path.try_exists()? {
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|error| anyhow::anyhow!("generate SOLID batch ID: {error}"))?;
         let mut temporary = NamedTempFile::new_in(root)?;
-        for byte in bytes {
-            write!(temporary, "{byte:02x}")?;
-        }
+        temporary.write_all(new_batch_id()?.as_bytes())?;
         temporary.as_file().sync_all()?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => {}

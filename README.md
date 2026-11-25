@@ -107,6 +107,11 @@ select the same HTTPS server URL and token, and assign worker indices `0`,
 To resume after a coordinator restart, use the same job directory, output,
 token and worker count. Clients can have different local paths for their
 copies of the reference and index.
+Newly prepared batches record whether they use a custom ploidy file and, when
+present, its SHA-256. The coordinator checks that saved windows belong to the
+same sealed alignment manifest before resuming. Keep the alignment directory
+and its `pileup` subdirectory together when restoring a backup. Older manifests
+remain readable with the checks supported by their format.
 Use trusted workers running matching builds. The coordinator checks uploaded
 files and lease ownership. Each completed range has one accepted VCF;
 independently recomputing ranges on multiple machines requires a separate check.

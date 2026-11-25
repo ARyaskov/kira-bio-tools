@@ -1,7 +1,8 @@
+use super::super::{PloidyInput, fingerprint_file};
 use super::LeaseQueue;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,14 +14,37 @@ use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 use tiny_http::{Method, Request, Response, ResponseBox, StatusCode};
 
-use super::{Batch, MAX_RESULT_BYTES, batch_id, content_type, download, header, same_bytes, text};
+use super::{
+    AlignmentOrigin, Batch, MAX_RESULT_BYTES, batch_id, content_type, download, header, same_bytes,
+    text,
+};
 
 #[derive(Deserialize)]
 struct Input {
     version: u32,
+    #[serde(default)]
+    ploidy: PloidyInput,
+    source_id: Option<String>,
+    #[serde(skip)]
+    sealed_sha256: Option<String>,
     jobs: Vec<Reads>,
     settings: Settings,
     sealed: bool,
+}
+
+impl Input {
+    fn read(root: &Path) -> Result<Self> {
+        let mut source = File::open(root.join("alignment.json"))?;
+        let mut input: Self = serde_json::from_reader(BufReader::new(&mut source))?;
+        input
+            .ploidy
+            .validate_alignment_id(input.source_id.as_deref())?;
+        if input.sealed && !input.ploidy.is_legacy() {
+            source.rewind()?;
+            input.sealed_sha256 = Some(fingerprint_file(source)?);
+        }
+        Ok(input)
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -62,9 +86,9 @@ impl AlignmentBatch {
         token: String,
         lease_ttl: Option<Duration>,
     ) -> Result<Self> {
-        let input: Input =
-            serde_json::from_reader(BufReader::new(File::open(root.join("alignment.json"))?))?;
+        let input = Input::read(&root)?;
         ensure!(input.version == 1, "unsupported SOLID alignment format");
+        input.ploidy.validate(&root)?;
         let header = sam::io::Reader::new(BufReader::new(File::open(root.join("header.sam"))?))
             .read_header()?;
         let window_len = input.settings.window_mb.saturating_mul(1_000_000);
@@ -116,11 +140,7 @@ impl AlignmentBatch {
                 !self.root.join("prepare.failed").try_exists()?,
                 "SOLID FASTQ preparation failed"
             );
-            let read = || -> Result<Input> {
-                Ok(serde_json::from_reader(BufReader::new(File::open(
-                    self.root.join("alignment.json"),
-                )?))?)
-            };
+            let read = || Input::read(&self.root);
             let mut next = read()?;
             if !next.sealed {
                 let lock = File::open(self.root.join("prepare.lock"))
@@ -140,6 +160,8 @@ impl AlignmentBatch {
             }
             ensure!(
                 next.version == state.input.version
+                    && next.ploidy == state.input.ploidy
+                    && next.source_id == state.input.source_id
                     && next.settings == state.input.settings
                     && next.jobs.starts_with(&state.input.jobs),
                 "published alignment assignment changed"
@@ -154,6 +176,14 @@ impl AlignmentBatch {
     }
 
     pub(super) fn pileup(&self) -> Result<Batch> {
+        let origin = {
+            let state = self.state.lock().unwrap();
+            AlignmentOrigin {
+                batch: self.identifier.clone(),
+                ploidy: state.input.ploidy.clone(),
+                manifest_sha256: state.input.sealed_sha256.clone(),
+            }
+        };
         let jobs = self.root.join("pileup");
         if !jobs.join("manifest.json").try_exists()? {
             super::super::alignment::collect_windows(&self.root, &jobs)?;
@@ -164,7 +194,7 @@ impl AlignmentBatch {
             self.workers,
             self.token.clone(),
             self.lease_ttl,
-            Some(self.identifier.clone()),
+            Some(origin),
         )
     }
 
@@ -362,6 +392,31 @@ mod tests {
     use tiny_http::{Header, TestRequest};
 
     #[test]
+    fn coordinator_checks_ploidy_before_resuming_alignment() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut manifest = json!({
+            "version": 1, "source_id": "1".repeat(32), "ploidy": { "sha256": "0".repeat(64) }, "jobs": [], "sealed": true,
+            "settings": { "window_mb": 1, "bam_markdup": false }
+        });
+        fs::write(root.join("alignment.json"), manifest.to_string()).unwrap();
+        fs::write(root.join("ploidy.txt"), b"* * * F 1\n").unwrap();
+        let error = AlignmentBatch::open(
+            root.to_owned(),
+            root.join("out.vcf"),
+            3,
+            "test".into(),
+            None,
+        )
+        .err()
+        .expect("changed ploidy must prevent restart");
+        assert!(error.to_string().contains("ploidy file SHA-256 mismatch"));
+        manifest.as_object_mut().unwrap().remove("ploidy");
+        fs::write(root.join("alignment.json"), manifest.to_string()).unwrap();
+        assert!(Input::read(root).is_err());
+    }
+
+    #[test]
     fn workers_discover_new_read_shards_until_the_manifest_is_sealed() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -502,7 +557,11 @@ mod tests {
                 ),
             )?;
         }
-        super::super::super::alignment::prepare(&root, std::num::NonZeroUsize::MIN, settings)?;
+        super::super::super::alignment::prepare(
+            &root,
+            std::num::NonZeroUsize::MIN,
+            settings.clone(),
+        )?;
         let open = || Service::open(root.clone(), output.clone(), 2, "token".into(), None);
         let assignment = |service: &Service| -> Result<Value> {
             let mut request = TestRequest::new()
@@ -526,6 +585,24 @@ mod tests {
         let resumed = open()?;
         resumed.advance()?;
         assert_eq!(assignment(&resumed)?, pileup);
+        drop(resumed);
+
+        let other = dir.join("other");
+        super::super::super::alignment::prepare(&other, std::num::NonZeroUsize::MIN, settings)?;
+        super::super::super::alignment::collect_windows(&other, &other.join("pileup"))?;
+        fs::rename(root.join("pileup"), dir.join("saved-pileup"))?;
+        fs::rename(other.join("pileup"), root.join("pileup"))?;
+        let swapped = dir.join("swapped.vcf");
+        let restarted = Service::open(root.clone(), swapped.clone(), 2, "token".into(), None)?;
+        let error = restarted
+            .advance()
+            .expect_err("a different alignment's pileup must prevent resuming");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match its sealed alignment manifest")
+        );
+        assert!(!swapped.exists());
         Ok(())
     }
 }
