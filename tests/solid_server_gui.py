@@ -91,7 +91,9 @@ def main():
     parser = argparse.ArgumentParser()
     for flag in ["cli", "gui", "workdir"]:
         parser.add_argument(f"--{flag}", required=True, type=Path)
-    parser.add_argument("--disconnect", action="store_true")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--disconnect", action="store_true")
+    scenario.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     cli, gui = args.cli.resolve(strict=True), args.gui.resolve(strict=True)
     args.workdir.mkdir(parents=True, exist_ok=True)
@@ -109,6 +111,11 @@ def main():
     for label, options in [("whole", ["-o", whole]), ("export", ["--window-mb", "1", "--export-jobs", jobs])]:
         with (folder / f"{label}.log").open("wb") as log:
             subprocess.run(command + options, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+
+    if args.verify:
+        from solid_worker_verification import check_verification
+        check_verification(cli, gui, folder, jobs, reference, whole, env)
+        return
 
     if args.disconnect:
         from solid_worker_disconnect import check_disconnected_worker

@@ -36,6 +36,7 @@ impl PileupAffinity {
         client: &str,
         now: Instant,
         ttl: Duration,
+        eligible: impl Fn(usize, usize) -> bool,
     ) -> Option<usize> {
         let cached = &mut self.cached[worker];
         let previous_task = match cached.as_mut() {
@@ -56,15 +57,16 @@ impl PileupAffinity {
             .zip(&self.cached)
             .enumerate()
             .filter(|&(index, _)| index != worker)
-            .filter_map(|(_, (lease, cached))| {
-                if let (Some(_), Some(lease)) = (previous_task, lease) {
+            .filter_map(|(slot, (lease, cached))| {
+                let task = if let (Some(_), Some(lease)) = (previous_task, lease) {
                     Some(lease.task)
                 } else {
                     cached
                         .as_ref()
                         .filter(|cached| now < cached.until)
                         .map(|cached| cached.task)
-                }
+                };
+                task.map(|task| (slot, task))
             })
             .collect();
         let max_saved = previous_task.map_or(0, |previous| {
@@ -74,6 +76,9 @@ impl PileupAffinity {
         });
         let mut best = None;
         for (index, &task) in pending.iter().enumerate() {
+            if !eligible(worker, task) {
+                continue;
+            }
             let saved =
                 previous_task.map_or(0, |previous| saved_bytes(&self.windows, previous, task));
             if best.is_some_and(|(_, best_saved)| saved <= best_saved) {
@@ -81,9 +86,9 @@ impl PileupAffinity {
             }
             let until = &mut self.defer_until[task];
             if until.is_none_or(|until| now < until)
-                && peer_tasks
-                    .iter()
-                    .any(|&peer| saved_bytes(&self.windows, peer, task) > saved)
+                && peer_tasks.iter().any(|&(slot, peer)| {
+                    eligible(slot, task) && saved_bytes(&self.windows, peer, task) > saved
+                })
             {
                 until.get_or_insert(now + PILEUP_AFFINITY_GRACE.min(ttl));
                 continue;
@@ -108,7 +113,7 @@ pub(super) struct LeaseQueue {
     ttl: Duration,
     pending: VecDeque<usize>,
     workers: Vec<Option<Lease>>,
-    receipts: Vec<Option<(usize, String)>>,
+    receipts: Vec<Vec<(usize, String)>>,
     affinity: Option<PileupAffinity>,
 }
 
@@ -143,7 +148,7 @@ impl LeaseQueue {
     pub(super) fn discover(&mut self, complete: &[bool]) {
         self.pending
             .extend((self.receipts.len()..complete.len()).filter(|&id| !complete[id]));
-        self.receipts.resize_with(complete.len(), || None);
+        self.receipts.resize_with(complete.len(), Vec::new);
     }
 
     fn claim(&mut self, worker: usize, client: &str, now: Instant) -> Result<Option<&Lease>> {
@@ -152,12 +157,22 @@ impl LeaseQueue {
                 self.pending.push_front(slot.take().unwrap().task);
             }
         }
+        let eligible =
+            |slot, task: usize| !self.receipts[task].iter().any(|(owner, _)| *owner == slot);
         let index = if self.workers[worker].is_some() {
             None
         } else if let Some(affinity) = &mut self.affinity {
-            affinity.select(&self.pending, &self.workers, worker, client, now, self.ttl)
+            affinity.select(
+                &self.pending,
+                &self.workers,
+                worker,
+                client,
+                now,
+                self.ttl,
+                eligible,
+            )
         } else {
-            (!self.pending.is_empty()).then_some(0)
+            self.pending.iter().position(|&task| eligible(worker, task))
         };
         let slot = &mut self.workers[worker];
         if let Some(index) = index {
@@ -203,26 +218,43 @@ impl LeaseQueue {
         now: Instant,
     ) -> bool {
         let Some(token) = token else { return false };
-        self.receipts
-            .get(task)
-            .and_then(Option::as_ref)
-            .is_some_and(|(owner, key)| *owner == worker && key == token)
+        self.receipted(worker, task, token)
             || self.active_task(worker, Some(token), now) == Some(task)
     }
 
+    pub(super) fn receipted(&self, worker: usize, task: usize, token: &str) -> bool {
+        self.receipts.get(task).is_some_and(|receipts| {
+            receipts
+                .iter()
+                .any(|(owner, key)| *owner == worker && key == token)
+        })
+    }
+
+    pub(super) fn restore_receipt(&mut self, task: usize, worker: usize, token: String) {
+        self.receipts[task].push((worker, token));
+    }
+
     pub(super) fn finish(&mut self, worker: usize, task: usize) {
-        if self.receipts[task].is_none() {
-            let lease = self.workers[worker]
-                .take()
-                .expect("completed task has an active lease");
-            if let Some(affinity) = &mut self.affinity {
-                affinity.cached[worker] = Some(CachedJob {
-                    task,
-                    client: lease.client,
-                    until: lease.until,
-                });
-            }
-            self.receipts[task] = Some((worker, lease.token));
+        self.finish_replica(worker, task, false);
+    }
+
+    pub(super) fn finish_replica(&mut self, worker: usize, task: usize, pending: bool) {
+        let slot = &mut self.workers[worker];
+        if !slot.as_ref().is_some_and(|lease| lease.task == task) {
+            return;
+        }
+        let lease = slot.take().unwrap();
+        if let Some(affinity) = &mut self.affinity {
+            affinity.cached[worker] = Some(CachedJob {
+                task,
+                client: lease.client,
+                until: lease.until,
+            });
+            affinity.defer_until[task] = None;
+        }
+        self.restore_receipt(task, worker, lease.token);
+        if pending {
+            self.pending.push_front(task);
         }
     }
 
@@ -232,6 +264,7 @@ impl LeaseQueue {
         worker: usize,
         route: &str,
         finished: bool,
+        disagreement: Option<usize>,
         files: impl FnOnce(usize) -> Vec<String>,
     ) -> Result<ResponseBox> {
         if *request.method() != Method::Post {
@@ -251,7 +284,17 @@ impl LeaseQueue {
                 Some(lease) => {
                     serde_json::json!({"task":lease.task, "lease":lease.token,"ttl_seconds":ttl,"files":files(lease.task)})
                 }
-                None => serde_json::json!({"task":null,"finished":finished}),
+                None => {
+                    if let Some(task) = disagreement {
+                        return Ok(text(
+                            409,
+                            format!(
+                                "Three SOLID verification results disagree for range {task}; publication blocked"
+                            ),
+                        ));
+                    }
+                    serde_json::json!({"task":null,"finished":finished})
+                }
             };
             return Ok(Response::from_data(serde_json::to_vec(&result)?)
                 .with_header(content_type("application/json"))
@@ -266,10 +309,11 @@ impl LeaseQueue {
         if !matches!(action, "renew" | "release") {
             return Ok(text(404, "unknown lease operation"));
         }
-        if !self.allows(worker, task, header(request, "X-Kira-Solid-Lease"), now) {
+        let token = header(request, "X-Kira-Solid-Lease");
+        if !self.allows(worker, task, token, now) {
             return Ok(text(412, "SOLID lease expired or replaced"));
         }
-        if self.receipts[task].is_none() {
+        if self.active_task(worker, token, now) == Some(task) {
             if action == "renew" {
                 self.workers[worker].as_mut().unwrap().until = now + self.ttl;
             } else {

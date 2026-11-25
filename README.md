@@ -125,9 +125,17 @@ present, its SHA-256. The coordinator checks that saved windows belong to the
 same sealed alignment manifest before resuming. Keep the alignment directory
 and its `pileup` subdirectory together when restoring a backup. Older manifests
 remain readable with the checks supported by their format.
-Use trusted workers running matching builds. The coordinator checks uploaded
-files and lease ownership. Each completed range has one accepted VCF;
-independently recomputing ranges on multiple machines requires a separate check.
+Use matching builds on all workers. To enable independent verification
+before the first pileup result is accepted, add
+`--verify-percent 25` to `solid-jobs serve --workers 3`. This selects a
+quarter of the pileup ranges, rounded up. Set it to 100 to check every range.
+The default for a new batch is 0. Two distinct worker indices must return
+byte-identical VCFs for each selected range. After a mismatch, a third index
+computes the range. An unavailable reviewer leaves the range pending. Three
+different answers block publication of the combined VCF.
+The server retains the verification policy and votes on disk across restarts.
+Use one index per trusted machine. A shared server token authenticates the
+group; worker indices identify votes and do not establish machine identity.
 
 To simulate the three workers on one computer, use the loopback server URL
 and give each GUI process its own `KIRA_BT_DISTRIBUTED_CLIENT_DATA_DIR`
@@ -138,6 +146,9 @@ To verify two local GUI clients against ordinary SOLID, run
 `python tests/solid_server_gui.py --cli path/to/kira-bt --gui path/to/kira-bt-distributed-client --workdir path/to/artifacts`.
 For three clients, including a worker disconnect and coordinator restart, run
 `python tests/solid_three_client_gui.py --cli path/to/kira-bt --gui path/to/kira-bt-distributed-client --workdir path/to/artifacts`.
+To test a disagreement with three GUI clients, pass `--verify` to
+`tests/solid_server_gui.py`. The test changes the first submitted QUAL for
+one range and compares the final VCF with ordinary SOLID.
 
 ## Runtime Flags
 

@@ -175,7 +175,7 @@ impl AlignmentBatch {
         Ok(true)
     }
 
-    pub(super) fn pileup(&self) -> Result<Batch> {
+    pub(super) fn pileup(&self, policy: Option<&super::Policy>) -> Result<Batch> {
         let origin = {
             let state = self.state.lock().unwrap();
             AlignmentOrigin {
@@ -195,6 +195,7 @@ impl AlignmentBatch {
             self.token.clone(),
             self.lease_ttl,
             Some(origin),
+            policy,
         )
     }
 
@@ -264,7 +265,7 @@ impl AlignmentBatch {
         let mut state = self.state.lock().unwrap();
         if route == "claim" || route.starts_with("renew/") || route.starts_with("release/") {
             if let Some(queue) = &mut state.leases {
-                return queue.endpoint(request, worker, route, false, |_| Vec::new());
+                return queue.endpoint(request, worker, route, false, None, |_| Vec::new());
             }
             return Ok(text(404, "static worker assignment"));
         }
@@ -562,7 +563,7 @@ mod tests {
             std::num::NonZeroUsize::MIN,
             settings.clone(),
         )?;
-        let open = || Service::open(root.clone(), output.clone(), 2, "token".into(), None);
+        let open = || Service::open(root.clone(), output.clone(), 2, "token".into(), None, None);
         let assignment = |service: &Service| -> Result<Value> {
             let mut request = TestRequest::new()
                 .with_path("/v1/workers/0/assignment")
@@ -593,7 +594,8 @@ mod tests {
         fs::rename(root.join("pileup"), dir.join("saved-pileup"))?;
         fs::rename(other.join("pileup"), root.join("pileup"))?;
         let swapped = dir.join("swapped.vcf");
-        let restarted = Service::open(root.clone(), swapped.clone(), 2, "token".into(), None)?;
+        let restarted =
+            Service::open(root.clone(), swapped.clone(), 2, "token".into(), None, None)?;
         let error = restarted
             .advance()
             .expect_err("a different alignment's pileup must prevent resuming");

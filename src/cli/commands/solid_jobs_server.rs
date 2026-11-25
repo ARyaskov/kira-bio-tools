@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,9 @@ mod alignment;
 #[path = "solid_job_leases.rs"]
 mod leases;
 use leases::LeaseQueue;
+#[path = "solid_job_verification.rs"]
+mod verification;
+use verification::{Decision, Policy, Verification};
 
 struct PileupTask {
     contig: Option<Vec<u8>>,
@@ -62,6 +65,7 @@ struct Progress {
     complete: Vec<bool>,
     header: Option<Vec<u8>>,
     published: bool,
+    verification: Option<Verification>,
 }
 
 struct Batch {
@@ -76,6 +80,7 @@ struct Batch {
     shared_files: BTreeMap<&'static str, PathBuf>,
     shards: Vec<Vec<usize>>,
     progress: Mutex<Progress>,
+    _coordinator: Option<File>,
 }
 
 pub(super) fn serve(
@@ -86,6 +91,7 @@ pub(super) fn serve(
     token: String,
     static_alignment: bool,
     alignment_lease_seconds: u64,
+    verify_percent: Option<u8>,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_WORKERS).contains(&workers),
@@ -101,6 +107,7 @@ pub(super) fn serve(
         workers,
         token,
         (!static_alignment).then(|| Duration::from_secs(alignment_lease_seconds)),
+        verify_percent,
     )?;
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
@@ -118,6 +125,8 @@ struct Service {
     alignment: Option<alignment::AlignmentBatch>,
     pileup: OnceLock<Batch>,
     merge: Mutex<Merge>,
+    verification: Option<Policy>,
+    _coordinator: File,
 }
 
 #[derive(Default)]
@@ -133,20 +142,33 @@ impl Service {
         workers: usize,
         token: String,
         lease_ttl: Option<Duration>,
+        verify_percent: Option<u8>,
     ) -> Result<Self> {
+        let coordinator = lock_coordinator(&root)?;
+        let verification = Policy::open(&root, verify_percent, workers, lease_ttl.is_some())?;
         let pileup = OnceLock::new();
         let alignment = if root.join("alignment.json").try_exists()? {
             Some(alignment::AlignmentBatch::open(
                 root, output, workers, token, lease_ttl,
             )?)
         } else {
-            let _ = pileup.set(Batch::open(root, output, workers, token, lease_ttl, None)?);
+            let _ = pileup.set(Batch::open(
+                root,
+                output,
+                workers,
+                token,
+                lease_ttl,
+                None,
+                verification.as_ref(),
+            )?);
             None
         };
         Ok(Self {
             alignment,
             pileup,
             merge: Mutex::default(),
+            verification,
+            _coordinator: coordinator,
         })
     }
 
@@ -183,7 +205,7 @@ impl Service {
             && merge.failures < 3
             && merge.retry_after.is_none_or(|next| next <= Instant::now())
         {
-            match alignment.pileup() {
+            match alignment.pileup(self.verification.as_ref()) {
                 Ok(batch) => {
                     let _ = self.pileup.set(batch);
                 }
@@ -199,6 +221,17 @@ impl Service {
         }
         Ok(())
     }
+}
+
+fn lock_coordinator(root: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("server-coordinator.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("lock SOLID coordinator for {}", root.display()))?;
+    Ok(lock)
 }
 
 fn serve_requests(server: &Server, service: &Service) {
@@ -231,7 +264,13 @@ impl Batch {
         token: String,
         lease_ttl: Option<Duration>,
         origin: Option<AlignmentOrigin>,
+        policy: Option<&Policy>,
     ) -> Result<Self> {
+        let coordinator = if origin.is_some() {
+            Some(lock_coordinator(&root)?)
+        } else {
+            None
+        };
         let (manifest, sam_header) = load_jobs(&root)?;
         if let Some(origin) = &origin {
             ensure!(
@@ -244,6 +283,11 @@ impl Batch {
             );
         }
         let alignment_batch = origin.map(|origin| origin.batch);
+        let lease_ttl = lease_ttl.filter(|_| alignment_batch.is_some() || manifest.version >= 2);
+        ensure!(
+            policy.is_none() || lease_ttl.is_some(),
+            "SOLID verification requires leased coordinate ranges"
+        );
         ensure!(
             root.join(RESULTS_NAME).is_dir(),
             "missing SOLID results directory"
@@ -263,6 +307,7 @@ impl Batch {
             complete: vec![false; manifest.jobs.len()],
             header: None,
             published: false,
+            verification: None,
         };
         for (task, job) in manifest.jobs.iter().enumerate() {
             shards[task % workers].push(task);
@@ -312,8 +357,44 @@ impl Batch {
                 windows: inputs,
             });
         }
-        if let Some(ttl) = lease_ttl.filter(|_| alignment_batch.is_some() || manifest.version >= 2)
-        {
+        let identifier = batch_id(&root)?;
+        if let Some(policy) = policy {
+            let verification = Verification::open(&root, &identifier, policy, tasks.len())?;
+            for (task, input) in tasks.iter().enumerate() {
+                if !verification.sampled(task) {
+                    continue;
+                }
+                for vote in verification.votes(task) {
+                    validate_result(
+                        &File::open(&vote.path)?,
+                        input.contig.as_deref(),
+                        input.range,
+                        &manifest.sample,
+                    )
+                    .with_context(|| {
+                        format!("invalid saved SOLID verification vote for range {task}")
+                    })?;
+                }
+                let destination = result_path(&root, task);
+                if let Decision::Winner(winner) = verification.decision(task) {
+                    verification.publish(task, winner, &destination)?;
+                    let header = validate_result(
+                        &File::open(destination)?,
+                        input.contig.as_deref(),
+                        input.range,
+                        &manifest.sample,
+                    )?;
+                    progress.record(task, header)?;
+                } else {
+                    ensure!(
+                        !progress.complete[task],
+                        "verified SOLID range {task} has a saved VCF without a majority of votes"
+                    );
+                }
+            }
+            progress.verification = Some(verification);
+        }
+        if let Some(ttl) = lease_ttl {
             let inputs: BTreeMap<_, _> = windows
                 .iter()
                 .enumerate()
@@ -331,14 +412,22 @@ impl Batch {
                         .collect()
                 })
                 .collect();
-            progress.leases = Some(LeaseQueue::for_pileup(
-                workers,
-                ttl,
-                &progress.complete,
-                task_inputs,
-            ));
+            let mut runnable = progress.complete.clone();
+            if let Some(verification) = &progress.verification {
+                for (task, done) in runnable.iter_mut().enumerate() {
+                    *done |= verification.disagreement(task);
+                }
+            }
+            let mut queue = LeaseQueue::for_pileup(workers, ttl, &runnable, task_inputs);
+            if let Some(verification) = &progress.verification {
+                for task in 0..tasks.len() {
+                    for vote in verification.votes(task) {
+                        queue.restore_receipt(task, vote.worker, vote.token.clone());
+                    }
+                }
+            }
+            progress.leases = Some(queue);
         }
-        let identifier = batch_id(&root)?;
         if output.try_exists()? {
             ensure!(
                 output.is_file() && progress.complete.iter().all(|&done| done),
@@ -362,12 +451,39 @@ impl Batch {
             shared_files,
             shards,
             progress: Mutex::new(progress),
+            _coordinator: coordinator,
         };
         batch.collect_if_complete(&mut batch.progress.lock().unwrap())?;
         Ok(batch)
     }
 
     fn collect_if_complete(&self, progress: &mut Progress) -> Result<()> {
+        if let Some(verification) = &progress.verification {
+            for (task, input) in self.tasks.iter().enumerate() {
+                if !progress.complete[task]
+                    && let Decision::Winner(winner) = verification.decision(task)
+                {
+                    let destination = result_path(&self.root, task);
+                    let candidate = &verification.votes(task)[winner].path;
+                    let header = validate_result(
+                        &File::open(candidate)?,
+                        input.contig.as_deref(),
+                        input.range,
+                        &self.sample,
+                    )?;
+                    ensure!(
+                        progress
+                            .header
+                            .as_ref()
+                            .is_none_or(|known| *known == header),
+                        "SOLID verification majority header for range {task} differs from the batch"
+                    );
+                    verification.publish(task, winner, &destination)?;
+                    choose_header(&mut progress.header, task, header)?;
+                    progress.complete[task] = true;
+                }
+            }
+        }
         if !progress.published && progress.complete.iter().all(|&done| done) {
             collect(&self.root, &self.output).context("collect distributed SOLID VCF")?;
             progress.published = true;
@@ -415,8 +531,12 @@ impl Batch {
                 self.collect_if_complete(&mut progress)?;
             }
             let finished = progress.published;
+            let disagreement = progress
+                .verification
+                .as_ref()
+                .and_then(Verification::first_disagreement);
             if let Some(queue) = &mut progress.leases {
-                return queue.endpoint(request, worker, action, finished, |task| {
+                return queue.endpoint(request, worker, action, finished, disagreement, |task| {
                     self.tasks[task].windows.clone()
                 });
             }
@@ -554,15 +674,44 @@ impl Batch {
         };
         temporary.as_file().sync_all()?;
         let mut progress = self.progress.lock().unwrap();
-        if progress.leases.as_ref().is_some_and(|q| {
-            !q.allows(
+        let token = header(request, "X-Kira-Solid-Lease");
+        if progress
+            .leases
+            .as_ref()
+            .is_some_and(|q| !q.allows(worker, task, token, Instant::now()))
+        {
+            return Ok(text(412, "SOLID lease expired or replaced"));
+        }
+        if let Some(verification) = progress.verification.as_ref().filter(|v| v.sampled(task)) {
+            let token = token.context("missing SOLID verification lease")?;
+            if let Some(vote) = verification
+                .votes(task)
+                .iter()
+                .find(|vote| vote.worker == worker && vote.token == token)
+                && progress
+                    .leases
+                    .as_ref()
+                    .unwrap()
+                    .receipted(worker, task, token)
+            {
+                return replay_upload(&mut temporary, &vote.path);
+            }
+            let decision = progress
+                .verification
+                .as_mut()
+                .unwrap()
+                .accept(task, worker, token, temporary)?;
+            progress.leases.as_mut().unwrap().finish_replica(
                 worker,
                 task,
-                header(request, "X-Kira-Solid-Lease"),
-                Instant::now(),
-            )
-        }) {
-            return Ok(text(412, "SOLID lease expired or replaced"));
+                decision == Decision::Pending,
+            );
+            if decision == Decision::Disagreement {
+                eprintln!(
+                    "SOLID verification failed for range {task}: three workers returned different results"
+                );
+            }
+            return Ok(Response::empty(StatusCode(204)).boxed());
         }
         if progress
             .header
@@ -598,17 +747,22 @@ impl Batch {
 
 impl Progress {
     fn record(&mut self, task: usize, header: Vec<u8>) -> Result<()> {
-        if let Some(previous) = &self.header {
-            ensure!(
-                *previous == header,
-                "header of SOLID job {task} differs from the batch"
-            );
-        } else {
-            self.header = Some(header);
-        }
+        choose_header(&mut self.header, task, header)?;
         self.complete[task] = true;
         Ok(())
     }
+}
+
+fn choose_header(known: &mut Option<Vec<u8>>, task: usize, header: Vec<u8>) -> Result<()> {
+    if let Some(previous) = known {
+        ensure!(
+            *previous == header,
+            "header of SOLID job {task} differs from the batch"
+        );
+    } else {
+        *known = Some(header);
+    }
+    Ok(())
 }
 
 fn batch_id(root: &Path) -> Result<String> {
@@ -767,6 +921,159 @@ mod tests {
     }
 
     #[test]
+    fn sampled_results_require_distinct_workers_and_survive_restart() -> Result<()> {
+        use crate::cli::args::SolidArgs;
+        use clap::Parser;
+        use serde_json::{Value, json};
+
+        for alternatives in [("C", "C"), ("G", "C"), ("G", "T")] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let output = root.join("merged.vcf");
+            let settings = SolidArgs::try_parse_from([
+                "solid",
+                "--aligner-ref",
+                "ref",
+                "--aligner-r1",
+                "r1",
+                "--window-mb",
+                "1",
+                "--mpileup-max-depth",
+                "12",
+                "-o",
+                "unused.vcf",
+            ])?;
+            fs::create_dir(root.join(RESULTS_NAME))?;
+            fs::write(
+                root.join(HEADER_NAME),
+                b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10\n",
+            )?;
+            fs::write(
+                root.join(MANIFEST_NAME),
+                serde_json::to_vec(&json!({
+                    "version": 2, "reference_sha256": "", "settings": settings, "sample": "sample",
+                    "has_ploidy_file": false, "jobs": [{
+                        "ref_id": 0, "range": [1, 10], "read_starts": [1, 10],
+                        "windows": [{"index": 0, "records": 1}]
+                    }]
+                }))?,
+            )?;
+            let ttl = Some(Duration::from_secs(60));
+            let open = |percent| {
+                Service::open(
+                    root.to_owned(),
+                    output.clone(),
+                    3,
+                    "test-token".into(),
+                    ttl,
+                    percent,
+                )
+            };
+            let ordinary_coordinator = open(None)?;
+            let error = open(Some(100))
+                .err()
+                .expect("a second coordinator must not change verification");
+            assert!(error.to_string().contains("lock SOLID coordinator"));
+            drop(ordinary_coordinator);
+            let mut service = open(Some(100))?;
+            let batch = batch_id(root)?;
+            let claim = |service: &Service, worker, session: &str| -> Result<(u16, Value)> {
+                let url = format!("/v1/workers/{worker}/pileup/claim");
+                let mut request = authorized(Method::Post, &url, &batch)
+                    .with_header(Header::from_bytes("X-Kira-Solid-Client", session).unwrap())
+                    .into();
+                let reply = service.route(&mut request)?;
+                let status = reply.status_code().0;
+                let value = if status == 200 {
+                    serde_json::from_reader(reply.into_reader())?
+                } else {
+                    Value::Null
+                };
+                Ok((status, value))
+            };
+            let upload = |service: &Service, worker, lease: &str, alt| -> Result<u16> {
+                let url = format!("/v1/workers/{worker}/results/0");
+                macro_rules! result {
+                    ($alt:literal) => {
+                        concat!(
+                            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n",
+                            "chr1\t1\t.\tA\t", $alt, "\t20\tPASS\t.\tGT\t0/1\n"
+                        )
+                    };
+                }
+                let body = match alt {
+                    "C" => result!("C"),
+                    "G" => result!("G"),
+                    "T" => result!("T"),
+                    _ => unreachable!(),
+                };
+                let mut request = authorized(Method::Put, &url, &batch)
+                    .with_header(Header::from_bytes("X-Kira-Solid-Lease", lease).unwrap())
+                    .with_body(body)
+                    .into();
+                Ok(service.route(&mut request)?.status_code().0)
+            };
+
+            let first = claim(&service, 0, "first")?.1;
+            assert_eq!(first["task"], 0);
+            let lease = first["lease"].as_str().unwrap();
+            assert_eq!(upload(&service, 0, lease, "C")?, 204);
+            assert!(claim(&service, 0, "another-session")?.1["task"].is_null());
+            assert!(!result_path(root, 0).exists());
+            drop(service);
+            assert!(open(Some(0)).is_err());
+            service = open(None)?;
+            assert!(claim(&service, 0, "first-restarted")?.1["task"].is_null());
+            assert_eq!(upload(&service, 0, lease, "C")?, 204);
+            assert_eq!(upload(&service, 0, lease, "T")?, 409);
+            assert_eq!(upload(&service, 1, lease, "C")?, 412);
+
+            let second = claim(&service, 1, "second")?.1;
+            assert_eq!(second["task"], 0);
+            assert_eq!(
+                upload(
+                    &service,
+                    1,
+                    second["lease"].as_str().unwrap(),
+                    alternatives.0
+                )?,
+                204
+            );
+            service.advance()?;
+            if alternatives.0 != "C" {
+                assert!(!output.exists());
+                assert!(claim(&service, 1, "second")?.1["task"].is_null());
+                drop(service);
+                service = open(None)?;
+                let third = claim(&service, 2, "third")?.1;
+                assert_eq!(third["task"], 0);
+                assert_eq!(
+                    upload(
+                        &service,
+                        2,
+                        third["lease"].as_str().unwrap(),
+                        alternatives.1
+                    )?,
+                    204
+                );
+                drop(service);
+                service = open(None)?;
+                service.advance()?;
+            }
+            if alternatives.1 == "T" {
+                assert_eq!(claim(&service, 0, "first")?.0, 409);
+                assert!(!output.exists());
+                assert!(!result_path(root, 0).exists());
+            } else {
+                assert_eq!(claim(&service, 0, "first")?.1["finished"], true);
+                assert!(fs::read_to_string(&output)?.contains("chr1\t1\t.\tA\tC\t"));
+                assert_eq!(upload(&service, 0, lease, "C")?, 204);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_routes_validate_batch_and_publish_only_valid_idempotent_results() {
         const URL: &str = "/v1/workers/0/results/0";
         const VCF: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nchr1\t1\t.\tA\tC\t20\tPASS\t.\tGT\t0/1\n";
@@ -818,7 +1125,9 @@ mod tests {
                 complete: vec![false, false],
                 header: None,
                 published: false,
+                verification: None,
             }),
+            _coordinator: None,
         };
         assert_eq!(batch_id(&root).unwrap(), batch.identifier);
         let status =

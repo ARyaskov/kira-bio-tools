@@ -111,6 +111,12 @@ enum SolidJobsCommand {
             help = "Reassign an alignment shard or pileup range after this many seconds without renewal"
         )]
         alignment_lease_seconds: u64,
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(0..=100),
+            help = "Percentage of pileup ranges independently checked by at least two of three workers (new batches default to 0; restarts inherit the saved setting)"
+        )]
+        verify_percent: Option<u8>,
     },
 }
 
@@ -263,6 +269,7 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             token,
             static_alignment,
             alignment_lease_seconds,
+            verify_percent,
         } => server::serve(
             jobs,
             output,
@@ -271,6 +278,7 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             token,
             static_alignment,
             alignment_lease_seconds,
+            verify_percent,
         ),
     }
 }
