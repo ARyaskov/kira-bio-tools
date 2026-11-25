@@ -57,6 +57,9 @@ between samples.
 
 #### Distributed SOLID server
 
+The [three-PC HG002 chr20 runbook](scripts/hg002-lan/README.md) covers HTTPS setup,
+worker startup and timing an 8 Mb, max-depth 12 run against ordinary SOLID.
+
 To distribute paired-end alignment and window BAM export, prepare a fresh job directory.
 
 ```bash

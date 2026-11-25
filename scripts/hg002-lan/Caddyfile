@@ -1,0 +1,16 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$SOLID_LAN_IP:127.0.0.1}:8443 {
+	bind {$SOLID_LAN_IP:127.0.0.1}
+	tls internal
+	respond /healthz "SOLID HTTPS ready" 200
+	reverse_proxy 127.0.0.1:9020
+}
