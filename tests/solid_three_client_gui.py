@@ -10,6 +10,7 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 
 from solid_alignment_gui import PAIRS_PER_BATCH, READ_LENGTH, make_paired_fixture, run
 from solid_server_gui import start, text, wait_for
@@ -35,6 +36,7 @@ def check_recovery(cli, gui, folder, jobs, reference, whole, env):
     recover = threading.Event()
     unblock = threading.Event()
     begin_pileup = threading.Event()
+    coordinator_unavailable = threading.Event()
     state_lock = threading.Lock()
     accepted = {}
     previous_lease = {}
@@ -93,6 +95,7 @@ def check_recovery(cli, gui, folder, jobs, reference, whole, env):
                         reply = connection.getresponse()
                         payload = reply.read()
                 except OSError:
+                    coordinator_unavailable.set()
                     self.respond(503, b"coordinator restarting")
                     return
                 if reply.status == 204:
@@ -153,8 +156,10 @@ def check_recovery(cli, gui, folder, jobs, reference, whole, env):
         assert len(alignment_hashes) == JOBS
         server.terminate()
         server.wait(timeout=10)
-        server, server_log, address = launch_server("server-restarted")
         begin_pileup.set()
+        wait_for("clients to encounter the stopped coordinator", coordinator_unavailable.is_set, survivors)
+        time.sleep(6)
+        server, server_log, address = launch_server("server-restarted")
         for _, log in survivors:
             history = log.parent / "history.json"
             wait_for(f"{log.parent.name} to record completion", history.is_file,

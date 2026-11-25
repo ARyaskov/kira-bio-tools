@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use ureq::{Agent, Body, SendBody, http::Response};
@@ -848,7 +848,9 @@ fn transfer<T>(
     operation: &str,
     mut request: impl FnMut() -> Result<T, ureq::Error>,
 ) -> Result<T, String> {
-    for attempt in 1..=3 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut delay = 5;
+    loop {
         check_stop(stop).map_err(|error| error.to_string())?;
         match request() {
             Ok(value) => return Ok(value),
@@ -856,14 +858,17 @@ fn transfer<T>(
                 return Err("The server's FASTQ preparation was interrupted. Ask the operator to prepare the batch in a new directory and restart the server.".into());
             }
             Err(
-                ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::StatusCode(502..=504),
-            ) if attempt < 3 => {
-                pause(stop, 5 * attempt).map_err(|error| error.to_string())?;
+                ureq::Error::Io(_)
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::Timeout(_)
+                | ureq::Error::StatusCode(502..=504),
+            ) if Instant::now() + Duration::from_millis(100 * delay as u64) < deadline => {
+                pause(stop, delay).map_err(|error| error.to_string())?;
+                delay = (2 * delay).min(50);
             }
             Err(error) => return Err(format!("Could not {operation}: {error}")),
         }
     }
-    unreachable!()
 }
 
 fn pause(stop: &AtomicBool, intervals: usize) -> io::Result<()> {
