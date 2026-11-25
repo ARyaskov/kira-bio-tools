@@ -2,6 +2,7 @@ import http.client
 import json
 import re
 import threading
+from collections import Counter
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,13 +22,16 @@ def check_disconnected_worker(cli, gui, folder, jobs, reference, expected, env, 
         renewed = threading.Event()
         unblock = threading.Event()
         captured = {}
+        survivor_claims = {}
+        survivor_downloads = Counter()
 
         class DelayDownload(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def forward(self):
-                if (pileup and "/files/" in self.path and self.path.endswith(".bam")
+                if self.path.startswith("/v1/workers/0/") and (
+                        pileup and "/files/" in self.path and self.path.endswith(".bam")
                         or not pileup and "/alignment/reads/0/1" in self.path):
                     captured.update({k: v for k, v in self.headers.items()
                                      if k.lower() in {"authorization", "x-kira-solid-batch", "x-kira-solid-lease"}})
@@ -40,6 +44,14 @@ def check_disconnected_worker(cli, gui, folder, jobs, reference, expected, env, 
                     conn.request(self.command, self.path, body, headers)
                     reply = conn.getresponse()
                     data = reply.read()
+                    if pileup and self.path.startswith("/v1/workers/1/") and reply.status == 200:
+                        if self.path.endswith("/pileup/claim"):
+                            claim = json.loads(data)
+                            if claim.get("task") is not None:
+                                survivor_claims[claim["lease"]] = set(claim["files"])
+                        elif "/files/" in self.path and self.path.endswith(".bam"):
+                            name = self.path.split("/files/", 1)[1]
+                            survivor_downloads[self.headers["X-Kira-Solid-Lease"], name] += 1
                     stage = "pileup" if pileup else "alignment"
                     if f"/{stage}/renew/0" in self.path and reply.status == 204:
                         renewed.set()
@@ -72,7 +84,7 @@ def check_disconnected_worker(cli, gui, folder, jobs, reference, expected, env, 
 
         slow = client(0, f"http://127.0.0.1:{proxy.server_port}")
         wait_for("first GUI to download leased task 0", delayed.is_set, [slow])
-        fast = client(1, f"http://{address}")
+        fast = client(1, f"http://127.0.0.1:{proxy.server_port}" if pileup else f"http://{address}")
         second = jobs / ("results/00000001.vcf" if pileup else "aligned/00000001.bam")
         first = jobs / ("results/00000000.vcf" if pileup else "aligned/00000000.bam")
         wait_for("second GUI to finish task 1", second.is_file,
@@ -101,4 +113,15 @@ def check_disconnected_worker(cli, gui, folder, jobs, reference, expected, env, 
             conn.request("PUT", route, first.read_bytes(), captured)
             assert conn.getresponse().status == 412
         assert merged.read_bytes() == expected.read_bytes()
+        if pileup:
+            previous = set()
+            expected_downloads = Counter()
+            reused = 0
+            for lease, files in survivor_claims.items():
+                expected_downloads.update((lease, name) for name in files - previous)
+                reused += len(files & previous)
+                previous = files
+            assert reused > 0, "fixture must include overlapping inputs on consecutive claims"
+            assert survivor_downloads == expected_downloads, (survivor_downloads, expected_downloads)
+            print(f"Surviving GUI reused {reused} window BAMs without another HTTP download.")
     print("The surviving GUI completed the reassigned task. The stale upload was rejected and the final VCF is byte-identical.")

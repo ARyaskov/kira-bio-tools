@@ -15,6 +15,8 @@ use super::{Cli, Config, Event, Marker, Outcome, assigned_jobs, run};
 
 mod lease;
 use lease::{Claim, Lease, Scheduler, Stage, lease_result};
+mod windows;
+use windows::WindowCache;
 
 pub struct Remote {
     base: Url,
@@ -584,6 +586,7 @@ impl Remote {
             batch: access.batch,
             stage: Stage::Pileup,
         };
+        let mut cache = WindowCache::new(&config.jobs);
         loop {
             match scheduler.claim(access.stop)? {
                 Claim::Finished => return Ok(Outcome::Completed),
@@ -600,23 +603,12 @@ impl Remote {
                             Some(lease),
                             access.stop,
                         );
-                        if !task.files.iter().all(|name| is_window_file(name))
-                            || task
-                                .files
-                                .iter()
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .len()
-                                != task.files.len()
-                        {
-                            return Err("Invalid genomic window files in pileup claim.".into());
-                        }
                         let result_path = result_path(&config.jobs, task.id);
-                        let windows = task.files.iter().map(|name| config.jobs.join(name));
                         let result = (|| {
                             log(events, format!("Claimed pileup job {}", task.id));
-                            for (name, path) in task.files.iter().zip(windows.clone()) {
-                                self.download(&task_access, &format!("files/{name}"), &path)?;
-                            }
+                            cache.prepare(&task.files, events, |name, path| {
+                                self.download(&task_access, &format!("files/{name}"), path)
+                            })?;
                             if super::run_selected(config, events, task_access.stop, Some(task.id))?
                                 != Outcome::Completed
                             {
@@ -631,7 +623,7 @@ impl Remote {
                             log(events, format!("Server accepted pileup job {}", task.id));
                             Ok(())
                         })();
-                        cleanup(windows.chain([result_path]), result)
+                        cleanup([result_path], result)
                     })?;
                 }
             }
@@ -725,7 +717,7 @@ impl Remote {
         }
     }
 
-    fn download(&self, access: &Access<'_>, route: &str, target: &Path) -> Result<(), String> {
+    fn download(&self, access: &Access<'_>, route: &str, target: &Path) -> Result<u64, String> {
         let Access {
             agent,
             worker,
@@ -744,13 +736,22 @@ impl Remote {
                 request = request.header("X-Kira-Solid-Lease", lease.token());
             }
             let response = lease_result(lease, request.call().and_then(success))?;
+            let expected = response.body().content_length();
+            if response.status().as_u16() != 200 {
+                return Err(io::Error::other("Expected a complete file response").into());
+            }
             let mut file = File::create(target)?;
             let mut reader = Cancellable {
                 reader: response.into_body().into_reader(),
                 stop,
             };
-            io::copy(&mut reader, &mut file)?;
-            Ok(())
+            let copied = io::copy(&mut reader, &mut file)?;
+            if expected.is_some_and(|length| length != copied) {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete job file").into(),
+                );
+            }
+            Ok(copied)
         })
     }
 }

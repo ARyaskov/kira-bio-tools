@@ -88,6 +88,10 @@ The server writes `combined.vcf` when all results arrive. Accepted results stay
 in the job directory and are reused when a client restarts. The token is kept
 in the GUI session and can also be supplied through `KIRA_SOLID_SERVER_TOKEN`.
 Set **Download directory** to a drive with room for one worker's BAM files.
+For leased coordinate jobs, each client keeps the previous job's window BAMs
+in its temporary directory. When the next job arrives, the client removes
+unused windows and downloads only the missing BAMs. The files are local to
+that client and batch and are removed when the run ends.
 
 The server serves one exported batch with a fixed worker count. Clients use
 HTTPS through a reverse proxy for remote access. A blank server URL selects
