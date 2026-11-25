@@ -16,7 +16,7 @@ use super::super::solid_records::append_batch_with_markdup;
 use super::super::solid_window_archive::{self, WindowArchiveWriter};
 use super::{
     HEADER_NAME, PLOIDY_NAME, PloidyInput, export_jobs, fingerprint, fingerprint_fai,
-    fingerprint_file, new_batch_id,
+    fingerprint_file, new_batch_id, read_attested_manifest, stamp_parameters,
 };
 use crate::cli::args::SolidArgs;
 
@@ -31,6 +31,10 @@ struct AlignmentManifest {
 #[derive(PartialEq, Serialize, Deserialize)]
 struct AlignmentSpec {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kira_bt_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters_sha256: Option<String>,
     algorithm: String,
     reference_sha256: String,
     reference_fai_sha256: Option<String>,
@@ -118,7 +122,7 @@ fn manifest(root: &Path) -> Result<AlignmentManifest> {
 }
 
 fn read_manifest(reader: impl Read) -> Result<AlignmentManifest> {
-    let m: AlignmentManifest = serde_json::from_reader(reader)?;
+    let (m, _): (AlignmentManifest, _) = read_attested_manifest(reader, true)?;
     m.spec
         .ploidy
         .validate_alignment_id(m.spec.source_id.as_deref())?;
@@ -202,6 +206,10 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     fs::create_dir(dir.join("reads"))?;
     fs::create_dir(dir.join("aligned"))?;
     let (aligner, idx) = solid::make_aligner(&args)?;
+    let reference = args.aligner_ref.canonicalize()?;
+    let reference_sha256 = fingerprint(&reference)?;
+    let reference_fai_sha256 = fingerprint_fai(&reference)?;
+    let index_sha256 = idx.as_deref().map(fingerprint).transpose()?;
     let index = solid::load_index(&args, idx.as_deref())?;
     let header_bytes = aligner.sam_header_bytes(&index)?;
     let header = solid::parse_header(&header_bytes)?;
@@ -227,7 +235,6 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     drop(engine);
     let calibrated_pairs = prefix.pairs;
     prefix.finish()?;
-    let reference = args.aligner_ref.canonicalize()?;
     save(dir.join("origin.json"), &reference)?;
     let ploidy_file = args.call_ploidy_file.take().filter(|_| args.call);
     let ploidy = PloidyInput::copy(ploidy_file.as_deref(), dir)?;
@@ -242,10 +249,12 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         sealed: false,
         spec: AlignmentSpec {
             version: 1,
+            kira_bt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            parameters_sha256: None,
             algorithm: ALGORITHM.into(),
-            reference_sha256: fingerprint(&reference)?,
-            reference_fai_sha256: fingerprint_fai(&reference)?,
-            index_sha256: idx.as_deref().map(fingerprint).transpose()?,
+            reference_sha256,
+            reference_fai_sha256,
+            index_sha256,
             alt_contigs: alt_contigs(&aligner),
             tuning: tuning_fingerprint()?,
             sample,
@@ -257,6 +266,7 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         },
         jobs: Vec::new(),
     };
+    m.spec.parameters_sha256 = Some(stamp_parameters(&m.spec, true)?);
     fs::rename(dir, root)?;
     let producer_lock = File::create_new(root.join("prepare.lock"))?;
     producer_lock.lock()?;
@@ -286,6 +296,72 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         return Err(error);
     }
     Ok(())
+}
+
+pub(super) fn check_inputs(root: &Path, reference: &Path, index: Option<&Path>) -> Result<()> {
+    let m = manifest(root)?;
+    let expected_version = m.spec.kira_bt_version.as_deref().context(
+        "SOLID task has no kira-bt version metadata. Ask the server operator to prepare it again",
+    )?;
+    ensure!(
+        expected_version == env!("CARGO_PKG_VERSION"),
+        "kira-bt version does not match the SOLID task. Install kira-bt {expected_version}"
+    );
+    validate_alignment_inputs(&m.spec, reference, true)?;
+    check_aligner(&m.spec, &alignment_args(&m.spec, reference, index))?;
+    Ok(())
+}
+
+fn alignment_args(spec: &AlignmentSpec, reference: &Path, index: Option<&Path>) -> SolidArgs {
+    let mut args = spec.settings.clone();
+    args.aligner_ref = reference.to_owned();
+    args.aligner_index = index.map(Path::to_owned);
+    args.aligner_r2 = Some(PathBuf::new());
+    args
+}
+
+fn validate_alignment_inputs(
+    spec: &AlignmentSpec,
+    reference: &Path,
+    check_fai: bool,
+) -> Result<()> {
+    ensure!(
+        spec.reference_sha256 == fingerprint(reference)?,
+        "reference FASTA does not match the SOLID task: {}. Select the same reference FASTA used by the server",
+        reference.display()
+    );
+    if check_fai {
+        ensure!(
+            spec.reference_fai_sha256 == fingerprint_fai(reference)?,
+            "reference FASTA index (.fai) does not match the SOLID task for {}. Match the FASTA index used by the server",
+            reference.display()
+        );
+    }
+    ensure!(
+        spec.tuning == tuning_fingerprint()?,
+        "SOLID parameters do not match the server's alignment tuning. Check the KIRA aligner environment settings with the coordinator"
+    );
+    Ok(())
+}
+
+fn check_aligner(
+    spec: &AlignmentSpec,
+    args: &SolidArgs,
+) -> Result<(kira_ls_aligner::aligner_core::Aligner, Option<PathBuf>)> {
+    let (aligner, index) = solid::make_aligner(args)?;
+    ensure!(
+        spec.index_sha256 == index.as_deref().map(fingerprint).transpose()?,
+        "alignment index does not match the SOLID task: {}. Select the alignment index used by the server",
+        index.as_deref().map_or_else(
+            || "no index selected".into(),
+            |path| path.display().to_string()
+        )
+    );
+    ensure!(
+        spec.alt_contigs == alt_contigs(&aligner),
+        "SOLID parameters do not match the server's alternate contig annotations. Use the same reference and .alt annotation file as the server"
+    );
+    Ok((aligner, index))
 }
 
 pub(super) fn align(
@@ -381,32 +457,14 @@ impl<'a> AlignmentWorker<'a> {
         index: Option<&Path>,
         threads: Option<NonZeroUsize>,
     ) -> Result<Self> {
-        ensure!(
-            spec.reference_sha256 == fingerprint(reference)?,
-            "alignment reference SHA-256 mismatch"
-        );
-        ensure!(
-            spec.tuning == tuning_fingerprint()?,
-            "alignment tuning differs from coordinator"
-        );
-        let mut args = spec.settings.clone();
+        validate_alignment_inputs(spec, reference, false)?;
+        let mut args = alignment_args(spec, reference, index);
         if let Some(threads) = threads {
             args.threads = threads.get();
         }
         crate::threads::set_budget(args.threads);
         crate::threads::init_rayon();
-        args.aligner_ref = reference.to_owned();
-        args.aligner_index = index.map(Path::to_owned);
-        args.aligner_r2 = Some(PathBuf::new());
-        let (aligner, idx) = solid::make_aligner(&args)?;
-        ensure!(
-            spec.alt_contigs == alt_contigs(&aligner),
-            "alternate contig annotations differ"
-        );
-        ensure!(
-            spec.index_sha256 == idx.as_deref().map(fingerprint).transpose()?,
-            "alignment index SHA-256 mismatch"
-        );
+        let (aligner, idx) = check_aligner(spec, &args)?;
         let index = solid::load_index(&args, idx.as_deref())?;
         let header = solid::parse_header(&aligner.sam_header_bytes(&index)?)?;
         let engine = BatchAligner::new(&aligner, index, spec.model)?;

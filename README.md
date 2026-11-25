@@ -97,6 +97,18 @@ In **Settings**, set the server URL, token, worker index, reference FASTA and
 `kira-bt` executable. Use indices `0` and `1` for two clients. Each client needs
 the same reference and `.fai` as the export, if the index was present. Click
 **Start Processing** to process assigned read pairs and coordinate ranges.
+Each remote GUI checks the configured `kira-bt` version, local reference FASTA
+and its `.fai` (when present), and the parameters of the downloaded manifest
+against the server assignment before taking work. Alignment jobs also check the
+alignment index, alternate contig annotations and alignment tuning. Local paths
+may differ between machines. A mismatch appears in Diagnostics and stops that
+client before it claims a task. Correct the file or setting and click **Start
+Processing** again.
+
+Deploy the updated GUI on each worker. If a remote batch lacks preflight
+metadata, update the server and use the updated CLI to prepare or export a
+batch into a new directory.
+
 The server writes `combined.vcf` when all results arrive. Accepted results stay
 in the job directory and are reused when a client restarts. The token is kept
 in the GUI session and can also be supplied through `KIRA_SOLID_SERVER_TOKEN`.

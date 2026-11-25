@@ -14,8 +14,9 @@ use tempfile::NamedTempFile;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
 use super::{
-    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, RESULTS_NAME, collect, copy_vcf_records,
-    load_jobs, new_batch_id, result_exists, result_path, vcf_header, window_path, write_collected,
+    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, Preflight, RESULTS_NAME, collect,
+    copy_vcf_records, load_jobs, new_batch_id, result_exists, result_path, vcf_header, window_path,
+    write_collected,
 };
 
 const BATCH_NAME: &str = "server-batch-id";
@@ -58,6 +59,8 @@ struct Assignment<'a> {
     files: Vec<&'a str>,
     tasks: &'a [usize],
     completed: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preflight: Option<&'a Preflight>,
 }
 
 struct Progress {
@@ -73,6 +76,7 @@ struct Batch {
     output: PathBuf,
     identifier: String,
     alignment_batch: Option<String>,
+    preflight: Option<Preflight>,
     authorization: String,
     sample: String,
     tasks: Vec<PileupTask>,
@@ -271,7 +275,7 @@ impl Batch {
         } else {
             None
         };
-        let (manifest, sam_header) = load_jobs(&root)?;
+        let (manifest, sam_header, preflight) = load_jobs(&root)?;
         if let Some(origin) = &origin {
             ensure!(
                 manifest.alignment_manifest_sha256 == origin.manifest_sha256,
@@ -444,6 +448,7 @@ impl Batch {
             output,
             identifier,
             alignment_batch,
+            preflight,
             authorization: format!("Bearer {token}"),
             sample: manifest.sample,
             tasks,
@@ -607,10 +612,12 @@ impl Batch {
         let progress = self.progress.lock().unwrap();
         let mut files: Vec<_> = self.shared_files.keys().copied().collect();
         if progress.leases.is_some() {
-            let data = serde_json::to_vec(
-                &serde_json::json!({"batch":self.identifier,"alignment_batch":self.alignment_batch,
-                "workers":self.shards.len(),"scheduling":"lease","tasks":[],"completed":[],"files":files}),
-            )?;
+            let mut assignment = serde_json::json!({"batch":self.identifier,"alignment_batch":self.alignment_batch,
+                "workers":self.shards.len(),"scheduling":"lease","tasks":[],"completed":[],"files":files});
+            if let Some(preflight) = &self.preflight {
+                assignment["preflight"] = serde_json::to_value(preflight)?;
+            }
+            let data = serde_json::to_vec(&assignment)?;
             return Ok(Response::from_data(data)
                 .with_header(content_type("application/json"))
                 .boxed());
@@ -633,6 +640,7 @@ impl Batch {
                 .copied()
                 .filter(|&task| progress.complete[task])
                 .collect(),
+            preflight: self.preflight.as_ref(),
         };
         let body = serde_json::to_vec(&assignment)?;
         Ok(Response::from_data(body)
@@ -948,16 +956,18 @@ mod tests {
                 root.join(HEADER_NAME),
                 b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10\n",
             )?;
-            fs::write(
-                root.join(MANIFEST_NAME),
-                serde_json::to_vec(&json!({
-                    "version": 2, "reference_sha256": "", "settings": settings, "sample": "sample",
-                    "has_ploidy_file": false, "jobs": [{
-                        "ref_id": 0, "range": [1, 10], "read_starts": [1, 10],
-                        "windows": [{"index": 0, "records": 1}]
-                    }]
-                }))?,
-            )?;
+            let mut manifest = json!({
+                "version": 2, "kira_bt_version": env!("CARGO_PKG_VERSION"),
+                "reference_sha256": "0".repeat(64), "settings": settings, "sample": "sample",
+                "has_ploidy_file": false, "ploidy": "absent", "jobs": [{
+                    "ref_id": 0, "range": [1, 10], "read_starts": [1, 10],
+                    "windows": [{"index": 0, "records": 1}]
+                }]
+            });
+            manifest["parameters_sha256"] =
+                super::super::stamp_parameters(&manifest, false)?.into();
+            let path = root.join(MANIFEST_NAME);
+            fs::write(&path, serde_json::to_vec(&manifest)?)?;
             let ttl = Some(Duration::from_secs(60));
             let open = |percent| {
                 Service::open(
@@ -1021,6 +1031,14 @@ mod tests {
             assert!(claim(&service, 0, "another-session")?.1["task"].is_null());
             assert!(!result_path(root, 0).exists());
             drop(service);
+            let mut changed = manifest.clone();
+            changed["settings"]["mpileup_max_depth"] = 13.into();
+            fs::write(&path, serde_json::to_vec(&changed)?)?;
+            let error = open(None)
+                .err()
+                .expect("restart must reject changed parameters");
+            assert!(format!("{error:#}").contains("SOLID job parameters SHA-256 mismatch"));
+            fs::write(&path, serde_json::to_vec(&manifest)?)?;
             assert!(open(Some(0)).is_err());
             service = open(None)?;
             assert!(claim(&service, 0, "first-restarted")?.1["task"].is_null());
@@ -1103,6 +1121,7 @@ mod tests {
             output: root.join("merged.vcf"),
             identifier: batch_id(&root).unwrap(),
             alignment_batch: None,
+            preflight: None,
             authorization: "Bearer test-token".into(),
             sample: "sample".into(),
             tasks: vec![

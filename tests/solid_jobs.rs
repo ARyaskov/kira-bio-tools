@@ -252,6 +252,11 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     manifest["version"] = 1.into();
     manifest["jobs"] = contigs.into();
     manifest.as_object_mut().unwrap().remove("ploidy");
+    manifest.as_object_mut().unwrap().remove("kira_bt_version");
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("parameters_sha256");
     fs::write(
         legacy.join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),

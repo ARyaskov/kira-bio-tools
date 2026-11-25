@@ -15,6 +15,8 @@ use super::{Cli, Config, Event, Marker, Outcome, assigned_jobs, run};
 
 mod lease;
 use lease::{Claim, Lease, Scheduler, Stage, lease_result};
+mod preflight;
+use preflight::Preflight;
 mod windows;
 use windows::WindowCache;
 
@@ -38,6 +40,7 @@ struct Assignment {
     files: Vec<String>,
     tasks: Vec<usize>,
     completed: Vec<usize>,
+    preflight: Option<Preflight>,
 }
 
 #[derive(Deserialize)]
@@ -155,16 +158,25 @@ impl Remote {
             .tempdir_in(&config.jobs)
             .map_err(|error| format!("Create temporary job directory: {error}"))?;
         let mut assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+        let preflight = assignment.preflight()?.clone();
+        phase(events, "Checking kira-bt and server job inputs".into());
+        preflight.verify_version(config, workspace.path(), stop)?;
         if assignment.uses_leases() {
             let batch = assignment.batch.clone();
             let access = Access::new(&agent, &worker, &batch, None, stop);
             return self.process_scheduled(config, events, &access, workspace.path(), assignment);
         }
         let mut session = None;
+        let mut alignment_inputs_checked = false;
         while assignment.stage.as_deref() == Some("alignment") {
             let batch = assignment.batch.clone();
             let access = Access::new(&agent, &worker, &batch, None, stop);
-            let input = self.read_alignment_input(&access, workspace.path())?;
+            let input = self.read_alignment_input(&access, workspace.path(), &preflight)?;
+            if !alignment_inputs_checked {
+                Preflight::verify_alignment(config, workspace.path(), stop)?;
+                alignment_inputs_checked = true;
+                log(events, "Verified alignment inputs and parameters".into());
+            }
             if input.version != 1
                 || !assignment
                     .tasks
@@ -249,6 +261,7 @@ impl Remote {
                     .into(),
                 );
                 assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+                assignment.check_unchanged_preflight(&preflight)?;
                 if assignment.stage.is_none() {
                     if assignment.alignment_batch.as_deref() != Some(batch.as_str()) {
                         return Err(
@@ -271,20 +284,19 @@ impl Remote {
             session.close(events)?;
         }
         let access = Access::new(&agent, &worker, &assignment.batch, None, stop);
+        self.check_pileup_input(config, events, &access, workspace.path(), &assignment)?;
         log(
             events,
             format!("Server assigned pileup jobs {:?}", assignment.tasks),
         );
         fs::create_dir(workspace.path().join("results")).map_err(|error| error.to_string())?;
-        for (index, name) in assignment.files.iter().enumerate() {
-            phase(
-                events,
-                format!(
-                    "Downloading file {} of {}",
-                    index + 1,
-                    assignment.files.len()
-                ),
-            );
+        for (index, name) in assignment
+            .files
+            .iter()
+            .filter(|name| is_window_file(name))
+            .enumerate()
+        {
+            phase(events, format!("Downloading window BAM {}", index + 1));
             self.download(
                 &access,
                 &format!("files/{name}"),
@@ -344,11 +356,13 @@ impl Remote {
         &self,
         access: &Access<'_>,
         root: &Path,
+        preflight: &Preflight,
     ) -> Result<AlignmentInput, String> {
         let temporary = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
         self.download(access, "files/alignment.json", temporary.path())?;
-        let file = temporary.reopen().map_err(|error| error.to_string())?;
-        let input: AlignmentInput = serde_json::from_reader(std::io::BufReader::new(file))
+        let manifest = preflight::read_manifest(temporary.path())?;
+        let manifest = preflight.verify_manifest(manifest, true)?;
+        let input: AlignmentInput = serde_json::from_value(manifest)
             .map_err(|error| format!("Invalid alignment manifest: {error}"))?;
         if input.version != 1 {
             return Err("Unsupported alignment manifest format".into());
@@ -357,6 +371,28 @@ impl Remote {
             .persist(root.join("alignment.json"))
             .map_err(|error| format!("Could not publish alignment manifest: {error}"))?;
         Ok(input)
+    }
+
+    fn check_pileup_input(
+        &self,
+        config: &Config,
+        events: &Sender<Event>,
+        access: &Access<'_>,
+        root: &Path,
+        assignment: &Assignment,
+    ) -> Result<(), String> {
+        phase(events, "Checking pileup inputs and parameters".into());
+        for name in assignment.files.iter().filter(|name| !is_window_file(name)) {
+            self.download(access, &format!("files/{name}"), &root.join(name))?;
+        }
+        let preflight = assignment.preflight()?;
+        preflight.verify_manifest(
+            preflight::read_manifest(&root.join("manifest.json"))?,
+            false,
+        )?;
+        preflight.verify_pileup_files(config, root, access.stop)?;
+        log(events, "Verified pileup inputs and parameters".into());
+        Ok(())
     }
 
     fn align_and_upload(
@@ -465,7 +501,10 @@ impl Remote {
         };
         if assignment.stage.as_deref() == Some("alignment") {
             let mut session = None;
-            let mut manifest = self.read_alignment_input(access, root)?;
+            let preflight = assignment.preflight()?.clone();
+            let mut manifest = self.read_alignment_input(access, root, &preflight)?;
+            Preflight::verify_alignment(&local, root, access.stop)?;
+            log(events, "Verified alignment inputs and parameters".into());
             let scheduler = Scheduler {
                 remote: self,
                 agent: access.agent,
@@ -489,7 +528,8 @@ impl Remote {
                                 access.stop,
                             );
                             if manifest.jobs.get(task.id).is_none() {
-                                manifest = self.read_alignment_input(&task_access, root)?;
+                                manifest =
+                                    self.read_alignment_input(&task_access, root, &preflight)?;
                             }
                             let target = manifest
                                 .jobs
@@ -538,6 +578,7 @@ impl Remote {
                             config.worker_index,
                             access.stop,
                         )?;
+                        assignment.check_unchanged_preflight(&preflight)?;
                         if !assignment.uses_leases() || assignment.workers != local.workers {
                             return Err(
                                 "The server changed the worker scheduling during this run.".into(),
@@ -580,9 +621,7 @@ impl Remote {
             None,
             access.stop,
         );
-        for name in &assignment.files {
-            self.download(&access, &format!("files/{name}"), &config.jobs.join(name))?;
-        }
+        self.check_pileup_input(config, events, &access, &config.jobs, assignment)?;
         fs::create_dir_all(config.jobs.join("results")).map_err(|error| error.to_string())?;
         let scheduler = Scheduler {
             remote: self,
@@ -660,6 +699,7 @@ impl Remote {
         let assignment: Assignment = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Invalid server assignment: {error}"))?;
         assignment.validate(index)?;
+        assignment.preflight()?.validate()?;
         Ok(assignment)
     }
 
@@ -763,6 +803,25 @@ impl Remote {
 }
 
 impl Assignment {
+    fn preflight(&self) -> Result<&Preflight, String> {
+        self.preflight.as_ref().ok_or_else(|| {
+            "The server job has no input verification metadata. Ask the operator to update kira-bt and prepare or export the batch again.".into()
+        })
+    }
+
+    fn check_unchanged_preflight(&self, previous: &Preflight) -> Result<(), String> {
+        let current = self.preflight()?;
+        let unchanged = if self.stage.is_some() {
+            current == previous
+        } else {
+            current.same_reference_and_version(previous)
+        };
+        if !unchanged {
+            return Err("The server changed SOLID inputs or parameters during this run. Contact the operator before restarting the task.".into());
+        }
+        Ok(())
+    }
+
     fn uses_leases(&self) -> bool {
         self.scheduling.as_deref() == Some("lease")
     }

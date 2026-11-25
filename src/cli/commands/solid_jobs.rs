@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -57,6 +58,8 @@ enum SolidJobsCommand {
         #[command(flatten)]
         worker: AlignmentWorkerArgs,
     },
+    #[command(hide = true)]
+    CheckAlignment(AlignmentWorkerArgs),
     #[command(
         about = "Align multiple shards with one loaded reference index",
         long_about = "Read one alignment job ID per line on stdin until EOF. On stdout, write ready when the index has loaded and done ID or error ID for each job. Diagnostics are written to stderr."
@@ -135,6 +138,10 @@ struct AlignmentWorkerArgs {
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kira_bt_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters_sha256: Option<String>,
     reference_sha256: String,
     reference_fai_sha256: Option<String>,
     settings: SolidArgs,
@@ -146,6 +153,103 @@ struct Manifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     alignment_manifest_sha256: Option<String>,
     jobs: Vec<ContigJob>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Preflight {
+    kira_bt_version: String,
+    reference_sha256: String,
+    reference_fai_sha256: Option<String>,
+    index_sha256: Option<String>,
+    ploidy_sha256: Option<String>,
+    parameters_sha256: String,
+}
+
+fn parameters_digest(manifest: &serde_json::Value, alignment: bool) -> Result<String> {
+    let fields: BTreeMap<_, _> = manifest
+        .as_object()
+        .context("invalid SOLID manifest")?
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() != "parameters_sha256"
+                && !(alignment && matches!(key.as_str(), "sealed" | "jobs"))
+        })
+        .collect();
+    hex_digest(&Sha256::digest(serde_json::to_vec(&fields)?))
+}
+
+fn stamp_parameters(manifest: &impl Serialize, alignment: bool) -> Result<String> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(manifest)?)?;
+    manifest.sort_all_objects();
+    parameters_digest(&manifest, alignment)
+}
+
+fn read_attested_manifest<T: serde::de::DeserializeOwned>(
+    reader: impl Read,
+    alignment: bool,
+) -> Result<(T, Option<Preflight>)> {
+    let mut manifest: serde_json::Value = serde_json::from_reader(reader)?;
+    manifest.sort_all_objects();
+    let preflight = match (
+        manifest.get("kira_bt_version"),
+        manifest.get("parameters_sha256"),
+    ) {
+        (None, None) => None,
+        (Some(version), Some(parameters)) => {
+            let required = |value: &serde_json::Value| -> Result<String> {
+                Ok(value
+                    .as_str()
+                    .context("invalid SOLID preflight metadata")?
+                    .to_owned())
+            };
+            let optional = |value: &serde_json::Value| {
+                if value.is_null() {
+                    Ok(None)
+                } else {
+                    required(value).map(Some)
+                }
+            };
+            let preflight = Preflight {
+                kira_bt_version: required(version)?,
+                reference_sha256: required(&manifest["reference_sha256"])?,
+                reference_fai_sha256: optional(&manifest["reference_fai_sha256"])?,
+                index_sha256: optional(&manifest["index_sha256"])?,
+                ploidy_sha256: if alignment {
+                    None
+                } else {
+                    optional(&manifest["ploidy"]["sha256"])?
+                },
+                parameters_sha256: required(parameters)?,
+            };
+            let digests = [
+                Some(preflight.reference_sha256.as_str()),
+                preflight.reference_fai_sha256.as_deref(),
+                preflight.index_sha256.as_deref(),
+                preflight.ploidy_sha256.as_deref(),
+                Some(preflight.parameters_sha256.as_str()),
+            ];
+            ensure!(
+                digests.into_iter().flatten().all(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }) && !preflight.kira_bt_version.is_empty()
+                    && preflight
+                        .kira_bt_version
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic()),
+                "invalid SOLID preflight metadata"
+            );
+            ensure!(
+                parameters_digest(&manifest, alignment)? == preflight.parameters_sha256,
+                "SOLID job parameters SHA-256 mismatch"
+            );
+            Some(preflight)
+        }
+        _ => bail!("incomplete SOLID preflight metadata"),
+    };
+    Ok((serde_json::from_value(manifest)?, preflight))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -244,6 +348,9 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             worker.index.as_deref(),
             worker.threads,
         ),
+        SolidJobsCommand::CheckAlignment(worker) => {
+            alignment::check_inputs(&worker.jobs, &worker.reference, worker.index.as_deref())
+        }
         SolidJobsCommand::AlignSession(worker) => alignment::align_session(
             &worker.jobs,
             &worker.reference,
@@ -353,8 +460,10 @@ pub(super) fn export_jobs(
             windows: Vec::new(),
         });
     }
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         version: FORMAT_VERSION,
+        kira_bt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        parameters_sha256: None,
         reference_sha256,
         reference_fai_sha256,
         settings,
@@ -365,6 +474,7 @@ pub(super) fn export_jobs(
         alignment_manifest_sha256,
         jobs,
     };
+    manifest.parameters_sha256 = Some(stamp_parameters(&manifest, false)?);
     fs::write(root.join(HEADER_NAME), sam_header_bytes).context("write exported SAM header")?;
     fs::create_dir(root.join(RESULTS_NAME)).context("create solid job results directory")?;
     let file = File::create(root.join(MANIFEST_NAME)).context("create solid job manifest")?;
@@ -446,20 +556,25 @@ fn fingerprint_file(mut file: File) -> Result<String> {
     loop {
         let len = file.read(&mut buffer)?;
         if len == 0 {
-            let mut digest = String::with_capacity(64);
-            for byte in hasher.finalize() {
-                write!(digest, "{byte:02x}")?;
-            }
-            return Ok(digest);
+            return hex_digest(&hasher.finalize());
         }
         hasher.update(&buffer[..len]);
     }
 }
 
-fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
+fn hex_digest(bytes: &[u8]) -> Result<String> {
+    let mut digest = String::with_capacity(64);
+    for byte in bytes {
+        write!(digest, "{byte:02x}")?;
+    }
+    Ok(digest)
+}
+
+fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header, Option<Preflight>)> {
     let manifest_file = File::open(root.join(MANIFEST_NAME)).context("open solid job manifest")?;
-    let manifest: Manifest = serde_json::from_reader(BufReader::new(manifest_file))
-        .context("read solid job manifest")?;
+    let (manifest, preflight): (Manifest, _) =
+        read_attested_manifest(BufReader::new(manifest_file), false)
+            .context("read solid job manifest")?;
     ensure!(
         matches!(manifest.version, 1 | FORMAT_VERSION),
         "unsupported solid job format version {}",
@@ -558,7 +673,7 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header)> {
             }
         }
     }
-    Ok((manifest, header))
+    Ok((manifest, header, preflight))
 }
 
 fn validate_context_windows(jobs: &[ContigJob], width: u64) -> Result<()> {
@@ -602,7 +717,7 @@ fn run_worker(
         worker_index < workers,
         "worker index {worker_index} must be less than worker count {workers}"
     );
-    let (manifest, header) = load_jobs(root)?;
+    let (manifest, header, _) = load_jobs(root)?;
     ensure!(
         fingerprint(reference)? == manifest.reference_sha256,
         "reference SHA-256 does not match the reference used for alignment"
@@ -713,7 +828,7 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
 }
 
 fn write_collected(root: &Path, writer: &mut impl Write) -> Result<()> {
-    let (manifest, sam_header) = load_jobs(root)?;
+    let (manifest, sam_header, _) = load_jobs(root)?;
     for task in 0..manifest.jobs.len() {
         ensure!(
             result_exists(&result_path(root, task))?,

@@ -13,6 +13,7 @@ humantime = "2"
 notify-rust = "4.18.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.1"
 slint = { version = "=1.19.0", default-features = false, features = ["backend-winit", "renderer-software", "software-renderer-systemfonts", "std", "compat-1-2", "system-tray", "accessibility"] }
 tempfile = "3"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }

@@ -1,4 +1,4 @@
-use super::super::{PloidyInput, fingerprint_file};
+use super::super::{PloidyInput, Preflight, fingerprint_file, read_attested_manifest};
 use super::LeaseQueue;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
@@ -27,6 +27,8 @@ struct Input {
     source_id: Option<String>,
     #[serde(skip)]
     sealed_sha256: Option<String>,
+    #[serde(skip)]
+    preflight: Option<Preflight>,
     jobs: Vec<Reads>,
     settings: Settings,
     sealed: bool,
@@ -35,7 +37,9 @@ struct Input {
 impl Input {
     fn read(root: &Path) -> Result<Self> {
         let mut source = File::open(root.join("alignment.json"))?;
-        let mut input: Self = serde_json::from_reader(BufReader::new(&mut source))?;
+        let (mut input, preflight): (Self, _) =
+            read_attested_manifest(BufReader::new(&mut source), true)?;
+        input.preflight = preflight;
         input
             .ploidy
             .validate_alignment_id(input.source_id.as_deref())?;
@@ -162,6 +166,7 @@ impl AlignmentBatch {
                 next.version == state.input.version
                     && next.ploidy == state.input.ploidy
                     && next.source_id == state.input.source_id
+                    && next.preflight == state.input.preflight
                     && next.settings == state.input.settings
                     && next.jobs.starts_with(&state.input.jobs),
                 "published alignment assignment changed"
@@ -245,10 +250,14 @@ impl AlignmentBatch {
                 .copied()
                 .filter(|&task| state.complete[task])
                 .collect();
-            let data = serde_json::to_vec(&serde_json::json!({
+            let mut assignment = serde_json::json!({
                 "stage": "alignment", "scheduling": if state.leases.is_some() {"lease"} else {"static"}, "persistent_alignment":true, "sealed": state.input.sealed, "batch": self.identifier, "workers": self.workers,
                 "tasks": tasks, "completed": completed, "files": ["alignment.json"]
-            }))?;
+            });
+            if let Some(preflight) = &state.input.preflight {
+                assignment["preflight"] = serde_json::to_value(preflight)?;
+            }
+            let data = serde_json::to_vec(&assignment)?;
             return Ok(Response::from_data(data)
                 .with_header(content_type("application/json"))
                 .boxed());

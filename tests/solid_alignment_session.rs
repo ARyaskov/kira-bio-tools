@@ -168,7 +168,7 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
     assert!(output.next().is_none());
     let log = fs::read_to_string(log)?;
     assert_eq!(log.matches("[KIRA_SOLID] loading index").count(), 1);
-    assert!(log.contains("alignment manifest changed during the session"));
+    assert!(log.contains("SOLID job parameters SHA-256 mismatch"));
     assert!(log.contains("FASTQ shard SHA-256 mismatch"));
     for id in [0, 1] {
         assert!(log.contains(&format!(
