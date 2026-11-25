@@ -101,8 +101,25 @@ HTTPS through a reverse proxy for remote access. A blank server URL selects
 local job-directory mode. Pass `--start` to the GUI executable to start from
 saved settings, with the server token set in the environment.
 
+For three machines, start one coordinator with `--workers 3`. In each GUI
+select the same HTTPS server URL and token, and assign worker indices `0`,
+`1` and `2`. Keep the coordinator's job directory on persistent storage.
+To resume after a coordinator restart, use the same job directory, output,
+token and worker count. Clients can have different local paths for their
+copies of the reference and index.
+Use trusted workers running matching builds. The coordinator checks uploaded
+files and lease ownership. Each completed range has one accepted VCF;
+independently recomputing ranges on multiple machines requires a separate check.
+
+To simulate the three workers on one computer, use the loopback server URL
+and give each GUI process its own `KIRA_BT_DISTRIBUTED_CLIENT_DATA_DIR`
+so it retains its own worker index and history. For the HG002 chr20 example, use
+`--window-mb 8 --mpileup-max-depth 12 --batches-per-job 64` at preparation.
+
 To verify two local GUI clients against ordinary SOLID, run
 `python tests/solid_server_gui.py --cli path/to/kira-bt --gui path/to/kira-bt-distributed-client --workdir path/to/artifacts`.
+For three clients, including a worker disconnect and coordinator restart, run
+`python tests/solid_three_client_gui.py --cli path/to/kira-bt --gui path/to/kira-bt-distributed-client --workdir path/to/artifacts`.
 
 ## Runtime Flags
 

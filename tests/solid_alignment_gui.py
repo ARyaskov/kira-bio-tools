@@ -21,7 +21,7 @@ REVERSE_COMPLEMENT = str.maketrans("ACGT", "TGCA")
 QUALITY = "I" * READ_LENGTH
 
 
-def make_paired_fixture(folder, markdup=False):
+def make_paired_fixture(folder, markdup=False, job_count=2):
     reference = folder / "reference.fa"
     reads = [folder / f"R{mate}.fq.gz" for mate in (1, 2)]
     sequences = {}
@@ -54,7 +54,7 @@ def make_paired_fixture(folder, markdup=False):
 
         for index in range(CALIBRATION_PAIRS):
             pair(f"calibration-{index}", CONTIGS[index % 2], BOUNDARY + 700 + index % 47)
-        for job in range(2):
+        for job in range(job_count):
             count = 0
             for contig in CONTIGS:
                 for index in range(12):
