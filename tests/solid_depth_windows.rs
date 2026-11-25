@@ -16,6 +16,30 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_reads(|fastq, sequence| {
+            let mut donor = sequence.to_vec();
+            for pos in SNVS {
+                donor[pos] = if sequence[pos] == b'A' { b'C' } else { b'A' };
+            }
+            for (name, start, count, has_alternate) in [
+                ("early", BOUNDARY - 175, 2, false),
+                ("bridge", BOUNDARY - 100, 6, true),
+                ("late", BOUNDARY - 30, 1, true),
+                ("next-window", BOUNDARY + 80, 1, false),
+            ] {
+                for i in 0..count {
+                    let bases = if has_alternate && i == 0 {
+                        &donor
+                    } else {
+                        sequence
+                    };
+                    write_read(fastq, &format!("{name}{i}"), &bases[start..start + 150]);
+                }
+            }
+        })
+    }
+
+    fn with_reads(write_reads: impl FnOnce(&mut BufWriter<File>, &[u8])) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let reference = directory.path().join("ref.fa");
         let reads = directory.path().join("reads.fq");
@@ -35,35 +59,39 @@ impl Fixture {
         }
         fasta.flush().unwrap();
 
-        let mut donor = sequence.clone();
-        for pos in SNVS {
-            donor[pos] = if sequence[pos] == b'A' { b'C' } else { b'A' };
-        }
-
         let mut fastq = BufWriter::new(File::create(&reads).unwrap());
-        for (name, start, count, has_alternate) in [
-            ("early", BOUNDARY - 175, 2, false),
-            ("bridge", BOUNDARY - 100, 6, true),
-            ("late", BOUNDARY - 30, 1, true),
-            ("next-window", BOUNDARY + 80, 1, false),
-        ] {
-            let quality = "I".repeat(150);
-            for i in 0..count {
-                let bases = if has_alternate && i == 0 {
-                    &donor
-                } else {
-                    &sequence
-                };
-                let read = std::str::from_utf8(&bases[start..start + 150]).unwrap();
-                writeln!(fastq, "@{name}{i}\n{read}\n+\n{quality}").unwrap();
-            }
-        }
+        write_reads(&mut fastq, &sequence);
         fastq.flush().unwrap();
         Self {
             directory,
             reference,
             reads,
         }
+    }
+
+    fn with_boundary_deletion() -> Self {
+        Self::with_reads(|fastq, sequence| {
+            let mut donor = sequence.to_vec();
+            for pos in [BOUNDARY - 35, BOUNDARY + 38] {
+                donor[pos] = if sequence[pos] == b'A' { b'C' } else { b'A' };
+            }
+            donor.drain(BOUNDARY..BOUNDARY + 3);
+            for (name, start, count, mixed) in [
+                ("early", BOUNDARY - 170, 8, false),
+                ("alts", BOUNDARY - 100, 23, true),
+                ("late", BOUNDARY - 56, 8, true),
+                ("right", BOUNDARY + 8, 10, false),
+            ] {
+                for i in 0..count {
+                    let bases = if mixed && i % 4 != 3 {
+                        &donor
+                    } else {
+                        sequence
+                    };
+                    write_read(fastq, &format!("{name}{i}"), &bases[start..start + 150]);
+                }
+            }
+        })
     }
 
     fn solid(
@@ -111,6 +139,12 @@ impl Fixture {
             String::from_utf8(result.stderr).unwrap(),
         )
     }
+}
+
+fn write_read(fastq: &mut BufWriter<File>, name: &str, bases: &[u8]) {
+    let sequence = std::str::from_utf8(bases).unwrap();
+    let quality = "I".repeat(bases.len());
+    writeln!(fastq, "@{name}\n{sequence}\n+\n{quality}").unwrap();
 }
 
 fn require_success(output: Output) -> Output {
@@ -173,6 +207,34 @@ fn capped_windows_preserve_duplicate_marking_and_tie_order() {
     assert_eq!(
         depth_and_ad(&whole),
         SNVS.map(|pos| (pos + 1, 2, vec![0, 2]))
+    );
+    assert_eq!(windowed, whole);
+}
+
+#[test]
+fn capped_windows_preserve_deletion_anchored_at_last_base_and_flanking_snvs() {
+    let fixture = Fixture::with_boundary_deletion();
+    let (whole, _) = fixture.solid("whole.vcf", "0", "12", None, false);
+    let (windowed, log) = fixture.solid("windowed.vcf", "1", "12", None, false);
+    assert!(log.contains("into 2 window(s)"), "{log}");
+    let variants: Vec<_> = std::str::from_utf8(&whole)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            let sample: Vec<_> = fields[8].split(':').zip(fields[9].split(':')).collect();
+            let value = |tag| sample.iter().find(|(name, _)| *name == tag).unwrap().1;
+            (fields[1], fields[3], fields[4], value("DP"), value("AD"))
+        })
+        .collect();
+    assert_eq!(
+        variants,
+        [
+            ("999966", "A", "C", "13", "9,4"),
+            ("1000000", "TGCC", "T", "5", "1,4"),
+            ("1000039", "G", "A", "12", "8,4"),
+        ]
     );
     assert_eq!(windowed, whole);
 }
