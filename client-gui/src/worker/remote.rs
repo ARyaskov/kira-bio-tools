@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody, http::Response};
 use url::{Host, Url};
 
@@ -139,6 +140,11 @@ impl Remote {
         let agent = Agent::config_builder()
             .max_redirects(0)
             .proxy(None)
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .timeout_per_read(Some(Duration::from_secs(10)))
