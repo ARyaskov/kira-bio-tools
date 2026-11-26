@@ -96,6 +96,7 @@ pub(super) fn serve(
     static_alignment: bool,
     alignment_lease_seconds: u64,
     verify_percent: Option<u8>,
+    advertise_lan: Option<&str>,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_WORKERS).contains(&workers),
@@ -115,6 +116,9 @@ pub(super) fn serve(
     )?;
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
+    if let Some(endpoint) = advertise_lan {
+        advertise(endpoint)?;
+    }
     eprintln!("SOLID job server listening on {}", server.server_addr());
     std::thread::scope(|scope| {
         for _ in 1..workers.saturating_add(4) {
@@ -122,6 +126,31 @@ pub(super) fn serve(
         }
         serve_requests(&server, &service)
     });
+    Ok(())
+}
+
+fn advertise(endpoint: &str) -> Result<()> {
+    use std::net::{SocketAddrV4, UdpSocket};
+
+    let authority = endpoint.trim_end_matches('/').strip_prefix("https://");
+    let address = authority
+        .and_then(|authority| authority.parse::<SocketAddrV4>().ok())
+        .context("--advertise-lan expects https://LAN-IPv4:port")?;
+    ensure!(
+        address.ip().is_private() && address.port() != 0,
+        "--advertise-lan requires a private IPv4 address and nonzero HTTPS port"
+    );
+    let socket = UdpSocket::bind("0.0.0.0:39020").context("bind SOLID LAN discovery UDP 39020")?;
+    let reply = format!("kira-solid-server/1 https://{address}");
+    std::thread::spawn(move || {
+        let mut packet = [0; 256];
+        while let Ok((size, peer)) = socket.recv_from(&mut packet) {
+            if &packet[..size] == b"kira-solid-discover/1" {
+                let _ = socket.send_to(reply.as_bytes(), peer);
+            }
+        }
+    });
+    eprintln!("SOLID LAN discovery advertises https://{address} on UDP 39020");
     Ok(())
 }
 

@@ -35,6 +35,8 @@ Ordinary SOLID reads both FASTQ files in full with 16 threads, an 8 Mb window, a
 
 ## 3. Start the clients and time the distributed run
 
+For everyday use, connect through the GUI. Pass `--advertise-lan https://192.168.1.50:8443` to `benchmark.py distributed` or `solid-jobs serve`. Select **Find on Wi-Fi** in **Processing** or **Settings**, choose the coordinator, and click **Use Server**. Enter the shared token and set the input paths and a unique **Worker index**. Use **Wait for Work** to accept jobs from the selected URL. For the next batch, the coordinator can restart with a new jobs directory while keeping the same HTTPS URL and token.
+
 For synchronized benchmark startup, stop any previous coordinator on port 9020 and keep Caddy running. Run the following on all three PCs with worker indices `0`, `1`, and `2`. Enter the token at the hidden prompt and wait until all three show `Waiting for the coordinator`.
 
 ```powershell

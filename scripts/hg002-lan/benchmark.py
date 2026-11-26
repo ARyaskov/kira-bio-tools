@@ -65,7 +65,7 @@ def run_ordinary(cli, options, directory, env, events, start):
     return output, None
 
 
-def run_distributed(cli, options, directory, env, events, start, port):
+def run_distributed(cli, options, directory, env, events, start, port, advertise_lan):
     jobs = directory / "jobs"
     output = directory / "combined.vcf"
     prepare_env = env.copy()
@@ -84,11 +84,12 @@ def run_distributed(cli, options, directory, env, events, start, port):
             time.sleep(0.1)
         events["alignment_manifest_published"] = time.perf_counter() - start
         server_log = directory / "server.log"
+        discovery = ["--advertise-lan", advertise_lan] if advertise_lan else []
         with server_log.open("wb") as log:
             server = subprocess.Popen(
                 [cli, "solid-jobs", "serve", "--jobs", jobs, "--output", output, "--listen",
                  f"127.0.0.1:{port}", "--workers", "3", "--alignment-lease-seconds", "60",
-                 "--verify-percent", "25"],
+                 "--verify-percent", "25", *discovery],
                 stdout=log, stderr=subprocess.STDOUT, env=env,
             )
         while not output.is_file():
@@ -145,7 +146,7 @@ def run_benchmark(args, run_dir):
         if ordinary:
             output, server = run_ordinary(cli, options, directory, env, events, start)
         else:
-            output, server = run_distributed(cli, options, directory, env, events, start, args.port)
+            output, server = run_distributed(cli, options, directory, env, events, start, args.port, args.advertise_lan)
         seconds = round(events["vcf_published"], 3)
         report = {
             "mode": args.mode,
@@ -214,6 +215,7 @@ def main():
     parser.add_argument("--kit-root", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--port", type=int, default=9020)
+    parser.add_argument("--advertise-lan", metavar="HTTPS_ORIGIN")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")

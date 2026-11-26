@@ -120,6 +120,11 @@ enum SolidJobsCommand {
             help = "Percentage of pileup ranges independently checked by at least two of three workers (new batches default to 0; restarts inherit the saved setting)"
         )]
         verify_percent: Option<u8>,
+        #[arg(
+            long,
+            help = "Advertise this public HTTPS origin to clients on the local IPv4 network"
+        )]
+        advertise_lan: Option<String>,
     },
 }
 
@@ -377,6 +382,7 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             static_alignment,
             alignment_lease_seconds,
             verify_percent,
+            advertise_lan,
         } => server::serve(
             jobs,
             output,
@@ -386,6 +392,7 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             static_alignment,
             alignment_lease_seconds,
             verify_percent,
+            advertise_lan.as_deref(),
         ),
     }
 }

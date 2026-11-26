@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use directories::ProjectDirs;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
+mod discovery;
 mod storage;
 mod worker;
 
@@ -36,6 +37,7 @@ struct ActiveRun {
     started: SystemTime,
     genome: String,
     sample: String,
+    processing_batch: bool,
 }
 
 struct App {
@@ -62,6 +64,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray = ClientTray::new()?;
     let app = Rc::new(RefCell::new(App::open(directory, &window)));
 
+    {
+        let weak = window.as_weak();
+        window.on_discover(move || {
+            let Some(window) = weak.upgrade() else { return };
+            window.set_searching(true);
+            window.set_lan_endpoints(ModelRc::default());
+            window.set_discovery_status("Looking for coordinators on this Wi-Fi network…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let result = discovery::scan();
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    window.set_searching(false);
+                    match result {
+                        Ok(endpoints) if !endpoints.is_empty() => {
+                            let model = endpoints
+                                .into_iter()
+                                .map(slint::SharedString::from)
+                                .collect::<Vec<_>>();
+                            window.set_lan_endpoints(ModelRc::new(VecModel::from(model)));
+                            window
+                                .set_discovery_status("Choose a coordinator you recognize.".into());
+                        }
+                        Ok(_) => window.set_discovery_status(
+                            "No coordinator found. You can still enter its HTTPS URL.".into(),
+                        ),
+                        Err(error) => window
+                            .set_discovery_status(format!("LAN search failed: {error}").into()),
+                    }
+                });
+            });
+        });
+    }
     {
         let weak = window.as_weak();
         let app = Rc::clone(&app);
@@ -221,6 +255,7 @@ impl App {
         window.set_verbose(settings.verbose);
         window.set_job_directory(settings.job_directory.clone().into());
         window.set_server_url(settings.server_url.clone().into());
+        window.set_wait_for_work(settings.wait_for_work);
         window.set_server_work_directory(settings.server_work_directory.clone().into());
         if let Ok(token) = std::env::var("KIRA_SOLID_SERVER_TOKEN") {
             window.set_server_token(token.into());
@@ -262,6 +297,7 @@ impl App {
             verbose: window.get_verbose(),
             job_directory: window.get_job_directory().to_string(),
             server_url,
+            wait_for_work: window.get_wait_for_work(),
             server_work_directory: window.get_server_work_directory().trim().to_owned(),
             reference_path: window.get_reference_path().to_string(),
             index_path: window.get_index_path().trim().to_owned(),
@@ -305,10 +341,13 @@ impl App {
         } else {
             (
                 0,
-                Some(Remote::new(
-                    &self.settings.server_url,
-                    window.get_server_token().as_str(),
-                )?),
+                Some(
+                    Remote::new(
+                        &self.settings.server_url,
+                        window.get_server_token().as_str(),
+                    )?
+                    .waiting(self.settings.wait_for_work),
+                ),
             )
         };
         for (label, value) in [
@@ -355,6 +394,7 @@ impl App {
             started: SystemTime::now(),
             genome: genome.clone(),
             sample: String::new(),
+            processing_batch: workers != 0 || !self.settings.wait_for_work,
         });
         window.set_notice("".into());
         window.set_genome(genome.into());
@@ -397,6 +437,24 @@ impl App {
         }
         for event in events {
             match event {
+                Event::BatchStarted => {
+                    if let Some(run) = &mut self.active {
+                        run.started = SystemTime::now();
+                        run.sample.clear();
+                        run.processing_batch = true;
+                    }
+                }
+                Event::BatchCompleted => {
+                    if let Some(run) = &mut self.active {
+                        run.processing_batch = false;
+                        let (genome, sample, started) =
+                            (run.genome.clone(), run.sample.clone(), run.started);
+                        self.record_run(window, "Completed", genome, sample, started);
+                    }
+                    window.set_has_progress(false);
+                    window.set_progress(0.0);
+                    window.set_progress_label("Ready for the next job".into());
+                }
                 Event::Started {
                     genome,
                     sample,
@@ -507,14 +565,27 @@ impl App {
         };
         window.set_running(false);
         window.set_phase(status.into());
-        self.write_log(&format!("Run {status}: {}", run.genome));
+        if run.processing_batch {
+            self.record_run(window, status, run.genome, run.sample, run.started);
+        }
+    }
+
+    fn record_run(
+        &mut self,
+        window: &ClientWindow,
+        status: &str,
+        genome: String,
+        sample: String,
+        started: SystemTime,
+    ) {
+        self.write_log(&format!("Run {status}: {genome}"));
         self.history.insert(
             0,
             RunRecord {
-                genome: run.genome,
-                sample: run.sample,
-                started: humantime::format_rfc3339_seconds(run.started).to_string(),
-                seconds: run.started.elapsed().unwrap_or_default().as_secs(),
+                genome,
+                sample,
+                started: humantime::format_rfc3339_seconds(started).to_string(),
+                seconds: started.elapsed().unwrap_or_default().as_secs(),
                 status: status.to_owned(),
             },
         );

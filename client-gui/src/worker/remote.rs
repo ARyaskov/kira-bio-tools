@@ -24,6 +24,7 @@ use windows::WindowCache;
 pub struct Remote {
     base: Url,
     authorization: String,
+    wait_for_work: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +93,13 @@ impl Remote {
         Ok(Self {
             base,
             authorization: format!("Bearer {token}"),
+            wait_for_work: false,
         })
+    }
+
+    pub fn waiting(mut self, enabled: bool) -> Self {
+        self.wait_for_work = enabled;
+        self
     }
 
     pub fn parse_endpoint(endpoint: &str) -> Result<Url, String> {
@@ -124,14 +131,14 @@ impl Remote {
         if stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
         }
-        let result = self.process(config, events, stop);
+        let result = self.run_batches(config, events, stop);
         if result.is_err() && stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
         }
         result
     }
 
-    fn process(
+    fn run_batches(
         &self,
         config: &Config,
         events: &Sender<Event>,
@@ -156,6 +163,55 @@ impl Remote {
             self.base.as_str().trim_end_matches('/'),
             config.worker_index
         );
+        if !self.wait_for_work {
+            let assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+            let batch = assignment.batch.clone();
+            let access = Access::new(&agent, &worker, &batch, None, stop);
+            return self.process(config, events, &access, assignment);
+        }
+        let mut last_batch = None;
+        loop {
+            phase(events, "Waiting for work from coordinator".into());
+            let assignment = loop {
+                check_stop(stop).map_err(|error| error.to_string())?;
+                match self.request_assignment(&agent, &worker, Some(Duration::from_secs(5))) {
+                    Ok(bytes) => {
+                        let assignment = Self::parse_assignment(&bytes, config.worker_index)?;
+                        if !assignment.matches_batch(last_batch.as_deref()) {
+                            break assignment;
+                        }
+                    }
+                    Err(error) if coordinator_unavailable(&error) => {}
+                    Err(error) => return Err(format!("Could not request assignment: {error}")),
+                }
+                pause(stop, 30).map_err(|error| error.to_string())?;
+            };
+            let batch = assignment.batch.clone();
+            let access = Access::new(&agent, &worker, &batch, None, stop);
+            let _ = events.send(Event::BatchStarted);
+            match self.process(config, events, &access, assignment)? {
+                Outcome::Completed => {
+                    let _ = events.send(Event::BatchCompleted);
+                    last_batch = Some(batch);
+                }
+                outcome => return Ok(outcome),
+            }
+        }
+    }
+
+    fn process(
+        &self,
+        config: &Config,
+        events: &Sender<Event>,
+        access: &Access<'_>,
+        mut assignment: Assignment,
+    ) -> Result<Outcome, String> {
+        let Access {
+            agent,
+            worker,
+            stop,
+            ..
+        } = *access;
         fs::create_dir_all(&config.jobs)
             .map_err(|error| format!("Create client work directory: {error}"))?;
         let workspace = tempfile::Builder::new()
@@ -163,20 +219,17 @@ impl Remote {
             .rand_bytes(16)
             .tempdir_in(&config.jobs)
             .map_err(|error| format!("Create temporary job directory: {error}"))?;
-        let mut assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
         let preflight = assignment.preflight()?.clone();
         phase(events, "Checking kira-bt and server job inputs".into());
         preflight.verify_version(config, workspace.path(), stop)?;
         if assignment.uses_leases() {
-            let batch = assignment.batch.clone();
-            let access = Access::new(&agent, &worker, &batch, None, stop);
-            return self.process_scheduled(config, events, &access, workspace.path(), assignment);
+            return self.process_scheduled(config, events, access, workspace.path(), assignment);
         }
         let mut session = None;
         let mut alignment_inputs_checked = false;
         while assignment.stage.as_deref() == Some("alignment") {
             let batch = assignment.batch.clone();
-            let access = Access::new(&agent, &worker, &batch, None, stop);
+            let access = Access::new(agent, worker, &batch, None, stop);
             let input = self.read_alignment_input(&access, workspace.path(), &preflight)?;
             if !alignment_inputs_checked {
                 Preflight::verify_alignment(config, workspace.path(), stop)?;
@@ -266,7 +319,7 @@ impl Remote {
                     }
                     .into(),
                 );
-                assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+                assignment = self.assignment(agent, worker, config.worker_index, stop)?;
                 assignment.check_unchanged_preflight(&preflight)?;
                 if assignment.stage.is_none() {
                     if assignment.alignment_batch.as_deref() != Some(batch.as_str()) {
@@ -289,7 +342,7 @@ impl Remote {
         if let Some(session) = session {
             session.close(events)?;
         }
-        let access = Access::new(&agent, &worker, &assignment.batch, None, stop);
+        let access = Access::new(agent, worker, &assignment.batch, None, stop);
         self.check_pileup_input(config, events, &access, workspace.path(), &assignment)?;
         log(
             events,
@@ -689,20 +742,36 @@ impl Remote {
         stop: &AtomicBool,
     ) -> Result<Assignment, String> {
         let bytes = transfer(stop, "request assignment", || {
-            let mut response = success(
-                agent
-                    .get(format!("{worker}/assignment"))
-                    .header("Authorization", &self.authorization)
-                    .header("X-Kira-Solid-Scheduling", "lease-v1")
-                    .call()?,
-            )?;
-            response
-                .body_mut()
-                .with_config()
-                .limit(4 * 1024 * 1024)
-                .read_to_vec()
+            self.request_assignment(agent, worker, None)
         })?;
-        let assignment: Assignment = serde_json::from_slice(&bytes)
+        Self::parse_assignment(&bytes, index)
+    }
+
+    fn request_assignment(
+        &self,
+        agent: &Agent,
+        worker: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, ureq::Error> {
+        let mut response = success(
+            agent
+                .get(format!("{worker}/assignment"))
+                .header("Authorization", &self.authorization)
+                .header("X-Kira-Solid-Scheduling", "lease-v1")
+                .config()
+                .timeout_global(timeout)
+                .build()
+                .call()?,
+        )?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .read_to_vec()
+    }
+
+    fn parse_assignment(bytes: &[u8], index: usize) -> Result<Assignment, String> {
+        let assignment: Assignment = serde_json::from_slice(bytes)
             .map_err(|error| format!("Invalid server assignment: {error}"))?;
         assignment.validate(index)?;
         assignment.preflight()?.validate()?;
@@ -809,6 +878,9 @@ impl Remote {
 }
 
 impl Assignment {
+    fn matches_batch(&self, previous: Option<&str>) -> bool {
+        previous.is_some_and(|id| id == self.batch || self.alignment_batch.as_deref() == Some(id))
+    }
     fn preflight(&self) -> Result<&Preflight, String> {
         self.preflight.as_ref().ok_or_else(|| {
             "The server job has no input verification metadata. Ask the operator to update kira-bt and prepare or export the batch again.".into()
@@ -905,6 +977,25 @@ fn success(response: Response<Body>) -> Result<Response<Body>, ureq::Error> {
         Ok(response)
     } else {
         Err(ureq::Error::StatusCode(response.status().as_u16()))
+    }
+}
+
+fn coordinator_unavailable(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::StatusCode(502..=504)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
     }
 }
 

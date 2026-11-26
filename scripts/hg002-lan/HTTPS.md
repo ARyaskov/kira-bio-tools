@@ -31,6 +31,14 @@ $firewall = @{
 New-NetFirewallRule @firewall
 ```
 
+For discovery in the GUI, allow inbound UDP port 39020 in the Private profile. Discovery requires peers on the same IPv4 segment. Use a network that allows peer-to-peer connections if the guest network isolates clients.
+
+```powershell
+New-NetFirewallRule -DisplayName 'SOLID discovery LAN' -Direction Inbound -Action Allow `
+    -Protocol UDP -LocalPort 39020 -RemoteAddress LocalSubnet -Profile Private `
+    -Program (Resolve-Path .\bin\kira-bt.exe).Path
+```
+
 Copy only `tls-data\caddy\pki\authorities\local\root.crt` to each PC. Send its SHA-256 fingerprint separately over a trusted channel. Keep private keys and the rest of `tls-data` on the coordinator. [Caddy data directory](https://caddyserver.com/docs/conventions#data-directory)
 
 ```powershell

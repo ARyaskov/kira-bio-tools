@@ -35,6 +35,8 @@ pub struct Config {
 
 #[derive(Debug)]
 pub enum Event {
+    BatchStarted,
+    BatchCompleted,
     Started {
         genome: String,
         sample: String,

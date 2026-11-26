@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -87,6 +89,62 @@ def request(url, token=None, batch=None, expected=200, data=None):
         assert error.code == expected, error.code
 
 
+def check_waiting(cli, gui, folder, jobs, reference, ordinary, env):
+    second = folder / "second-jobs"
+    shutil.copytree(jobs, second)
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        address = "127.0.0.1:" + str(port.getsockname()[1])
+    with ExitStack() as stack:
+        pending = []
+        profiles = []
+        for worker in range(3):
+            profile = folder / f"waiting-{worker}"
+            profile.mkdir()
+            profiles.append(profile)
+            settings = dict(
+                server_url=f"http://{address}", wait_for_work=True, worker_index=str(worker),
+                reference_path=str(reference), executable_path=str(cli), server_work_directory=str(profile),
+            )
+            (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            env_client = dict(env, KIRA_BT_DISTRIBUTED_CLIENT_DATA_DIR=str(profile))
+            gui_process = start(stack, [gui, "--start"], env_client, profile / "process.log")
+            pending.append((gui_process, profile / "client.log"))
+        for _, log in pending:
+            wait_for("worker to start before the coordinator", lambda: "Started server worker" in text(log), pending)
+        time.sleep(4)
+        assert all(not (profile / "history.json").exists() for profile in profiles)
+
+        def history(profile):
+            return json.loads(text(profile / "history.json") or "[]")
+
+        for count, batch in enumerate((jobs, second), start=1):
+            output = folder / f"waiting-{count}.vcf"
+            log = folder / f"waiting-{count}-server.log"
+            advertised = "https://192.168.254.100:8443"
+            coordinator = start(stack, [cli, "solid-jobs", "serve", "--jobs", batch, "--output", output,
+                                       "--listen", address, "--workers", "3", "--verify-percent", "100",
+                                       "--advertise-lan", advertised], env, log)
+            wait_for("coordinator listener", lambda: "server listening" in text(log), [(coordinator, log)])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(3)
+                udp.sendto(b"kira-solid-discover/1", ("127.0.0.1", 39020))
+                packet, peer = udp.recvfrom(256)
+                assert peer == ("127.0.0.1", 39020)
+                assert packet == f"kira-solid-server/1 {advertised}".encode()
+            wait_for("all workers to finish batch", lambda: all(
+                len(history(profile)) == count for profile in profiles
+            ), [*pending, (coordinator, log)])
+            assert all(all(run["status"] == "Completed" for run in history(profile)) for profile in profiles)
+            assert output.read_bytes() == ordinary.read_bytes()
+            time.sleep(4)
+            assert all(len(history(profile)) == count for profile in profiles)
+            coordinator.terminate()
+            coordinator.wait(timeout=10)
+        assert all(process.poll() is None for process, _ in pending)
+    print("Three waiting GUI processes completed two distinct batches, both byte-identical to ordinary SOLID.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     for flag in ["cli", "gui", "workdir"]:
@@ -94,6 +152,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--disconnect", action="store_true")
     scenario.add_argument("--verify", action="store_true")
+    scenario.add_argument("--waiting", action="store_true")
     args = parser.parse_args()
     cli, gui = args.cli.resolve(strict=True), args.gui.resolve(strict=True)
     args.workdir.mkdir(parents=True, exist_ok=True)
@@ -115,6 +174,10 @@ def main():
     if args.verify:
         from solid_worker_verification import check_verification
         check_verification(cli, gui, folder, jobs, reference, whole, env)
+        return
+
+    if args.waiting:
+        check_waiting(cli, gui, folder, jobs, reference, whole, env)
         return
 
     if args.disconnect:

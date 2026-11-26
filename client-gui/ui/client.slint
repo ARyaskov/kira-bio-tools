@@ -134,6 +134,10 @@ export component ClientWindow inherits Window {
     in-out property <bool> verbose;
     in-out property <string> job-directory;
     in-out property <string> server-url;
+    in-out property <bool> wait-for-work;
+    in property <bool> searching;
+    in property <[string]> lan-endpoints;
+    in property <string> discovery-status;
     in-out property <string> server-token;
     in-out property <string> server-work-directory;
     in-out property <string> reference-path;
@@ -156,6 +160,7 @@ export component ClientWindow inherits Window {
     in property <[HistoryEntry]> history;
 
     callback start();
+    callback discover();
     callback stop();
     callback save-settings();
     callback export-log();
@@ -366,8 +371,16 @@ export component ClientWindow inherits Window {
                                 min-width: 90px;
                                 clicked => { root.stop(); }
                             }
+                            if !root.running && root.server-url == "" : Button {
+                                text: "Find on Wi-Fi";
+                                enabled: !root.searching;
+                                clicked => {
+                                    root.page = 1;
+                                    root.discover();
+                                }
+                            }
                             if !root.running : Button {
-                                text: "Start Processing";
+                                text: root.server-url != "" && root.wait-for-work ? "Wait for Work" : "Start Processing";
                                 primary: true;
                                 min-width: 140px;
                                 clicked => { root.start(); }
@@ -549,6 +562,38 @@ export component ClientWindow inherits Window {
                             padding: 16px;
                             spacing: 11px;
                             SectionTitle { text: "Worker configuration"; }
+                            HorizontalLayout {
+                                spacing: 9px;
+                                Button {
+                                    text: root.searching ? "Searching…" : "Find on Wi-Fi";
+                                    enabled: !root.running && !root.searching;
+                                    clicked => { root.discover(); }
+                                }
+                                if root.lan-endpoints.length > 0 : HorizontalLayout {
+                                    spacing: 9px;
+                                    endpoints := ComboBox {
+                                        model: root.lan-endpoints;
+                                        accessible-label: "Nearby SOLID coordinators";
+                                        enabled: !root.running;
+                                    }
+                                    Button {
+                                        text: "Use Server";
+                                        enabled: !root.running && endpoints.current-value != "";
+                                        clicked => {
+                                            if root.server-url != endpoints.current-value {
+                                                root.server-token = "";
+                                                root.server-url = endpoints.current-value;
+                                            }
+                                            root.wait-for-work = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if root.discovery-status != "" : Text {
+                                text: root.discovery-status;
+                                color: Skin.quiet;
+                                wrap: word-wrap;
+                            }
                             FormField {
                                 label: "SOLID server URL";
                                 example: "http://127.0.0.1:9020";
@@ -561,6 +606,11 @@ export component ClientWindow inherits Window {
                                 value <=> root.server-token;
                                 input-type: password;
                                 editable: !root.running;
+                            }
+                            if root.server-url != "" : Switch {
+                                text: "Keep waiting for new jobs";
+                                checked <=> root.wait-for-work;
+                                enabled: !root.running;
                             }
                             if root.server-url == "" : FormField {
                                 label: "Local job directory";
