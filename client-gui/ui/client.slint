@@ -134,6 +134,9 @@ export component ClientWindow inherits Window {
     in-out property <bool> verbose;
     in-out property <string> job-directory;
     in-out property <string> server-url;
+    in-out property <string> client-name;
+    in property <string> generated-name;
+    in property <string> presence-status: "Server not connected";
     in-out property <bool> wait-for-work;
     in property <bool> searching;
     in property <[string]> lan-endpoints;
@@ -264,6 +267,13 @@ export component ClientWindow inherits Window {
                         font-size: 13px;
                         vertical-alignment: center;
                     }
+                }
+                Text {
+                    text: root.presence-status;
+                    color: #c5d8da;
+                    font-size: 12px;
+                    overflow: elide;
+                    accessible-label: root.presence-status;
                 }
             }
         }
@@ -562,6 +572,12 @@ export component ClientWindow inherits Window {
                             padding: 16px;
                             spacing: 11px;
                             SectionTitle { text: "Worker configuration"; }
+                            FormField {
+                                label: "Client name";
+                                example: root.generated-name;
+                                value <=> root.client-name;
+                                editable: !root.running;
+                            }
                             HorizontalLayout {
                                 spacing: 9px;
                                 Button {

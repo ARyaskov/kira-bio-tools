@@ -1,0 +1,84 @@
+:root {
+  font: 15px/1.5 Inter, ui-sans-serif, system-ui, sans-serif;
+  color-scheme: light;
+  --canvas: #f2f6f7;
+  --panel: #fff;
+  --ink: #12272d;
+  --quiet: #475f66;
+  --line: #dbe5e8;
+  --rail: #132a31;
+  --rail-active: #24474e;
+  --mint: #78e7c9;
+  --accent: #07785e;
+  --on-accent: #fff;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #101a22;
+  --panel: #17252f;
+  --ink: #edf5f6;
+  --quiet: #adc0c5;
+  --line: #31444d;
+  --rail: #101820;
+  --rail-active: #213f44;
+  --accent: #72ddc0;
+  --on-accent: #142923;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; display: grid; grid-template-columns: 235px minmax(0, 1fr); background: var(--canvas); color: var(--ink); }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: wait; opacity: .6; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.rail { padding: 30px 16px; background: var(--rail); color: #edf5f6; }
+.brand { display: flex; gap: 12px; align-items: center; margin: 0 7px 30px; }
+.brand strong, .brand span { display: block; }
+.brand strong { font-size: 18px; }
+.brand div span { color: #c6d7da; font-size: 12px; }
+.brand-icon { flex: 0 0 36px; border-radius: 9px; background: var(--mint); color: #132a31; font-size: 22px; font-weight: 750; text-align: center; line-height: 36px; }
+nav { display: grid; gap: 5px; }
+nav button { width: 100%; border: 0; border-radius: 8px; background: transparent; color: #d0e1e2; padding: 10px 13px; text-align: start; }
+nav button:hover, nav [aria-current="page"] { background: var(--rail-active); color: #fff; }
+nav [aria-current="page"] { font-weight: 700; }
+nav button:focus-visible { outline-color: var(--mint); }
+main { display: flex; flex-direction: column; padding: 35px clamp(20px, 4vw, 60px) 0; min-width: 0; }
+section { width: 100%; max-width: 900px; flex: 1; }
+h1 { font-size: clamp(28px, 4vw, 36px); margin: 0 0 19px; line-height: 1.2; letter-spacing: -.025em; }
+h2 { margin: 0; font-size: 19px; }
+.section-title { margin: 28px 0 12px; }
+.panel { padding: 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.run-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 10px; }
+.run-head p { margin: 4px 0 0; color: var(--quiet); }
+.primary { border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: var(--on-accent); padding: 8px 13px; font-weight: 680; }
+progress { width: 100%; height: 12px; margin-top: 23px; accent-color: var(--accent); }
+.detail, .hint { color: var(--quiet); font-size: 13px; }
+.detail { margin: 5px 0; }
+.hint { margin: 12px 0 0; }
+a { color: var(--accent); }
+#report { display: inline-block; margin-top: 12px; }
+.history { list-style: none; margin: 0; padding-block: 8px; }
+.history li { padding: 11px 0; color: var(--quiet); }
+.history li + li { border-top: 1px solid var(--line); }
+form { max-width: 510px; margin-top: 17px; display: grid; gap: 8px; }
+form label { font-weight: 650; }
+form .hint { margin: 0 0 8px; }
+input, select { width: 100%; min-height: 38px; border-radius: 7px; border: 1px solid var(--line); color: var(--ink); background: var(--canvas); padding: 6px 9px; }
+form .primary { justify-self: start; margin-top: 8px; }
+pre { overflow: auto; min-height: 130px; max-height: 57vh; color: var(--quiet); }
+footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line); margin-top: 30px; padding: 13px 0; color: var(--quiet); font-size: 13px; overflow-wrap: anywhere; }
+#connection { display: inline-flex; gap: 8px; align-items: center; }
+.status-dot { background: var(--quiet); border-radius: 50%; width: 7px; height: 7px; }
+#connection[data-live="true"] .status-dot { background: var(--accent); }
+
+@media (max-width: 680px) {
+  body { grid-template-columns: 1fr; }
+  .rail { padding: 13px 15px; }
+  .brand { margin: 0 2px 10px; }
+  nav { display: flex; flex-wrap: wrap; }
+  nav button { width: auto; }
+  main { padding-top: 23px; }
+  .panel { padding-inline: 15px; }
+}

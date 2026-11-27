@@ -32,6 +32,9 @@ use leases::LeaseQueue;
 #[path = "solid_job_verification.rs"]
 mod verification;
 use verification::{Decision, Policy, Verification};
+#[path = "solid_web_workers.rs"]
+mod web;
+use web::{Presence, WebBatch};
 
 struct PileupTask {
     contig: Option<Vec<u8>>,
@@ -97,6 +100,7 @@ pub(super) fn serve(
     alignment_lease_seconds: u64,
     verify_percent: Option<u8>,
     advertise_lan: Option<&str>,
+    web_paths: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_WORKERS).contains(&workers),
@@ -106,7 +110,7 @@ pub(super) fn serve(
         !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "SOLID server token must contain printable ASCII without spaces"
     );
-    let service = Service::open(
+    let mut service = Service::open(
         root,
         output,
         workers,
@@ -114,6 +118,9 @@ pub(super) fn serve(
         (!static_alignment).then(|| Duration::from_secs(alignment_lease_seconds)),
         verify_percent,
     )?;
+    if let Some((site, input)) = web_paths {
+        service.web = Some(WebBatch::open(site, &input)?);
+    }
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
     if let Some(endpoint) = advertise_lan {
@@ -159,6 +166,9 @@ struct Service {
     pileup: OnceLock<Batch>,
     merge: Mutex<Merge>,
     verification: Option<Policy>,
+    authorization: String,
+    presence: Mutex<Presence>,
+    web: Option<WebBatch>,
     _coordinator: File,
 }
 
@@ -178,6 +188,7 @@ impl Service {
         verify_percent: Option<u8>,
     ) -> Result<Self> {
         let coordinator = lock_coordinator(&root)?;
+        let authorization = format!("Bearer {token}");
         let verification = Policy::open(&root, verify_percent, workers, lease_ttl.is_some())?;
         let pileup = OnceLock::new();
         let alignment = if root.join("alignment.json").try_exists()? {
@@ -201,11 +212,26 @@ impl Service {
             pileup,
             merge: Mutex::default(),
             verification,
+            authorization,
+            presence: Mutex::default(),
+            web: None,
             _coordinator: coordinator,
         })
     }
 
     fn route(&self, request: &mut Request) -> Result<ResponseBox> {
+        if request.url() == "/v1/presence" {
+            let supplied = header(request, "Authorization").unwrap_or_default();
+            if !bool::from(supplied.as_bytes().ct_eq(self.authorization.as_bytes())) {
+                return Ok(text(401, "authentication required"));
+            }
+            return web::presence(request, &self.presence, web::Scope::Native);
+        }
+        if let Some(batch) = &self.web
+            && let Some(reply) = batch.route(request, &self.presence)?
+        {
+            return Ok(reply);
+        }
         if let Some(alignment) = &self.alignment
             && (self.pileup.get().is_none()
                 || request.url().contains("/alignment/")

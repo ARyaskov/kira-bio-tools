@@ -125,6 +125,18 @@ enum SolidJobsCommand {
             help = "Advertise this public HTTPS origin to clients on the local IPv4 network"
         )]
         advertise_lan: Option<String>,
+        #[arg(
+            long,
+            requires = "web_input",
+            help = "Serve the browser worker assets from this directory"
+        )]
+        web_root: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "web_root",
+            help = "Explicitly public file for browser checksum tasks"
+        )]
+        web_input: Option<PathBuf>,
     },
 }
 
@@ -383,6 +395,8 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             alignment_lease_seconds,
             verify_percent,
             advertise_lan,
+            web_root,
+            web_input,
         } => server::serve(
             jobs,
             output,
@@ -393,6 +407,7 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             alignment_lease_seconds,
             verify_percent,
             advertise_lan.as_deref(),
+            web_root.zip(web_input),
         ),
     }
 }

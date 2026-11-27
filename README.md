@@ -57,6 +57,14 @@ between samples.
 
 #### Distributed SOLID server
 
+The desktop client's status bar shows the number of recently connected clients
+while processing or waiting for work. Set **Client name** under **Settings** or
+leave it blank to use a generated name ending in the profile UUID. An operator
+can inspect client names with an authenticated `GET /v1/presence`.
+
+The optional [browser worker](web-client/README.md) shares that count and runs
+SHA-256 verification tasks in a WebAssembly worker on explicitly public input.
+
 The [three-PC HG002 chr20 runbook](scripts/hg002-lan/README.md) covers HTTPS setup,
 worker startup and timing an 8 Mb, max-depth 12 run against ordinary SOLID.
 

@@ -2424,6 +2424,7 @@ name = "kira-bt-distributed-client"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "getrandom 0.4.3",
  "humantime",
  "i-slint-backend-testing",
  "libc",

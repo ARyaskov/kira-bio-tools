@@ -245,7 +245,15 @@ fn send_tray_notification(directory: &Path) -> Result<(), Box<dyn std::error::Er
 impl App {
     fn open(directory: PathBuf, window: &ClientWindow) -> Self {
         let mut issues = Vec::new();
-        let settings: Settings = load_with_notice(&directory, "settings.json", &mut issues);
+        let mut settings: Settings = load_with_notice(&directory, "settings.json", &mut issues);
+        if settings.client_id.is_empty() {
+            match storage::generate_client_id() {
+                Ok(id) => settings.client_id = id,
+                Err(error) => issues.push(format!("Cannot create a unique client ID: {error}")),
+            }
+        }
+        window.set_client_name(settings.client_name.clone().into());
+        window.set_generated_name(storage::default_client_name(&settings.client_id).into());
         let history = load_with_notice(&directory, "history.json", &mut issues);
         let log_path = directory.join("client.log");
         let log = open_log(&log_path)
@@ -292,7 +300,16 @@ impl App {
         if !server_url.is_empty() {
             Remote::parse_endpoint(&server_url)?;
         }
+        let client_name = window.get_client_name().trim().to_owned();
+        if !storage::valid_client_name(&client_name) {
+            return Err(
+                "Use up to 80 ASCII letters, digits, hyphens or underscores in the client name."
+                    .into(),
+            );
+        }
         let settings = Settings {
+            client_id: self.settings.client_id.clone(),
+            client_name,
             dark: window.get_dark(),
             verbose: window.get_verbose(),
             job_directory: window.get_job_directory().to_string(),
@@ -339,6 +356,14 @@ impl App {
             }
             (workers, None)
         } else {
+            if self.settings.client_id.is_empty() {
+                return Err("Cannot connect without a unique client ID. Restart the application and try again.".into());
+            }
+            let name = if self.settings.client_name.is_empty() {
+                storage::default_client_name(&self.settings.client_id)
+            } else {
+                self.settings.client_name.clone()
+            };
             (
                 0,
                 Some(
@@ -346,7 +371,8 @@ impl App {
                         &self.settings.server_url,
                         window.get_server_token().as_str(),
                     )?
-                    .waiting(self.settings.wait_for_work),
+                    .waiting(self.settings.wait_for_work)
+                    .identified(self.settings.client_id.clone(), name),
                 ),
             )
         };
@@ -437,6 +463,7 @@ impl App {
         }
         for event in events {
             match event {
+                Event::Presence { status } => window.set_presence_status(status.into()),
                 Event::BatchStarted => {
                     if let Some(run) = &mut self.active {
                         run.started = SystemTime::now();
@@ -564,6 +591,7 @@ impl App {
             }
         };
         window.set_running(false);
+        window.set_presence_status("Server not connected".into());
         window.set_phase(status.into());
         if run.processing_batch {
             self.record_run(window, status, run.genome, run.sample, run.started);

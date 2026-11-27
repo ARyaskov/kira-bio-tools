@@ -35,6 +35,9 @@ pub struct Config {
 
 #[derive(Debug)]
 pub enum Event {
+    Presence {
+        status: String,
+    },
     BatchStarted,
     BatchCompleted,
     Started {

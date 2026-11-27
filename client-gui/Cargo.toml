@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 directories = "6"
+getrandom = "0.4.3"
 humantime = "2"
 notify-rust = "4.18.2"
 serde = { version = "1", features = ["derive"] }

@@ -20,6 +20,8 @@ fn deserialize_resource_percent<'de, D: Deserializer<'de>>(input: D) -> Result<u
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub client_id: String,
+    pub client_name: String,
     pub dark: bool,
     pub verbose: bool,
     pub job_directory: String,
@@ -53,6 +55,8 @@ impl Default for Settings {
                 |path| path.to_string_lossy().into_owned(),
             );
         Self {
+            client_id: String::new(),
+            client_name: String::new(),
             dark: false,
             verbose: false,
             job_directory: String::new(),
@@ -68,6 +72,41 @@ impl Default for Settings {
             ram_percent: DEFAULT_RESOURCE_PERCENT,
         }
     }
+}
+
+pub fn generate_client_id() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    bytes[6] = (bytes[6] & 15) | 0x40;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    Ok(format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        u32::from_be_bytes(bytes[..4].try_into().unwrap()),
+        u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
+        u16::from_be_bytes(bytes[6..8].try_into().unwrap()),
+        u16::from_be_bytes(bytes[8..10].try_into().unwrap()),
+        u64::from_be_bytes([
+            0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ])
+    ))
+}
+
+pub fn default_client_name(id: &str) -> String {
+    let adjectives = ["questioning", "curious", "quiet", "bright"];
+    let animals = ["quokka", "otter", "finch", "panda"];
+    let mut bytes = id.bytes();
+    format!(
+        "{}-{}-{id}",
+        adjectives[usize::from(bytes.next().unwrap_or_default()) % 4],
+        animals[usize::from(bytes.next().unwrap_or_default()) % 4]
+    )
+}
+
+pub fn valid_client_name(name: &str) -> bool {
+    name.len() <= 80
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,5 +171,17 @@ mod tests {
                 .unwrap();
         assert_eq!(bounded.worker_index, "2");
         assert_eq!((bounded.cpu_percent, bounded.ram_percent), (5, 90));
+    }
+
+    #[test]
+    fn anonymous_name_uses_the_profile_uuid() {
+        let id = generate_client_id().unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        let name = default_client_name(&id);
+        assert!(name.ends_with(&id));
+        assert!(valid_client_name(&name));
+        assert!(!valid_client_name("name\r\nInjected"));
     }
 }

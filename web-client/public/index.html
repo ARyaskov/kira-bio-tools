@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kira-bt distributed web client</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">k</span><div><strong>kira-bt</strong><span>Distributed web client</span></div></div>
+    <nav aria-label="Client views">
+      <button data-view="processing" aria-current="page">Processing</button>
+      <button data-view="settings">Settings</button>
+      <button data-view="diagnostics">Diagnostics</button>
+    </nav>
+  </aside>
+  <main>
+    <section id="processing">
+      <h1>Processing</h1>
+      <div class="panel run">
+        <div class="run-head">
+          <div>
+            <h2>Data verification</h2>
+            <p id="phase" role="status">Ready to start</p>
+          </div>
+          <button id="control" class="primary" type="button">Start processing</button>
+        </div>
+        <progress id="progress" aria-label="Overall work" max="1" value="0"></progress>
+        <p id="progress-text" class="detail">Waiting for a job</p>
+        <p class="hint">Keep this page open to verify public data chunks with your device. Processing starts when you choose Start processing.</p>
+        <a id="report" href="/v1/web/report" download="checksum-report.json" hidden>Download checksum report</a>
+      </div>
+      <h2 class="section-title">Processing history</h2>
+      <ul id="history" class="panel history"></ul>
+    </section>
+    <section id="settings" hidden>
+      <h1>Settings</h1>
+      <div class="panel">
+        <h2>Worker configuration</h2>
+        <form id="settings-form">
+          <label for="name">Client name</label>
+          <input id="name" maxlength="80" pattern="[A-Za-z0-9_\-]+" autocomplete="nickname">
+          <p class="hint">Use letters, digits, dashes or underscores. Leave blank for your generated name.</p>
+          <label for="theme">Theme</label>
+          <select id="theme">
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+          <button type="submit" class="primary">Save settings</button>
+          <p id="settings-status" class="detail" role="status"></p>
+        </form>
+      </div>
+    </section>
+    <section id="diagnostics" hidden>
+      <h1>Diagnostics</h1>
+      <div class="panel">
+        <h2>Client log</h2>
+        <pre id="log" aria-label="Client log"></pre>
+      </div>
+    </section>
+    <footer>
+      <span id="connection"><span class="status-dot" aria-hidden="true"></span><span id="online">Connecting…</span></span>
+      <span id="identity"></span>
+    </footer>
+  </main>
+</body>
+</html>

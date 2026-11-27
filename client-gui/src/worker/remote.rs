@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -25,6 +25,7 @@ pub struct Remote {
     base: Url,
     authorization: String,
     wait_for_work: bool,
+    identity: Option<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -94,11 +95,17 @@ impl Remote {
             base,
             authorization: format!("Bearer {token}"),
             wait_for_work: false,
+            identity: None,
         })
     }
 
     pub fn waiting(mut self, enabled: bool) -> Self {
         self.wait_for_work = enabled;
+        self
+    }
+
+    pub fn identified(mut self, id: String, name: String) -> Self {
+        self.identity = Some((id, name));
         self
     }
 
@@ -163,10 +170,98 @@ impl Remote {
             self.base.as_str().trim_end_matches('/'),
             config.worker_index
         );
+        std::thread::scope(|scope| {
+            let (finished, done) = mpsc::channel();
+            if let Some((id, name)) = &self.identity {
+                let agent = agent.clone();
+                scope.spawn(move || self.poll_presence(&agent, events, &done, id, name));
+            }
+            let result = self.process_batches(config, events, stop, &agent, &worker);
+            drop(finished);
+            result
+        })
+    }
+
+    fn poll_presence(
+        &self,
+        agent: &Agent,
+        events: &Sender<Event>,
+        done: &Receiver<()>,
+        id: &str,
+        name: &str,
+    ) {
+        #[derive(Deserialize)]
+        struct Online {
+            online: usize,
+        }
+        let endpoint = format!("{}/v1/presence", self.base.as_str().trim_end_matches('/'));
+        let mut previous = String::new();
+        let mut registered = false;
+        loop {
+            let result = agent
+                .post(&endpoint)
+                .header("Authorization", &self.authorization)
+                .header("X-Kira-Client-Id", id)
+                .header("X-Kira-Client-Name", name)
+                .config()
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build()
+                .send_empty()
+                .and_then(success)
+                .and_then(|mut reply| {
+                    let bytes = reply.body_mut().with_config().limit(1024).read_to_vec()?;
+                    Ok(serde_json::from_slice::<Online>(&bytes).ok())
+                });
+            let status = match result {
+                Ok(Some(online)) => {
+                    registered = true;
+                    format!("{} connected", online.online)
+                }
+                Err(ureq::Error::StatusCode(409)) => "Client name in use".into(),
+                Err(ureq::Error::StatusCode(404)) => "Online count unavailable".into(),
+                Err(ureq::Error::StatusCode(401 | 403)) => "Server rejected token".into(),
+                _ => "Server not connected".into(),
+            };
+            if status != previous {
+                if events
+                    .send(Event::Presence {
+                        status: status.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                previous = status;
+            }
+            if done.recv_timeout(Duration::from_secs(10)) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        if registered {
+            let _ = agent
+                .delete(&endpoint)
+                .header("Authorization", &self.authorization)
+                .header("X-Kira-Client-Id", id)
+                .header("X-Kira-Client-Name", name)
+                .config()
+                .timeout_global(Some(Duration::from_secs(1)))
+                .build()
+                .call();
+        }
+    }
+
+    fn process_batches(
+        &self,
+        config: &Config,
+        events: &Sender<Event>,
+        stop: &Arc<AtomicBool>,
+        agent: &Agent,
+        worker: &str,
+    ) -> Result<Outcome, String> {
         if !self.wait_for_work {
-            let assignment = self.assignment(&agent, &worker, config.worker_index, stop)?;
+            let assignment = self.assignment(agent, worker, config.worker_index, stop)?;
             let batch = assignment.batch.clone();
-            let access = Access::new(&agent, &worker, &batch, None, stop);
+            let access = Access::new(agent, worker, &batch, None, stop);
             return self.process(config, events, &access, assignment);
         }
         let mut last_batch = None;
@@ -174,7 +269,7 @@ impl Remote {
             phase(events, "Waiting for work from coordinator".into());
             let assignment = loop {
                 check_stop(stop).map_err(|error| error.to_string())?;
-                match self.request_assignment(&agent, &worker, Some(Duration::from_secs(5))) {
+                match self.request_assignment(agent, worker, Some(Duration::from_secs(5))) {
                     Ok(bytes) => {
                         let assignment = Self::parse_assignment(&bytes, config.worker_index)?;
                         if !assignment.matches_batch(last_batch.as_deref()) {
@@ -187,7 +282,7 @@ impl Remote {
                 pause(stop, 30).map_err(|error| error.to_string())?;
             };
             let batch = assignment.batch.clone();
-            let access = Access::new(&agent, &worker, &batch, None, stop);
+            let access = Access::new(agent, worker, &batch, None, stop);
             let _ = events.send(Event::BatchStarted);
             match self.process(config, events, &access, assignment)? {
                 Outcome::Completed => {

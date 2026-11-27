@@ -1,0 +1,18 @@
+[package]
+name = "kira-bt-web-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sha2 = "0.11.1"
+
+[profile.release]
+lto = true
+panic = "abort"
+strip = true

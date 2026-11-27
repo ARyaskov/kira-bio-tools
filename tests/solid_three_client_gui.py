@@ -67,8 +67,8 @@ def check_recovery(cli, gui, folder, jobs, reference, whole, env):
                     pass
 
             def forward(self):
-                _, _, _, worker, route = self.path.split("/", 4)
-                worker = int(worker)
+                worker, _, route = self.path.removeprefix("/v1/workers/").partition("/")
+                worker = int(worker) if worker.isdecimal() else None
                 with state_lock:
                     first_results = set(accepted) - {TARGET}
                     already_worked = any(owner == worker for owner, _ in accepted.values())
@@ -107,7 +107,7 @@ def check_recovery(cli, gui, folder, jobs, reference, whole, env):
                             accepted[job] = worker, lease_headers
                 self.respond(reply.status, payload)
 
-            do_GET = do_POST = do_PUT = forward
+            do_GET = do_POST = do_PUT = do_DELETE = forward
 
         proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
