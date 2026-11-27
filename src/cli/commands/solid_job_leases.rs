@@ -115,6 +115,13 @@ pub(super) struct LeaseQueue {
     workers: Vec<Option<Lease>>,
     receipts: Vec<Vec<(usize, String)>>,
     affinity: Option<PileupAffinity>,
+    browser_task: Option<BrowserTask>,
+}
+
+struct BrowserTask {
+    slot: usize,
+    task: usize,
+    completed_client: Option<String>,
 }
 
 impl LeaseQueue {
@@ -125,6 +132,7 @@ impl LeaseQueue {
             workers: (0..workers).map(|_| None).collect(),
             receipts: Vec::new(),
             affinity: None,
+            browser_task: None,
         };
         queue.discover(complete);
         queue
@@ -151,14 +159,54 @@ impl LeaseQueue {
         self.receipts.resize_with(complete.len(), Vec::new);
     }
 
+    pub(super) fn reserve_browser_task(&mut self, task: usize) -> usize {
+        let browser = self.workers.len();
+        self.workers.push(None);
+        if let Some(affinity) = &mut self.affinity {
+            affinity.cached.push(None);
+        }
+        self.browser_task = Some(BrowserTask {
+            slot: browser,
+            task,
+            completed_client: None,
+        });
+        browser
+    }
+
+    pub(super) fn browser_claim(
+        &mut self,
+        worker: usize,
+        client: &str,
+        now: Instant,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .claim(worker, client, now)?
+            .map(|lease| lease.token.clone()))
+    }
+
+    pub(super) fn browser_allows(&self, token: Option<&str>, client: &str, now: Instant) -> bool {
+        let (Some(browser), Some(token)) = (&self.browser_task, token) else {
+            return false;
+        };
+        (browser.completed_client.as_deref() == Some(client)
+            && self.receipted(browser.slot, browser.task, token))
+            || self.workers[browser.slot].as_ref().is_some_and(|lease| {
+                lease.client == client && lease.token == token && now < lease.until
+            })
+    }
+
     fn claim(&mut self, worker: usize, client: &str, now: Instant) -> Result<Option<&Lease>> {
         for slot in &mut self.workers {
             if slot.as_ref().is_some_and(|lease| now >= lease.until) {
                 self.pending.push_front(slot.take().unwrap().task);
             }
         }
-        let eligible =
-            |slot, task: usize| !self.receipts[task].iter().any(|(owner, _)| *owner == slot);
+        let eligible = |slot, task: usize| {
+            self.browser_task
+                .as_ref()
+                .is_none_or(|browser| (slot == browser.slot) == (task == browser.task))
+                && !self.receipts[task].iter().any(|(owner, _)| *owner == slot)
+        };
         let index = if self.workers[worker].is_some() {
             None
         } else if let Some(affinity) = &mut self.affinity {
@@ -244,6 +292,11 @@ impl LeaseQueue {
             return;
         }
         let lease = slot.take().unwrap();
+        if let Some(browser) = &mut self.browser_task
+            && worker == browser.slot
+        {
+            browser.completed_client = Some(lease.client.clone());
+        }
         if let Some(affinity) = &mut self.affinity {
             affinity.cached[worker] = Some(CachedJob {
                 task,
@@ -328,6 +381,42 @@ impl LeaseQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_browser_task_survives_lease_expiry_stays_outside_desktop_queue() -> Result<()> {
+        let ttl = Duration::from_secs(5);
+        let start = Instant::now();
+        let mut queue = LeaseQueue::new(2, ttl, &[false; 3]);
+        let browser = queue.reserve_browser_task(1);
+        let first = queue
+            .browser_claim(browser, "first-browser", start)?
+            .unwrap();
+        assert_eq!(queue.active_task(browser, Some(&first), start), Some(1));
+        assert!(queue.browser_allows(Some(&first), "first-browser", start));
+        assert!(!queue.browser_allows(Some(&first), "second-browser", start));
+        assert_eq!(queue.claim(0, "desktop-a", start)?.unwrap().task, 0);
+        assert_eq!(queue.claim(1, "desktop-b", start)?.unwrap().task, 2);
+        queue.finish(0, 0);
+        queue.finish(1, 2);
+        let expiry = start + ttl;
+        assert!(queue.claim(0, "desktop-a", expiry)?.is_none());
+        assert!(!queue.allows(browser, 1, Some(&first), expiry));
+        let next = queue
+            .browser_claim(browser, "second-browser", expiry)?
+            .unwrap();
+        assert_ne!(next, first);
+        assert_eq!(queue.active_task(browser, Some(&next), expiry), Some(1));
+        queue.finish(browser, 1);
+        assert!(
+            queue
+                .browser_claim(browser, "second-browser", expiry)?
+                .is_none()
+        );
+        assert!(queue.receipted(browser, 1, &next));
+        assert!(queue.browser_allows(Some(&next), "second-browser", expiry));
+        assert!(!queue.browser_allows(Some(&next), "first-browser", expiry));
+        Ok(())
+    }
 
     #[test]
     fn expired_work_moves_to_an_idle_worker_and_fences_the_old_owner() -> Result<()> {

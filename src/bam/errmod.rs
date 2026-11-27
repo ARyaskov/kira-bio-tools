@@ -5,6 +5,8 @@
 
 use std::sync::OnceLock;
 
+use super::fisher::lgamma;
+
 /// `bcf_call_init(theta = 0.83)`: dependency coefficient `1 - theta`.
 const DEPCORR: f64 = 1.0 - 0.83;
 const EPS: f64 = 0.03;
@@ -17,33 +19,6 @@ struct Coef {
     beta: Vec<f64>,
     /// `lhet[n << 8 | k]`.
     lhet: Vec<f64>,
-}
-
-pub(crate) fn lgamma(x: f64) -> f64 {
-    // Lanczos approximation (g = 7), accurate to ~1e-13 for x > 0.
-    const G: f64 = 7.0;
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if x < 0.5 {
-        let pi = std::f64::consts::PI;
-        return (pi / (pi * x).sin()).ln() - lgamma(1.0 - x);
-    }
-    let x = x - 1.0;
-    let mut a = C[0];
-    let t = x + G + 0.5;
-    for (i, c) in C.iter().enumerate().skip(1) {
-        a += c / (x + i as f64);
-    }
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
 fn cal_coef(depcorr: f64, eps: f64) -> Coef {

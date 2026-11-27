@@ -46,13 +46,13 @@ struct Person {
     seen: Instant,
 }
 
-struct Identity {
-    id: String,
-    name: String,
+pub(super) struct Identity {
+    pub(super) id: String,
+    pub(super) name: String,
 }
 
 impl Identity {
-    fn parse(request: &Request) -> Option<Self> {
+    pub(super) fn parse(request: &Request) -> Option<Self> {
         let id = header(request, "X-Kira-Client-Id")?;
         let name = header(request, "X-Kira-Client-Name")?;
         let valid_uuid = id.len() == 36
@@ -94,7 +94,7 @@ impl Presence {
         json_reply(&json!({ "online": clients.len(), "clients": clients }))
     }
 
-    fn update(
+    pub(super) fn update(
         &mut self,
         identity: &Identity,
         scope: Scope,
@@ -233,12 +233,7 @@ impl Chunk {
 
 impl WebBatch {
     pub(super) fn open(site: PathBuf, source: &Path) -> Result<Self> {
-        for (_, filename, _) in ASSETS {
-            ensure!(
-                site.join(filename).is_file(),
-                "missing browser asset {filename}"
-            );
-        }
+        validate_site(&site)?;
         let mut file = File::open(source).context("open public browser task file")?;
         let meta = file.metadata()?;
         let size = meta.len();
@@ -273,18 +268,10 @@ impl WebBatch {
         request: &mut Request,
         online: &Mutex<Presence>,
     ) -> Result<Option<ResponseBox>> {
-        let url = request.url();
-        if let Some((_, file, mime)) = ASSETS.iter().find(|(path, _, _)| *path == url) {
-            if request.method() != &Method::Get {
-                return Ok(Some(text(405, "Expected GET")));
-            }
-            return Ok(Some(
-                Response::from_file(File::open(self.site.join(file))?)
-                    .with_header(content_type(mime))
-                    .with_header(no_store())
-                    .boxed(),
-            ));
+        if let Some(reply) = serve_asset(&self.site, request)? {
+            return Ok(Some(reply));
         }
+        let url = request.url();
         let Some(path) = url.strip_prefix("/v1/web/") else {
             return Ok(None);
         };
@@ -421,11 +408,36 @@ fn chunk_size(size: u64, index: usize) -> usize {
     (size - index as u64 * CHUNK_BYTES as u64).min(CHUNK_BYTES as u64) as usize
 }
 
-fn no_store() -> Header {
+pub(super) fn validate_site(site: &Path) -> Result<()> {
+    for (_, filename, _) in ASSETS {
+        ensure!(
+            site.join(filename).is_file(),
+            "missing browser asset {filename}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn serve_asset(site: &Path, request: &Request) -> Result<Option<ResponseBox>> {
+    let Some((_, file, mime)) = ASSETS.iter().find(|(path, _, _)| *path == request.url()) else {
+        return Ok(None);
+    };
+    if request.method() != &Method::Get {
+        return Ok(Some(text(405, "Expected GET")));
+    }
+    Ok(Some(
+        Response::from_file(File::open(site.join(file))?)
+            .with_header(content_type(mime))
+            .with_header(no_store())
+            .boxed(),
+    ))
+}
+
+pub(super) fn no_store() -> Header {
     Header::from_bytes("Cache-Control", "no-store").expect("static HTTP header")
 }
 
-fn json_reply(value: &impl Serialize) -> Result<ResponseBox> {
+pub(super) fn json_reply(value: &impl Serialize) -> Result<ResponseBox> {
     Ok(Response::from_data(serde_json::to_vec(value)?)
         .with_header(content_type("application/json"))
         .with_header(no_store())

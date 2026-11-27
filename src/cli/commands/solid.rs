@@ -575,6 +575,28 @@ fn write_windowed_vcf<W: Write>(
     Ok(())
 }
 
+pub(super) fn write_exported_pileup<W: Write>(
+    args: &SolidArgs,
+    header: &sam::Header,
+    sample: &str,
+    windows: &[SpilledWindow],
+    mean_read_len: Option<usize>,
+    range: PileupRange,
+    out: &mut W,
+) -> Result<()> {
+    let mp_args = build_mpileup_args(args)?;
+    run_windowed_pileup(
+        args,
+        &mp_args,
+        header,
+        sample,
+        windows,
+        mean_read_len,
+        Some(range),
+        out,
+    )
+}
+
 pub(super) const SPILL_ORDER_LOW: Tag = Tag::new(b'z', b'l');
 pub(super) const SPILL_ORDER_HIGH: Tag = Tag::new(b'z', b'h');
 

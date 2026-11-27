@@ -1,8 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use indexmap::IndexMap;
 
-use crate::bam::bcf_layout::kt_fisher_exact;
-use crate::bam::errmod::lgamma;
+use crate::bam::fisher::{kt_fisher_exact, lgamma};
 use crate::util::{erfc, fmt_g};
 use crate::vcf::VcfRecord;
 use crate::vcf::header::{FieldNumber, HeaderInfo};

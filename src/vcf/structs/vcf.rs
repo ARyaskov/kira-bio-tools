@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 
-use crate::bgzf::BgzfError;
 use crate::util::{ChrId, GenomicKey};
 
 #[derive(Debug)]
@@ -29,15 +28,6 @@ impl std::error::Error for VcfError {}
 impl From<io::Error> for VcfError {
     fn from(error: io::Error) -> Self {
         VcfError::Io(error)
-    }
-}
-
-impl From<BgzfError> for VcfError {
-    fn from(error: BgzfError) -> Self {
-        match error {
-            BgzfError::Io(e) => VcfError::Io(e),
-            _ => VcfError::InvalidFormat,
-        }
     }
 }
 

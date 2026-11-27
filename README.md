@@ -63,7 +63,8 @@ leave it blank to use a generated name ending in the profile UUID. An operator
 can inspect client names with an authenticated `GET /v1/presence`.
 
 The optional [browser worker](web-client/README.md) shares that count and runs
-SHA-256 verification tasks in a WebAssembly worker on explicitly public input.
+variant calling for one explicitly public SOLID window, or SHA-256 verification
+for a public file. Both run in WebAssembly.
 
 The [three-PC HG002 chr20 runbook](scripts/hg002-lan/README.md) covers HTTPS setup,
 worker startup and timing an 8 Mb, max-depth 12 run against ordinary SOLID.

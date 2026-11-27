@@ -10,7 +10,14 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+anyhow = "1.0.104"
+indexmap = "2.14.0"
+memchr = "2.8.0"
 sha2 = "0.11.1"
+
+[dev-dependencies]
+fxhash = "0.2.1"
+tempfile = "3.27.0"
 
 [profile.release]
 lto = true

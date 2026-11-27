@@ -1,6 +1,6 @@
 # kira-bt browser client
 
-The browser connects to the same coordinator and shares its online client count. Click **Start processing** to receive chunks of a public file up to 1 MiB each. A Rust WebAssembly worker computes SHA-256. The coordinator validates each digest and publishes a report after all chunks are verified. The desktop client handles alignment, BAM assembly, and variant calling.
+The browser connects to the same coordinator and shares its online client count. Click **Start processing** to run work in Rust WebAssembly inside a Web Worker. The browser supports variant calling for one small SOLID window and SHA-256 verification of a public file.
 
 ## Build in PowerShell 7
 
@@ -15,7 +15,21 @@ Get-ChildItem web-client/public -File | Copy-Item -Destination $site
 Copy-Item "$build\wasm32-unknown-unknown\release\kira_bt_web_client.wasm" -Destination $site
 ```
 
-Add `--web-root $site --web-input .\public-data.bin` to `kira-bt solid-jobs serve`. Use a public file between 1 byte and 4 GiB. Open the root of the same HTTPS URL the desktop GUI uses. Loopback HTTP works for local testing.
+## SOLID window
+
+Export windows with `kira-bt solid --export-jobs` using `--call --window-mb 1 --mpileup-max-depth 12`. Use data that can be shared with browser participants. Start two desktop clients with indices 0 and 1 and reserve one window for the browser.
+
+```powershell
+kira-bt solid-jobs serve --jobs $jobs --output $vcf --workers 2 --web-root $site --web-window 0 --web-reference $reference
+```
+
+`--web-window` selects a zero-based entry in the exported manifest's `jobs` array. The coordinator prepares the pileup and sends genotype likelihoods and calling parameters. The browser runs the same Rust caller as ordinary SOLID and returns a fragment for the combined VCF. The limits are 1 Mb per window, 100,000 alignment records in context, 1 MiB of input pileup, and 4 MiB of output VCF. The window requires a positive `--mpileup-max-depth` and uniform ploidy. Use a trusted participant for the reserved window, since the coordinator accepts the result without an independent call.
+
+Open the root of the coordinator's HTTPS URL and click **Start processing**. Loopback HTTP works for local testing. Compare the combined VCF against ordinary SOLID with the same inputs and options.
+
+## SHA-256 verification
+
+To verify checksums, add `--web-root $site --web-input .\public-data.bin` to `kira-bt solid-jobs serve`. The public file must be between 1 byte and 4 GiB. The coordinator checks each SHA-256 and makes the report available once all chunks are complete.
 
 The browser stores your client name and history in its profile. Leave the name blank to use a generated name ending in a UUIDv4. Click **Stop** to interrupt processing. Download the checksum report when the run finishes.
 

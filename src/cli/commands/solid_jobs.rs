@@ -15,7 +15,7 @@ use tempfile::NamedTempFile;
 use crate::cli::args::SolidArgs;
 use crate::threads;
 
-use super::solid::{PileupRange, run_exported_contig};
+use super::solid::{PileupRange, build_call_config, run_exported_contig, write_exported_pileup};
 use super::solid_windows::SpilledWindow;
 
 #[path = "solid_alignment_jobs.rs"]
@@ -29,6 +29,8 @@ const HEADER_NAME: &str = "header.sam";
 const PLOIDY_NAME: &str = "ploidy.txt";
 const RESULTS_NAME: &str = "results";
 const FORMAT_VERSION: u32 = 2;
+const BROWSER_MAX_PILEUP_BYTES: usize = 1 << 20;
+const BROWSER_MAX_CONTEXT_RECORDS: u64 = 100_000;
 
 #[derive(Debug, Args)]
 pub struct SolidJobsArgs {
@@ -125,11 +127,7 @@ enum SolidJobsCommand {
             help = "Advertise this public HTTPS origin to clients on the local IPv4 network"
         )]
         advertise_lan: Option<String>,
-        #[arg(
-            long,
-            requires = "web_input",
-            help = "Serve the browser worker assets from this directory"
-        )]
+        #[arg(long, help = "Serve the browser worker assets from this directory")]
         web_root: Option<PathBuf>,
         #[arg(
             long,
@@ -137,6 +135,19 @@ enum SolidJobsCommand {
             help = "Explicitly public file for browser checksum tasks"
         )]
         web_input: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = ["web_root", "web_reference"],
+            conflicts_with_all = ["web_input", "static_alignment"],
+            help = "Reserve this explicitly public exported SOLID window (zero-based) for the browser"
+        )]
+        web_window: Option<usize>,
+        #[arg(
+            long,
+            requires = "web_window",
+            help = "Reference FASTA used for the explicitly public browser SOLID window"
+        )]
+        web_reference: Option<PathBuf>,
     },
 }
 
@@ -397,6 +408,8 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             advertise_lan,
             web_root,
             web_input,
+            web_window,
+            web_reference,
         } => server::serve(
             jobs,
             output,
@@ -407,7 +420,22 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             alignment_lease_seconds,
             verify_percent,
             advertise_lan.as_deref(),
-            web_root.zip(web_input),
+            match (web_root, web_input, web_window.zip(web_reference)) {
+                (Some(site), Some(input), None) => {
+                    Some(server::BrowserOptions::Checksums { site, input })
+                }
+                (Some(site), None, Some((task, reference))) => {
+                    Some(server::BrowserOptions::Window {
+                        site,
+                        task,
+                        reference,
+                    })
+                }
+                (None, None, None) => None,
+                _ => bail!(
+                    "--web-root requires either --web-input or --web-window with --web-reference"
+                ),
+            },
         ),
     }
 }
@@ -740,20 +768,12 @@ fn run_worker(
         "worker index {worker_index} must be less than worker count {workers}"
     );
     let (manifest, header, _) = load_jobs(root)?;
-    ensure!(
-        fingerprint(reference)? == manifest.reference_sha256,
-        "reference SHA-256 does not match the reference used for alignment"
-    );
-    ensure!(
-        fingerprint_fai(reference)? == manifest.reference_fai_sha256,
-        "reference .fai does not match the .fai used for exported solid jobs"
-    );
+    validate_worker_reference(&manifest, reference)?;
     let mut args = manifest.settings;
     args.aligner_ref = reference.to_path_buf();
     args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
     threads::set_budget(args.threads);
     threads::init_rayon();
-    let window_len = args.window_mb.saturating_mul(1_000_000);
     let results = root.join(RESULTS_NAME);
     let tasks = if let Some(task) = job {
         ensure!(task < manifest.jobs.len(), "unknown solid job {task}");
@@ -768,19 +788,7 @@ fn run_worker(
             eprintln!("[KIRA_SOLID] job {task} already complete");
             continue;
         }
-        let windows = job.ref_id.map_or_else(Vec::new, |ref_id| {
-            job.windows
-                .iter()
-                .map(|window| {
-                    SpilledWindow::from_export(
-                        (ref_id, window.index),
-                        window_path(root, args.bam_markdup, ref_id, window.index),
-                        window.records,
-                        window_len,
-                    )
-                })
-                .collect()
-        });
+        let windows = exported_windows(root, &args, job);
         eprintln!("[KIRA_SOLID] worker {worker_index} running job {task}");
         args.output.clone_from(&path);
         let mut temp =
@@ -813,6 +821,124 @@ fn run_worker(
         }
     }
     Ok(())
+}
+
+fn validate_worker_reference(manifest: &Manifest, reference: &Path) -> Result<()> {
+    ensure!(
+        fingerprint(reference)? == manifest.reference_sha256,
+        "reference SHA-256 does not match the reference used for alignment"
+    );
+    ensure!(
+        fingerprint_fai(reference)? == manifest.reference_fai_sha256,
+        "reference .fai does not match the .fai used for exported solid jobs"
+    );
+    Ok(())
+}
+
+fn exported_windows(root: &Path, args: &SolidArgs, job: &ContigJob) -> Vec<SpilledWindow> {
+    let window_len = args.window_mb.saturating_mul(1_000_000);
+    job.ref_id.map_or_else(Vec::new, |ref_id| {
+        job.windows
+            .iter()
+            .map(|window| {
+                SpilledWindow::from_export(
+                    (ref_id, window.index),
+                    window_path(root, args.bam_markdup, ref_id, window.index),
+                    window.records,
+                    window_len,
+                )
+            })
+            .collect()
+    })
+}
+
+#[derive(Serialize)]
+struct BrowserCallOptions {
+    consensus: bool,
+    variants_only: bool,
+    emit_gq: bool,
+    emit_gp: bool,
+    theta: f64,
+    ploidy: u8,
+}
+
+struct BrowserPileup(Vec<u8>);
+
+impl Write for BrowserPileup {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let remaining = BROWSER_MAX_PILEUP_BYTES - self.0.len();
+        if chunk.len() > remaining {
+            return Err(io::Error::other("browser window pileup exceeds 1 MiB"));
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn prepare_browser_window(
+    root: &Path,
+    reference: &Path,
+    task: usize,
+) -> Result<(Vec<u8>, serde_json::Value)> {
+    use crate::call::stream::CallMode;
+
+    let (manifest, header, _) = load_jobs(root)?;
+    ensure!(
+        manifest.settings.call
+            && manifest.settings.mpileup_max_depth > 0
+            && !manifest.has_ploidy_file,
+        "browser windows require --call, positive --mpileup-max-depth and uniform ploidy"
+    );
+    let job = manifest
+        .jobs
+        .get(task)
+        .with_context(|| format!("unknown solid job {task}"))?;
+    let (emit, starts) = job
+        .range
+        .zip(job.read_starts)
+        .context("browser windows require an exported coordinate range")?;
+    ensure!(
+        emit.1 - emit.0 < 1_000_000,
+        "browser window must span at most 1 Mb"
+    );
+    let records = job
+        .windows
+        .iter()
+        .try_fold(0u64, |total, window| total.checked_add(window.records))
+        .context("browser window context record count overflow")?;
+    ensure!(
+        records <= BROWSER_MAX_CONTEXT_RECORDS,
+        "browser window context exceeds {BROWSER_MAX_CONTEXT_RECORDS} alignment records"
+    );
+    validate_worker_reference(&manifest, reference)?;
+    let mut args = manifest.settings;
+    args.aligner_ref = reference.to_path_buf();
+    args.output = result_path(root, task);
+    let cfg = build_call_config(&args)?.context("browser windows require --call")?;
+    let options = serde_json::to_value(BrowserCallOptions {
+        consensus: cfg.mode == CallMode::Consensus,
+        variants_only: cfg.variants_only,
+        emit_gq: cfg.emit_gq,
+        emit_gp: cfg.emit_gp,
+        theta: cfg.theta,
+        ploidy: cfg.ploidy,
+    })?;
+    let mut pileup = BrowserPileup(Vec::new());
+    write_exported_pileup(
+        &args,
+        &header,
+        &manifest.sample,
+        &exported_windows(root, &args, job),
+        manifest.mean_read_len,
+        PileupRange { emit, starts },
+        &mut pileup,
+    )
+    .with_context(|| format!("prepare browser window {task}"))?;
+    Ok((pileup.0, options))
 }
 
 fn result_exists(path: &Path) -> Result<bool> {
@@ -986,5 +1112,17 @@ mod range_tests {
         assert!(validate_context_windows(&jobs, 100).is_err());
         jobs[1] = job(101, 200, &[0]);
         assert!(validate_context_windows(&jobs, 100).is_err());
+    }
+
+    #[test]
+    fn browser_pileup_writer_enforces_total_byte_limit() {
+        let mut out = BrowserPileup(Vec::new());
+        out.write_all(&vec![b'A'; BROWSER_MAX_PILEUP_BYTES - 1])
+            .unwrap();
+        assert!(out.write_all(b"BC").is_err());
+        out.write_all(b"D").unwrap();
+        assert!(out.write_all(b"E").is_err());
+        assert_eq!(out.0.len(), BROWSER_MAX_PILEUP_BYTES);
+        assert_eq!(out.0.last(), Some(&b'D'));
     }
 }

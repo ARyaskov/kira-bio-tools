@@ -8,6 +8,7 @@ mod reader;
 pub mod simd;
 pub mod sink;
 pub mod structs;
+mod text;
 mod unified_reader;
 pub mod variant_type;
 
@@ -19,4 +20,16 @@ pub use parser::{InfoParser, VcfParser, extract_contig_id, parse_vcf_full_line};
 pub use reader::VcfReader;
 pub use sink::VcfSink;
 pub use structs::{Result, VcfError, VcfFields, VcfParsedRecord, VcfRecord, VcfRecordRef};
-pub use unified_reader::{UnifiedVcfReader, parse_vcf_line, parse_vcf_record};
+pub use text::{parse_vcf_line, parse_vcf_record};
+pub use unified_reader::UnifiedVcfReader;
+
+use crate::bgzf::BgzfError;
+
+impl From<BgzfError> for VcfError {
+    fn from(error: BgzfError) -> Self {
+        match error {
+            BgzfError::Io(e) => VcfError::Io(e),
+            _ => VcfError::InvalidFormat,
+        }
+    }
+}

@@ -35,6 +35,9 @@ use verification::{Decision, Policy, Verification};
 #[path = "solid_web_workers.rs"]
 mod web;
 use web::{Presence, WebBatch};
+#[path = "solid_browser_window.rs"]
+mod browser_window;
+use browser_window::BrowserWindow;
 
 struct PileupTask {
     contig: Option<Vec<u8>>,
@@ -87,7 +90,20 @@ struct Batch {
     shared_files: BTreeMap<&'static str, PathBuf>,
     shards: Vec<Vec<usize>>,
     progress: Mutex<Progress>,
+    browser: Option<BrowserWindow>,
     _coordinator: Option<File>,
+}
+
+pub(super) enum BrowserOptions {
+    Checksums {
+        site: PathBuf,
+        input: PathBuf,
+    },
+    Window {
+        site: PathBuf,
+        task: usize,
+        reference: PathBuf,
+    },
 }
 
 pub(super) fn serve(
@@ -100,7 +116,7 @@ pub(super) fn serve(
     alignment_lease_seconds: u64,
     verify_percent: Option<u8>,
     advertise_lan: Option<&str>,
-    web_paths: Option<(PathBuf, PathBuf)>,
+    browser: Option<BrowserOptions>,
 ) -> Result<()> {
     ensure!(
         (1..=MAX_WORKERS).contains(&workers),
@@ -118,8 +134,22 @@ pub(super) fn serve(
         (!static_alignment).then(|| Duration::from_secs(alignment_lease_seconds)),
         verify_percent,
     )?;
-    if let Some((site, input)) = web_paths {
-        service.web = Some(WebBatch::open(site, &input)?);
+    match browser {
+        Some(BrowserOptions::Checksums { site, input }) => {
+            service.web = Some(WebBatch::open(site, &input)?);
+        }
+        Some(BrowserOptions::Window {
+            site,
+            task,
+            reference,
+        }) => {
+            let batch = service
+                .pileup
+                .get_mut()
+                .context("browser windows require a centrally exported SOLID pileup batch")?;
+            batch.enable_browser_window(site, task, &reference)?;
+        }
+        None => {}
     }
     let server =
         Server::http(listen).map_err(|error| anyhow::anyhow!("bind SOLID job server: {error}"))?;
@@ -232,6 +262,12 @@ impl Service {
         {
             return Ok(reply);
         }
+        if let Some(batch) = self.pileup.get()
+            && let Some(browser) = &batch.browser
+            && let Some(reply) = browser.route(batch, request, &self.presence)?
+        {
+            return Ok(reply);
+        }
         if let Some(alignment) = &self.alignment
             && (self.pileup.get().is_none()
                 || request.url().contains("/alignment/")
@@ -303,6 +339,13 @@ fn serve_requests(server: &Server, service: &Service) {
             }
         };
         let advance = reply.status_code() == StatusCode(204)
+            || (reply.status_code() == StatusCode(200)
+                && request.method() == &Method::Put
+                && request.url().starts_with("/v1/web/chunk/")
+                && service
+                    .pileup
+                    .get()
+                    .is_some_and(|batch| batch.browser.is_some()))
             || (service.pileup.get().is_none()
                 && reply.status_code() == StatusCode(200)
                 && request.url().ends_with("/assignment"));
@@ -511,6 +554,7 @@ impl Batch {
             shared_files,
             shards,
             progress: Mutex::new(progress),
+            browser: None,
             _coordinator: coordinator,
         };
         batch.collect_if_complete(&mut batch.progress.lock().unwrap())?;
@@ -658,7 +702,7 @@ impl Batch {
         let destination = result_path(&self.root, task);
         match request.method() {
             Method::Get => download(&destination),
-            Method::Put => self.upload(request, worker, task, &destination),
+            Method::Put => self.upload(request, worker, task, &destination, None),
             _ => Ok(text(405, "result requires GET or PUT")),
         }
     }
@@ -709,17 +753,23 @@ impl Batch {
         worker: usize,
         task: usize,
         destination: &Path,
+        browser_name: Option<&str>,
     ) -> Result<ResponseBox> {
+        let limit = if browser_name.is_some() {
+            4 << 20
+        } else {
+            MAX_RESULT_BYTES
+        };
         let expected = request.body_length().map(|bytes| bytes as u64);
-        if expected.is_some_and(|bytes| bytes > MAX_RESULT_BYTES) {
+        if expected.is_some_and(|bytes| bytes > limit) {
             return Ok(text(413, "SOLID result exceeds the upload size limit"));
         }
         let mut temporary = NamedTempFile::new_in(self.root.join(RESULTS_NAME))?;
         let copied = io::copy(
-            &mut request.as_reader().take(MAX_RESULT_BYTES + 1),
+            &mut request.as_reader().take(limit + 1),
             temporary.as_file_mut(),
         )?;
-        if copied > MAX_RESULT_BYTES {
+        if copied > limit {
             return Ok(text(413, "SOLID result exceeds the upload size limit"));
         }
         if expected.is_some_and(|expected| copied != expected) {
@@ -803,6 +853,9 @@ impl Batch {
         progress.record(task, uploaded_header)?;
         if let Some(queue) = &mut progress.leases {
             queue.finish(worker, task);
+        }
+        if let Some(name) = browser_name {
+            eprintln!("SOLID browser client {name} completed window {task}");
         }
         Ok(Response::empty(StatusCode(204)).boxed())
     }
@@ -1201,6 +1254,7 @@ mod tests {
                 published: false,
                 verification: None,
             }),
+            browser: None,
             _coordinator: None,
         };
         assert_eq!(batch_id(&root).unwrap(), batch.identifier);

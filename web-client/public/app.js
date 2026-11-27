@@ -45,7 +45,8 @@ function setTheme(value) {
 function renderHistory() {
   const items = history.map((run) => {
     const item = document.createElement("li");
-    item.textContent = `${run.label} · ${run.chunks} chunks verified · ${new Date(run.time).toLocaleString()}`;
+    const activity = run.kind === "solid" ? "SOLID windows called" : "chunks verified";
+    item.textContent = `${run.label} · ${run.chunks} ${activity} · ${new Date(run.time).toLocaleString()}`;
     return item;
   });
   if (!items.length) {
@@ -56,17 +57,17 @@ function renderHistory() {
   $("history").replaceChildren(...items);
 }
 
-function showProgress({ completed, total }) {
+function showProgress({ completed, total }, solid) {
   if (!Number.isInteger(completed) || !Number.isInteger(total) || completed < 0 || total < completed) {
     throw new Error("Coordinator returned invalid progress");
   }
   $("progress").max = Math.max(total, 1);
   $("progress").value = completed;
-  $("progress-text").textContent = `${completed.toLocaleString()} / ${total.toLocaleString()} chunks verified`;
+  $("progress-text").textContent = `${completed.toLocaleString()} / ${total.toLocaleString()} ${solid ? "windows called" : "chunks verified"}`;
 }
 
 async function request(path, options = {}) {
-  const { signal, method = "GET", body, name = clientName } = options;
+  const { signal, method = "GET", body, name = clientName, lease } = options;
   const deadline = AbortSignal.timeout(20_000);
   const response = await fetch(path, {
     method,
@@ -75,7 +76,11 @@ async function request(path, options = {}) {
     cache: "no-store",
     credentials: "omit",
     redirect: "error",
-    headers: { "X-Kira-Client-Id": id, "X-Kira-Client-Name": name || automatic },
+    headers: {
+      "X-Kira-Client-Id": id,
+      "X-Kira-Client-Name": name || automatic,
+      ...(lease ? { "X-Kira-Solid-Lease": lease } : {}),
+    },
   });
   if (!response.ok) {
     const error = new Error((await response.text()).trim() || `Coordinator returned HTTP ${response.status}`);
@@ -123,7 +128,7 @@ function wait(milliseconds, signal) {
   });
 }
 
-function hash(worker, chunk, signal) {
+function processChunk(worker, bytes, call, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     function finish(action, value) {
@@ -134,9 +139,9 @@ function hash(worker, chunk, signal) {
     }
     function cancel() { finish(reject, signal.reason); }
     signal.addEventListener("abort", cancel, { once: true });
-    worker.onmessage = ({ data }) => data.error ? finish(reject, new Error(data.error)) : finish(resolve, data.digest);
+    worker.onmessage = ({ data }) => data.error ? finish(reject, new Error(data.error)) : finish(resolve, data.result);
     worker.onerror = (event) => finish(reject, new Error(event.message || "WASM worker failed"));
-    worker.postMessage(chunk, [chunk]);
+    worker.postMessage({ bytes, call }, [bytes]);
   });
 }
 
@@ -145,8 +150,8 @@ function setRunning(active) {
   $("name").disabled = active;
 }
 
-async function downloadChunk(path, size, signal) {
-  const response = await request(path, { signal });
+async function downloadChunk(path, size, signal, lease) {
+  const response = await request(path, { signal, lease });
   const reader = response.body.getReader();
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -164,6 +169,12 @@ async function downloadChunk(path, size, signal) {
   return bytes.buffer;
 }
 
+function validCall(call) {
+  return call && ["consensus", "variants_only", "emit_gq", "emit_gp"].every((key) =>
+    typeof call[key] === "boolean"
+  ) && Number.isFinite(call.theta) && [0, 1, 2].includes(call.ploidy);
+}
+
 async function work(signal, contribution) {
   const worker = new Worker("/worker.js");
   let done = false;
@@ -171,35 +182,41 @@ async function work(signal, contribution) {
     while (!signal.aborted) {
       try {
         const task = await (await request("/v1/web/task", { signal })).json();
-        showProgress(task);
+        const solid = task.kind === "solid";
+        contribution.kind = solid ? "solid" : "checksum";
+        $("work-title").textContent = solid ? "SOLID variant calling" : "Data verification";
+        showProgress(task, solid);
         if (task.done) {
-          $("phase").textContent = "All chunks verified";
-          $("report").hidden = false;
+          $("phase").textContent = solid ? "SOLID window completed" : "All chunks verified";
+          $("report").hidden = solid;
           done = true;
           break;
         }
         if (task.waiting) {
-          $("phase").textContent = "Waiting for an available chunk";
+          $("phase").textContent = solid ? "Waiting for a SOLID window" : "Waiting for an available chunk";
           await wait(2_000, signal);
           continue;
         }
         if (!/^[a-f0-9]{32,64}$/.test(task.job) || !Number.isSafeInteger(task.chunk) || task.chunk < 0 ||
-            !Number.isSafeInteger(task.bytes) || task.bytes < 0 || task.bytes > chunkLimit) {
+            !Number.isSafeInteger(task.bytes) || task.bytes < 0 || task.bytes > chunkLimit ||
+            (solid && (!/^[a-f0-9]{32,64}$/.test(task.lease) || !validCall(task.call)))) {
           throw new Error("Coordinator returned an invalid chunk assignment");
         }
         const path = `/v1/web/chunk/${task.job}/${task.chunk}`;
-        $("phase").textContent = `Downloading chunk ${task.chunk + 1}`;
-        const bytes = await downloadChunk(path, task.bytes, signal);
-        $("phase").textContent = `Verifying chunk ${task.chunk + 1}`;
-        const digest = await hash(worker, bytes, signal);
-        const result = await (await request(path, { signal, method: "PUT", body: digest })).json();
+        const lease = solid ? task.lease : undefined;
+        const label = solid ? `SOLID window ${task.chunk + 1}` : `chunk ${task.chunk + 1}`;
+        $("phase").textContent = `Downloading ${label}`;
+        const bytes = await downloadChunk(path, task.bytes, signal, lease);
+        $("phase").textContent = solid ? `Calling variants for ${label}` : `Verifying ${label}`;
+        const resultBody = await processChunk(worker, bytes, solid ? task.call : undefined, signal);
+        const result = await (await request(path, { signal, lease, method: "PUT", body: resultBody })).json();
         contribution.chunks++;
-        showProgress(result);
-        log(`Chunk ${task.chunk + 1} verified`);
+        showProgress(result, solid);
+        log(`${label} accepted by the coordinator`);
         await wait(100, signal);
       } catch (error) {
         if (signal.aborted) break;
-        if (error.status !== 409 && ![502, 503, 504].includes(error.status) &&
+        if (![409, 412, 502, 503, 504].includes(error.status) &&
             !(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
         log(error.message);
         $("phase").textContent = "Waiting to reconnect to the coordinator";
@@ -238,7 +255,7 @@ async function start() {
     if (!signal.aborted) log(error.message);
   } finally {
     if (contribution.chunks > 0) {
-      history.unshift({ label, chunks: contribution.chunks, time: new Date().toISOString() });
+      history.unshift({ label, kind: contribution.kind, chunks: contribution.chunks, time: new Date().toISOString() });
       history.splice(30);
       save("history", history);
       renderHistory();

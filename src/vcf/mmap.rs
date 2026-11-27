@@ -74,7 +74,7 @@ impl<'a> MmapVcfParser<'a> {
                 && line[0] != b'#'
                 && let Ok(line_str) = std::str::from_utf8(line)
                 && let Ok(Some(rec)) =
-                    crate::vcf::unified_reader::parse_vcf_record(line_str, pos as u64, &mut contigs)
+                    crate::vcf::parse_vcf_record(line_str, pos as u64, &mut contigs)
             {
                 records.push(rec);
             }
