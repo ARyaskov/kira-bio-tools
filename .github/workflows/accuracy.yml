@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-ubuntu-latest
