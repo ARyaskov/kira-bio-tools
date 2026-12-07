@@ -112,8 +112,7 @@ fn homozygous_stretch_becomes_an_rg_region() {
     );
     let st: Vec<&str> = out.lines().filter(|l| l.starts_with("ST\t")).collect();
     assert_eq!(st.len(), 2000);
-    // bcftools quirk: the first site reports the initial state probability.
-    assert!(st[0].ends_with("\t0\t3.0"), "{}", st[0]);
+    assert_eq!(st[0], "ST\tS1\t1\t1000\t0\t79.8");
 }
 
 #[test]

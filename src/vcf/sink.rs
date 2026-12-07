@@ -42,7 +42,7 @@ impl VcfSink {
         Self::open_with_level(path, kind, None, headers)
     }
 
-    /// Like [`open`] with an explicit compression level overriding the one
+    /// Like [`Self::open`] with an explicit compression level overriding the one
     /// embedded in `kind` (`-l`).
     pub fn open_with_level(
         path: Option<&Path>,

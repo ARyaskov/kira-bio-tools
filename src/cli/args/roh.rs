@@ -6,7 +6,7 @@ use std::path::PathBuf;
 pub struct RohArgs {
     pub input: Option<PathBuf>,
 
-    /// If AF is not known, use this allele frequency [skip]
+    /// Use this allele frequency when AF is unknown (default skips the site)
     #[arg(long = "AF-dflt")]
     pub af_dflt: Option<f64>,
 
@@ -62,7 +62,7 @@ pub struct RohArgs {
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
 
-    /// Output s:per-site, r:regions, z:compressed [sr]
+    /// Output flags are s (per site), r (regions), and z (compressed). The default is sr
     #[arg(short = 'O', long = "output-type")]
     pub output_type: Option<String>,
 

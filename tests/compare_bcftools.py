@@ -1,5 +1,6 @@
 import argparse
 import difflib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,13 @@ def main():
         (work / "results.json").write_text(json.dumps(receipts, indent=2), encoding="utf-8")
         if number % 10 == 0 or row["status"] != "PASS" or number == len(fixtures):
             print(f"{number}/{len(fixtures)} {relative}: {row['status']}", flush=True)
+        if row["status"] != "PASS":
+            diagnostics = [target / "oracle.diff", *sorted(target.glob("*.stderr.log"))]
+            for diagnostic in diagnostics:
+                if diagnostic.is_file():
+                    with diagnostic.open(encoding="utf-8", errors="replace") as stream:
+                        for line in islice(stream, 20):
+                            print(f"{diagnostic.name}: {line.rstrip()[:300]}", flush=True)
     summary = {status: sum(row["status"] == status for row in receipts) for status in sorted({row["status"] for row in receipts})}
     print(json.dumps({"work_dir": str(work), "summary": summary}), flush=True)
     return 0 if all(row["status"] == "PASS" for row in receipts) else 1

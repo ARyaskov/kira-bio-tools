@@ -44,7 +44,7 @@ impl StreamingBam {
         Self::open_with_resolver(p, Arc::new(move |_| Some(sample_idx)), workers, hook)
     }
 
-    /// [`open_with`] with the sample of each read chosen from its read group.
+    /// [`Self::open_with`] with the sample of each read chosen from its read group.
     pub fn open_with_resolver<P: AsRef<Path>>(
         p: P,
         resolver: Arc<dyn Fn(Option<&[u8]>) -> Option<usize> + Send + Sync>,

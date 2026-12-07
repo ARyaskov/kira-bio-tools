@@ -1276,13 +1276,14 @@ impl Caller {
                     continue;
                 }
                 sp.vcf.alt = rec.alleles[ial].as_bytes().to_vec();
+                sp.vcf.ial = ial as i32;
                 sp.csq = 0;
                 let sret = splice_csq(&mut ctx, &mut sp, &[], rec, beg, end)?;
                 if sret != SPLICE_INSIDE && sret != SPLICE_OVERLAP {
                     continue;
                 }
                 let ty = if coding { CSQ_INTRON } else { CSQ_NON_CODING };
-                let mut csq = Csq::new(rec.pos, Vcsq::new(ctx.gff, tr_i, ty, 0));
+                let mut csq = Csq::new(rec.pos, Vcsq::new(ctx.gff, tr_i, ty, ial as u32));
                 ctx.csq_stage(&mut csq, rec)?;
                 ret = true;
             }

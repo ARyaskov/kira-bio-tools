@@ -112,7 +112,7 @@ impl IndexedVcfReader {
         self.names.iter().position(|n| n == chrom)
     }
 
-    /// BCF sources only: like [`query`] but the callback receives the
+    /// BCF sources only: like [`Self::query`] but the callback receives the
     /// encoded `(shared, indiv)` blocks of each overlapping record.
     pub fn query_raw<F>(&mut self, chrom: &str, beg1: u32, end1: u32, f: F) -> Result<()>
     where
@@ -121,7 +121,7 @@ impl IndexedVcfReader {
         self.query_raw_multi(chrom, &[(beg1, end1)], f)
     }
 
-    /// [`query_multi`] over encoded BCF records.
+    /// [`Self::query_multi`] over encoded BCF records.
     pub fn query_raw_multi<F>(&mut self, chrom: &str, ranges: &[(u32, u32)], mut f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,

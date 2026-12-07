@@ -259,7 +259,7 @@ impl RegionSet {
         self.line_passes_mode(line, 1)
     }
 
-    /// [`record_passes`] on a raw VCF line.
+    /// [`Self::record_passes`] on a raw VCF line.
     pub fn line_passes_mode(&self, line: &str, mode: OverlapMode) -> bool {
         let bytes = line.as_bytes();
         let Some(t1) = memchr(b'\t', bytes) else {
@@ -312,7 +312,7 @@ impl RegionSet {
         Ok(())
     }
 
-    /// [`record_passes`] from a record's coordinates alone: `rlen` is the
+    /// [`Self::record_passes`] from a record's coordinates alone: `rlen` is the
     /// REF span (mode 1); mode 2 needs the alleles and is not supported here.
     pub fn span_passes(&self, chrom: &str, pos: u32, rlen: u32, mode: OverlapMode) -> bool {
         if mode == 0 {
@@ -321,7 +321,7 @@ impl RegionSet {
         self.overlaps_range(chrom, pos, pos + rlen.max(1) - 1)
     }
 
-    /// [`stream_with_index`] for BCF inputs, handing over encoded records
+    /// [`Self::stream_with_index`] for BCF inputs, handing over encoded records
     /// without decoding them. Modes 0 and 1 only.
     pub fn stream_raw_with_index<P: AsRef<Path>>(
         &self,

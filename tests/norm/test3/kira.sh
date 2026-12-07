@@ -1,1 +1,1 @@
-kira-bt norm -f ref.fa in.vcf -o out.kira.vcf
+kira-bt norm --no-version -f ref.fa in.vcf -o out.kira.vcf

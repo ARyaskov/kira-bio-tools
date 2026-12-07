@@ -887,8 +887,7 @@ impl RohCaller {
                 } else {
                     0
                 };
-                // bcftools reads row k, the posterior of the previous site.
-                let qual = phred_score(1.0 - self.hmm.fwd_bwd_prob()[k * 2 + state]);
+                let qual = phred_score(1.0 - self.hmm.fwd_bwd_prob()[(k + 1) * 2 + state]);
                 if self.opts.output_st {
                     lines.push_str(&format!(
                         "ST\t{}\t{}\t{}\t{}\t{:.1}\n",
@@ -1023,7 +1022,7 @@ impl RohCaller {
                 } else {
                     0
                 };
-                let pval = self.hmm.fwd_bwd_prob()[j * 2 + state];
+                let pval = self.hmm.fwd_bwd_prob()[(j + 1) * 2 + state];
                 writeln!(
                     self.out,
                     "ROH\t{}\t{}\t{}\t{}\t{:.1}",

@@ -464,7 +464,7 @@ impl LiveRead {
         Some(self.seq()[s..e].to_vec())
     }
 
-    /// [`query_window`] with the matching base qualities.
+    /// [`Self::query_window`] with the matching base qualities.
     pub fn query_window_qual(&self, w_lo: u32, w_hi: u32) -> Option<(Vec<u8>, Vec<u8>)> {
         let (s, e) = self.query_span(w_lo, w_hi)?;
         Some((self.seq()[s..e].to_vec(), self.qual()[s..e].to_vec()))

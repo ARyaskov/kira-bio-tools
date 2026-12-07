@@ -22,7 +22,7 @@ pub struct GtcheckArgs {
     #[arg(short = 'S', long = "samples-file", action = clap::ArgAction::Append)]
     pub samples_file: Vec<String>,
 
-    /// Phred-scaled genotyping error probability; 0 counts mismatches instead [40].
+    /// Phred-scaled genotyping error probability (default 40). Use 0 to count mismatches.
     #[arg(short = 'E', long = "error-probability")]
     pub error_probability: Option<u32>,
 
@@ -40,7 +40,7 @@ pub struct GtcheckArgs {
     #[arg(long = "sketch-bits", default_value_t = 256)]
     pub sketch_bits: usize,
 
-    /// `TAG1[,TAG2]`: tag used in the query file and in the -g file [PL,GT].
+    /// `TAG1[,TAG2]` specifies tags for the query file and the -g file (default PL,GT).
     #[arg(short = 'u', long = "use", default_value = "PL,GT")]
     pub use_tag: String,
 

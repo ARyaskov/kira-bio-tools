@@ -136,7 +136,7 @@ impl CallSite {
     }
 }
 
-/// Missing PL value in [`CallSite::pls`] and [`CallResult::pls`].
+/// Missing PL value in [`CallSite::pls`] and [`CallResult::Called::pls`].
 pub const PL_MISSING: i32 = i32::MIN;
 /// End of a PL vector shorter than the diploid genotype count.
 pub const PL_VECTOR_END: i32 = i32::MIN + 1;

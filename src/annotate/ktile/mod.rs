@@ -1,6 +1,6 @@
 //! `.ktile` — Kira columnar VCF sidecar format.
 //!
-//! See [`format`] for the on-disk binary layout, [`writer`] for the one-shot
+//! See [`format`](mod@format) for the on-disk binary layout, [`writer`] for the one-shot
 //! VCF → `.ktile` builder, and [`reader`] for the mmap-backed reader.
 
 pub mod format;

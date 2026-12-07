@@ -8,7 +8,7 @@
 124	TA	T	@121	1|0:1	1|0:1
 128	T	C	splice_region|XYZ|ENST00000000001|protein_coding,missense|XYZ|ENST00000000001|protein_coding|+|7V>6A|128T>C+129A>C	1|0:5	0/0:0
 129	A	C	splice_region|XYZ|ENST00000000001|protein_coding,@128	1|0:5	0/0:0
-140	TA	AACG	splice_region|XYZ|ENST00000000001|protein_coding,inframe_insertion|XYZ|ENST00000000001|protein_coding|+|8LR>7QRR|140TA>AACG+142C>CC	1|0:5	0|0:0
+140	TA	AACG	splice_region&feature_elongation|XYZ|ENST00000000001|protein_coding,feature_elongation|XYZ|ENST00000000001|protein_coding|+|8LR>7QRR|140TA>AACG+142C>CC	1|0:5	0|0:0
 142	C	CC	splice_region|XYZ|ENST00000000001|protein_coding,@140	1|0:5	0|0:0
 145	AC	TA	stop_gained|XYZ|ENST00000000001|protein_coding|+|10T>10*|145AC>TA	1|0:1	0|0:0
 160	TA	T	splice_region|XYZ|ENST00000000001|protein_coding,*frameshift|XYZ|ENST00000000001|protein_coding|+|12YVRT>12SYV|160TA>T	1|0:5	0|0:0
@@ -25,9 +25,9 @@
 169	A	G	@170	1|0:1	0|0:0
 170	C	T	missense|ABC|ENST00000000002|protein_coding|-|1V>1T|169A>G+170C>T	1|0:1	0|0:0
 199	G	T	5_prime_utr|ABC|ENST00000000002|protein_coding	1|0:1	0|0:0
-20	T	A	non_coding|mir-007||lincRNA	1|0:0	0|0:0
+20	T	A	non_coding|mir-007||lincRNA	1|0:1	0|0:0
 109	ACGTACGT	A	splice_acceptor|QWRTY|ENST00000000003|protein_coding	1|0:1	0|0:0
-113	A	T	splice_region|QWRTY|ENST00000000003|protein_coding	1|0:0	0|0:0
-120	T	A	intron|QWRTY||protein_coding	1|0:0	0|0:0
-152	T	A	splice_region|QWRTY|ENST00000000003|protein_coding	1|0:0	0|0:0
+113	A	T	splice_region|QWRTY|ENST00000000003|protein_coding	1|0:1	0|0:0
+120	T	A	intron|QWRTY||protein_coding	1|0:1	0|0:0
+152	T	A	splice_region|QWRTY|ENST00000000003|protein_coding	1|0:1	0|0:0
 159	G	A	splice_donor|QWRTY|ENST00000000003|protein_coding	1|0:1	0|0:0

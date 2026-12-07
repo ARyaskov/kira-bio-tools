@@ -348,7 +348,7 @@ impl BamReader {
         Self::open_with_reference_resolved(p, reference, None)
     }
 
-    /// [`open_with_reference`] with the sample of each read chosen by
+    /// [`Self::open_with_reference`] with the sample of each read chosen by
     /// `resolver` (sample 0 for every read without one).
     pub fn open_with_reference_resolved<P: AsRef<Path>>(
         p: P,
@@ -409,7 +409,7 @@ impl BamReader {
         Self::open_with_regions_resolved(p, regions, reference, None)
     }
 
-    /// [`open_with_regions_and_reference`] with a sample resolver.
+    /// [`Self::open_with_regions_and_reference`] with a sample resolver.
     pub fn open_with_regions_resolved<P: AsRef<Path>>(
         p: P,
         regions: &[(String, u32, u32)],

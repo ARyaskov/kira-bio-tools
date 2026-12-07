@@ -235,7 +235,8 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     fs::create_dir_all(legacy.join("results")).unwrap();
     fs::copy(jobs_dir.join("header.sam"), legacy.join("header.sam")).unwrap();
     let mut contigs = Vec::new();
-    for (ref_id, pair) in tasks.chunks_exact(2).enumerate() {
+    let (pairs, _) = tasks.as_chunks::<2>();
+    for (ref_id, pair) in pairs.iter().enumerate() {
         let mut windows = std::collections::BTreeMap::new();
         for job in pair {
             for window in job["windows"].as_array().unwrap() {

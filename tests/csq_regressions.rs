@@ -50,7 +50,7 @@ fn complex_alleles_have_one_feature_consequence_and_correct_sample_bits() {
         complex[7].contains("feature_elongation|XYZ|ENST00000000001|protein_coding|+|8LR>7QRR")
     );
     assert_eq!(complex[9], "1|0:5");
-    for pos in ["113", "152"] {
+    for pos in ["20", "113", "120", "152"] {
         let row = rows
             .iter()
             .find(|row| row[0] == "3" && row[1] == pos)
