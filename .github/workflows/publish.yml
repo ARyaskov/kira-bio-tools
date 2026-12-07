@@ -1,0 +1,54 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags: ['v*.*.*']
+  release:
+    types: [published]
+
+concurrency:
+  group: crates-io-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Check tag and registry
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -er '.packages[] | select(.name == "kira-bio-tools") | .version')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match Cargo version $version"
+            exit 1
+          fi
+          published=$(curl --fail --silent --show-error --retry 3 --max-time 30 \
+            https://index.crates.io/ki/ra/kira-bio-tools |
+            jq -s --arg version "$version" 'any(.[]; .vers == $version)')
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          if [[ "$published" == true ]]; then
+            echo "kira-bio-tools $version is already on crates.io."
+          fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.version.outputs.published == 'false'
+        id: auth
+      - name: Publish crate
+        if: steps.version.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
