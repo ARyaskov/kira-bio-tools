@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 
 use super::*;
-use crate::cli::commands::solid_records::append_batch_with_markdup;
+use crate::cli::commands::solid_records::append_batch_with_tags;
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::IndexConfig;
 use kira_ls_aligner::io::read_reference;
@@ -69,7 +69,7 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     };
     let mut expected = Vec::<RecordBuf>::new();
     aligner.align_streaming(build_index()?, &paths, |scored| {
-        append_batch_with_markdup(scored, 1, true, &mut expected)
+        append_batch_with_tags(scored, 1, true, None, false, &mut expected)
     })?;
     assert_eq!(expected.len(), 2 * (MIN_SAMPLES + TAIL));
     let mut observed = Vec::new();
@@ -77,7 +77,7 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     let mut calibration = BatchAligner::new(&aligner, build_index()?, None)?;
     for batch_index in 0..2 {
         let scored = calibration.align_reads(stream.next_batch()?.unwrap())?;
-        append_batch_with_markdup(scored, 1, true, &mut observed)?;
+        append_batch_with_tags(scored, 1, true, None, false, &mut observed)?;
         if batch_index == 0 {
             assert_eq!(calibration.locked_model()?, None);
         }
@@ -92,13 +92,22 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     let tail = stream.next_batch()?.unwrap();
     let mut uncalibrated = BatchAligner::new(&aligner, build_index()?, None)?;
     let mut wrong_tail = Vec::new();
-    append_batch_with_markdup(
+    append_batch_with_tags(
         uncalibrated.align_reads(tail.clone())?,
         1,
         true,
+        None,
+        false,
         &mut wrong_tail,
     )?;
-    append_batch_with_markdup(worker.align_reads(tail)?, 1, true, &mut observed)?;
+    append_batch_with_tags(
+        worker.align_reads(tail)?,
+        1,
+        true,
+        None,
+        false,
+        &mut observed,
+    )?;
     assert!(stream.next_batch()?.is_none());
     let expected_tail = &expected[2 * MIN_SAMPLES..];
     assert!(

@@ -5,12 +5,6 @@
 //! field for field; the two paths are cross-checked in
 //! `tests/solid_record_bridge.rs`.
 //!
-//! Only what the fused consumers read is materialised: name, flags, coordinates,
-//! CIGAR and mate fields for sorting and markdup; sequence, qualities and MAPQ
-//! for mpileup; `NM` for the NM-aware quality weighting. `MD`, `AS`, `XS` and
-//! `RG` are emitted by the text path but read by nothing here, and `MD` is a
-//! per-record `String` — skipping them is most of this module's memory win.
-//!
 //! Indel left-normalization is not repeated here: kira-ls-aligner applies it
 //! inside the pipeline, before pairing, so the scored batches already carry
 //! canonical CIGARs.
@@ -23,16 +17,16 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
 
-use noodles_sam::alignment::RecordBuf;
 use noodles_sam::alignment::record::cigar::Op;
 use noodles_sam::alignment::record::cigar::op::Kind;
 use noodles_sam::alignment::record::data::field::Tag;
 use noodles_sam::alignment::record::{Flags, MappingQuality};
 use noodles_sam::alignment::record_buf::data::field::Value;
 use noodles_sam::alignment::record_buf::{Cigar, Data, QualityScores, Sequence};
+use noodles_sam::{Header, alignment::RecordBuf};
 
 use kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch;
-use kira_ls_aligner::types::{Alignment, CigarKind, MateInfo, PairRole, ReadRecord};
+use kira_ls_aligner::types::{Alignment, CigarKind, MateInfo, PairRole, ReadRecord, Strand};
 
 /// Phred+33 ASCII → raw Phred score, the encoding `RecordBuf` holds.
 #[inline]
@@ -40,85 +34,10 @@ fn phred_from_ascii(c: u8) -> u8 {
     c.saturating_sub(33)
 }
 
-/// Complement of an IUPAC base, mirroring the aligner's emitter.
-#[inline]
-fn complement(b: u8) -> u8 {
-    match b {
-        b'A' => b'T',
-        b'a' => b't',
-        b'C' => b'G',
-        b'c' => b'g',
-        b'G' => b'C',
-        b'g' => b'c',
-        b'T' | b'U' => b'A',
-        b't' | b'u' => b'a',
-        b'R' => b'Y',
-        b'Y' => b'R',
-        b'S' | b'W' => b,
-        b'K' => b'M',
-        b'M' => b'K',
-        b'B' => b'V',
-        b'D' => b'H',
-        b'H' => b'D',
-        b'V' => b'B',
-        _ => b'N',
-    }
-}
-
-/// SAM FLAG for a mapped alignment. Mirrors `kira_ls_aligner::io::sam_flag`.
-fn mapped_flags(aln: &Alignment) -> u16 {
-    let mut flag = 0u16;
-    if aln.mate.is_paired {
-        flag |= 0x1;
-        if aln.mate.is_proper_pair {
-            flag |= 0x2;
-        }
-        if aln.mate.mate_is_unmapped {
-            flag |= 0x8;
-        }
-        if aln.mate.mate_is_rev {
-            flag |= 0x20;
-        }
-        if aln.mate.is_first_in_pair {
-            flag |= 0x40;
-        }
-        if aln.mate.is_second_in_pair {
-            flag |= 0x80;
-        }
-    }
-    if aln.is_rev {
-        flag |= 0x10;
-    }
-    if aln.is_secondary {
-        flag |= 0x100;
-    }
-    if aln.is_supplementary {
-        flag |= 0x800;
-    }
-    flag
-}
-
-/// SAM FLAG for an unmapped read. Mirrors `SamFormatter::append_unmapped_with_mate`.
-fn unmapped_flags(mate: Option<&MateInfo>) -> u16 {
-    let mut flag: u16 = 0x4;
-    if let Some(m) = mate {
-        if m.is_paired {
-            flag |= 0x1;
-        }
-        if m.mate_is_unmapped {
-            flag |= 0x8;
-        } else if m.mate_is_rev {
-            flag |= 0x20;
-        }
-        if m.is_first_in_pair {
-            flag |= 0x40;
-        }
-        if m.is_second_in_pair {
-            flag |= 0x80;
-        }
-    }
-    flag
-}
+use kira_ls_aligner::io::{
+    append_reverse_complement, cigar_query_consumed, mapped_mate_fields, sam_flag_with,
+    terminal_softclips, unmapped_fields,
+};
 
 fn cigar_kind(k: CigarKind) -> Kind {
     match k {
@@ -130,36 +49,10 @@ fn cigar_kind(k: CigarKind) -> Kind {
     }
 }
 
-/// Lengths of the leading and trailing soft clips, mirroring the emitter's
-/// `terminal_softclips`.
-fn terminal_softclips(ops: &[kira_ls_aligner::types::CigarOp]) -> (u32, u32) {
-    let lead = match ops.first() {
-        Some(op) if op.op == CigarKind::SoftClip => op.len,
-        _ => 0,
-    };
-    let trail = match ops.last() {
-        Some(op) if op.op == CigarKind::SoftClip && ops.len() > 1 => op.len,
-        _ => 0,
-    };
-    (lead, trail)
-}
-
-/// Query bases consumed by a CIGAR — the emitter's `cigar_query_consumed`.
-fn cigar_query_consumed(ops: &[kira_ls_aligner::types::CigarOp]) -> u32 {
-    ops.iter()
-        .filter(|op| {
-            matches!(
-                op.op,
-                CigarKind::Match | CigarKind::Ins | CigarKind::SoftClip
-            )
-        })
-        .fold(0u32, |n, op| n.saturating_add(op.len))
-}
-
 fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
     let seq_len = read.seq.len() as u32;
     ensure!(
-        cigar_query_consumed(&aln.cigar) == seq_len,
+        cigar_query_consumed(&aln.cigar) == u64::from(seq_len),
         "CIGAR query length differs from SEQ length"
     );
     ensure!(
@@ -170,6 +63,22 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
     ensure!(
         aln.ref_start < i32::MAX as u32 && aln.ref_start < aln.ref_end,
         "invalid mapped position or reference span"
+    );
+
+    let span: u64 = aln
+        .cigar
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.op,
+                CigarKind::Match | CigarKind::Del | CigarKind::Skipped
+            )
+        })
+        .map(|op| u64::from(op.len))
+        .sum();
+    ensure!(
+        span == u64::from(aln.ref_end - aln.ref_start),
+        "CIGAR reference span differs from alignment"
     );
 
     // bwa-mem hard-clips supplementary segments unless `-Y`, which the fused
@@ -189,11 +98,12 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
     // range indexes that oriented sequence, so it is applied after flipping.
     let bases = read.sequence_for_output();
     let seq: Vec<u8> = if aln.is_rev {
-        bases[bases.len() - keep_end..bases.len() - keep_start]
-            .iter()
-            .rev()
-            .map(|&b| complement(b))
-            .collect()
+        let mut oriented = Vec::with_capacity(keep_end - keep_start);
+        append_reverse_complement(
+            &mut oriented,
+            &bases[bases.len() - keep_end..bases.len() - keep_start],
+        );
+        oriented
     } else {
         bases[keep_start..keep_end].to_vec()
     };
@@ -231,7 +141,7 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
 
     let mut builder = RecordBuf::builder()
         .set_name(read.id.as_bytes())
-        .set_flags(Flags::from(mapped_flags(aln)))
+        .set_flags(Flags::from(sam_flag_with(aln, false)))
         .set_reference_sequence_id(aln.ref_id as usize)
         .set_cigar(cigar)
         .set_sequence(Sequence::from(seq))
@@ -244,18 +154,16 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
     if let Some(mq) = MappingQuality::new(aln.mapq) {
         builder = builder.set_mapping_quality(mq);
     }
-    if aln.mate.is_paired
-        && let Some(mate_ref) = aln.mate.mate_ref_id
-        && !aln.mate.mate_is_unmapped
-    {
-        builder = builder.set_mate_reference_sequence_id(mate_ref as usize);
-        if let Some(mpos) = noodles_core::Position::new(aln.mate.mate_pos as usize + 1) {
-            builder = builder.set_mate_alignment_start(mpos);
-        }
-        builder = builder.set_template_length(aln.mate.tlen);
+    let (mate, tlen) = mapped_mate_fields(aln);
+    if let Some((mate_ref, pos)) = mate {
+        builder = builder
+            .set_mate_reference_sequence_id(mate_ref as usize)
+            .set_mate_alignment_start(
+                noodles_core::Position::new(pos as usize + 1).context("invalid mate position")?,
+            )
+            .set_template_length(tlen);
     }
 
-    // NM only — see the module docs.
     let mut data = Data::default();
     data.insert(Tag::EDIT_DISTANCE, Value::from(aln.nm as i32));
     builder = builder.set_data(data);
@@ -265,9 +173,10 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
 
 /// Convert one unmapped read.
 fn unmapped_record(read: &ReadRecord, mate: Option<&MateInfo>) -> RecordBuf {
+    let (flags, placement) = unmapped_fields(mate);
     let mut builder = RecordBuf::builder()
         .set_name(read.id.as_bytes())
-        .set_flags(Flags::from(unmapped_flags(mate)))
+        .set_flags(Flags::from(flags))
         .set_sequence(Sequence::from(read.sequence_for_output().to_vec()))
         .set_quality_scores(QualityScores::from(
             read.qual
@@ -275,14 +184,11 @@ fn unmapped_record(read: &ReadRecord, mate: Option<&MateInfo>) -> RecordBuf {
                 .map(|q| q.iter().map(|&c| phred_from_ascii(c)).collect::<Vec<u8>>())
                 .unwrap_or_default(),
         ));
-    if let Some(m) = mate
-        && let Some(mate_ref) = m.mate_ref_id
-        && !m.mate_is_unmapped
-    {
+    if let Some((mate_ref, pos)) = placement {
         builder = builder
             .set_reference_sequence_id(mate_ref as usize)
             .set_mate_reference_sequence_id(mate_ref as usize);
-        if let Some(mpos) = noodles_core::Position::new(m.mate_pos as usize + 1) {
+        if let Some(mpos) = noodles_core::Position::new(pos as usize + 1) {
             builder = builder
                 .set_alignment_start(mpos)
                 .set_mate_alignment_start(mpos);
@@ -301,17 +207,23 @@ pub fn append_batch(
     max_alignments: usize,
     out: &mut Vec<RecordBuf>,
 ) -> Result<()> {
-    append_batch_with_markdup(batch, max_alignments, false, out)
+    append_batch_with_tags(batch, max_alignments, false, None, false, out)
 }
 
-pub(super) fn append_batch_with_markdup(
+pub fn append_batch_with_tags(
     batch: ScoredBatch,
     max_alignments: usize,
     markdup: bool,
+    header: Option<&Header>,
+    export_tags: bool,
     out: &mut Vec<RecordBuf>,
 ) -> Result<()> {
+    ensure!(
+        !export_tags || header.is_some(),
+        "export tags require a SAM header"
+    );
     let start = out.len();
-    let result = append_records(batch, max_alignments, markdup, out);
+    let result = append_records(batch, max_alignments, markdup, header, export_tags, out);
     if result.is_err() {
         out.truncate(start);
     }
@@ -345,6 +257,8 @@ fn append_records(
     batch: ScoredBatch,
     max_alignments: usize,
     markdup: bool,
+    header: Option<&Header>,
+    export_tags: bool,
     out: &mut Vec<RecordBuf>,
 ) -> Result<()> {
     let ScoredBatch {
@@ -366,6 +280,7 @@ fn append_records(
         xa_has_alt.len(),
     );
 
+    let read_group = header.and_then(|h| h.read_groups().keys().next());
     for (i, ((read, alns), mate)) in reads
         .iter()
         .zip(alignments.iter())
@@ -384,7 +299,20 @@ fn append_records(
         if alns.is_empty() {
             validate_mate(read.pair_role, mate.as_ref())
                 .with_context(|| format!("unmapped read {}", read.id))?;
-            out.push(unmapped_record(read, mate.as_ref()));
+            let mut rec = unmapped_record(read, mate.as_ref());
+            if let Some(id) = read_group {
+                rec.data_mut()
+                    .insert(Tag::READ_GROUP, Value::String(id.clone()));
+            }
+            if export_tags
+                && mate
+                    .as_ref()
+                    .is_some_and(|m| m.is_paired && !m.mate_is_unmapped)
+            {
+                let (mate_read, mate_aln) = mapped_mate(&reads, &alignments, i)?;
+                add_mate_tags(&mut rec, mate_read, mate_aln, true);
+            }
+            out.push(rec);
             continue;
         }
         ensure!(
@@ -397,7 +325,7 @@ fn append_records(
             read.id
         );
         let mut reported = 0usize;
-        for aln in alns {
+        for (aln_index, aln) in alns.iter().enumerate() {
             if !aln.is_supplementary {
                 if max_alignments > 0 && reported >= max_alignments {
                     continue;
@@ -407,18 +335,20 @@ fn append_records(
             let context = || format!("mapped read {}", read.id);
             validate_mate(read.pair_role, Some(&aln.mate)).with_context(context)?;
             let mut rec = mapped_record(read, aln).with_context(context)?;
-            if markdup
-                && aln.mate.is_paired
+            if let Some(id) = read_group {
+                rec.data_mut()
+                    .insert(Tag::READ_GROUP, Value::String(id.clone()));
+            }
+            if export_tags && let Some(header) = header {
+                add_export_tags(&mut rec, header, alns, aln_index).with_context(context)?;
+            }
+            if aln.mate.is_paired
                 && !aln.mate.mate_is_unmapped
                 && !aln.is_secondary
-                && !aln.is_supplementary
+                && (export_tags || (markdup && !aln.is_supplementary))
             {
-                let mate_aln = alignments
-                    .get(i ^ 1)
-                    .and_then(|alns| alns.first())
-                    .filter(|a| !a.is_secondary && !a.is_supplementary)
-                    .with_context(|| format!("read {} is missing its mapped mate", read.id))?;
-                add_duplicate_mate_tags(&mut rec, &reads[i ^ 1], mate_aln);
+                let (mate_read, mate_aln) = mapped_mate(&reads, &alignments, i)?;
+                add_mate_tags(&mut rec, mate_read, mate_aln, export_tags);
             }
             out.push(rec);
         }
@@ -426,9 +356,22 @@ fn append_records(
     Ok(())
 }
 
-fn add_duplicate_mate_tags(rec: &mut RecordBuf, mate_read: &ReadRecord, mate_aln: &Alignment) {
-    let mut cigar = String::new();
-    for op in &mate_aln.cigar {
+fn mapped_mate<'a>(
+    reads: &'a [ReadRecord],
+    alignments: &'a [Vec<Alignment>],
+    index: usize,
+) -> Result<(&'a ReadRecord, &'a Alignment)> {
+    let mate_index = index ^ 1;
+    let mate = alignments
+        .get(mate_index)
+        .and_then(|alns| alns.first())
+        .filter(|a| !a.is_secondary && !a.is_supplementary)
+        .with_context(|| format!("read {} is missing its mapped mate", reads[index].id))?;
+    Ok((&reads[mate_index], mate))
+}
+
+fn write_cigar(cigar: &mut String, aln: &Alignment) {
+    for op in &aln.cigar {
         let kind = match op.op {
             CigarKind::Match => 'M',
             CigarKind::Ins => 'I',
@@ -437,6 +380,60 @@ fn add_duplicate_mate_tags(rec: &mut RecordBuf, mate_read: &ReadRecord, mate_aln
             CigarKind::Skipped => 'N',
         };
         write!(cigar, "{}{kind}", op.len).expect("writing to a String");
+    }
+}
+
+fn add_export_tags(
+    rec: &mut RecordBuf,
+    header: &Header,
+    alignments: &[Alignment],
+    current: usize,
+) -> Result<()> {
+    let aln = &alignments[current];
+    let data = rec.data_mut();
+    data.insert(
+        Tag::MISMATCHED_POSITIONS,
+        Value::String(aln.md.as_str().into()),
+    );
+    data.insert(Tag::ALIGNMENT_SCORE, Value::from(aln.as_score));
+    let xs = match aln.xs_strand {
+        Some(Strand::Forward) => Some(Value::Character(b'+')),
+        Some(Strand::Reverse) => Some(Value::Character(b'-')),
+        None => aln.xs_score.map(Value::from),
+    };
+    if let Some(xs) = xs {
+        data.insert(Tag::new(b'X', b'S'), xs);
+    }
+    if aln.is_secondary || !alignments.iter().any(|a| a.is_supplementary) {
+        return Ok(());
+    }
+
+    let mut tag = String::new();
+    for (i, a) in alignments.iter().enumerate() {
+        if current == i || (i != 0 && !a.is_supplementary) {
+            continue;
+        }
+        let (name, _) = header
+            .reference_sequences()
+            .get_index(a.ref_id as usize)
+            .context("invalid split alignment reference ID")?;
+        let strand = if a.is_rev { '-' } else { '+' };
+        write!(tag, "{name},{},{strand},", a.ref_start as u64 + 1).expect("writing to a String");
+        write_cigar(&mut tag, a);
+        write!(tag, ",{},{};", a.mapq, a.nm).expect("writing to a String");
+    }
+    if !tag.is_empty() {
+        data.insert(Tag::OTHER_ALIGNMENTS, Value::String(tag.into()));
+    }
+    Ok(())
+}
+
+fn add_mate_tags(rec: &mut RecordBuf, mate_read: &ReadRecord, mate_aln: &Alignment, export: bool) {
+    let mut cigar = String::new();
+    write_cigar(&mut cigar, mate_aln);
+    if export {
+        rec.data_mut()
+            .insert(Tag::MATE_MAPPING_QUALITY, Value::from(mate_aln.mapq));
     }
     let score: u32 = mate_read.qual.as_deref().map_or(0, |qual| {
         qual.iter()

@@ -13,7 +13,7 @@ use std::io::Write;
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam::{self as sam};
 
-use kira_bio_tools::cli::commands::solid_records::append_batch;
+use kira_bio_tools::cli::commands::solid_records::{append_batch, append_batch_with_tags};
 use kira_ls_aligner::aligner_core::Aligner;
 use kira_ls_aligner::cli::commands::mem::{FusedAlignerParams, build_short_pe_aligner};
 use kira_ls_aligner::index::{Index, IndexConfig};
@@ -142,7 +142,7 @@ fn build_aligner(ref_path: &std::path::Path) -> Aligner {
         num_p_threads: None,
         num_e_threads: None,
         batch_bases: 100_000, // small, so several batches are exercised
-        read_group: None,
+        read_group: Some("@RG\tID:group1\tSM:sample1".to_owned()),
         paired: true,
         interleaved: false,
         insert_size: None,
@@ -193,7 +193,7 @@ fn streaming_records_match_the_sam_text_path() {
     let mut via_records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
-            append_batch(batch, 1, &mut via_records)
+            append_batch_with_tags(batch, 1, false, Some(&header), true, &mut via_records)
         })
         .unwrap();
 
@@ -221,7 +221,29 @@ fn streaming_records_match_the_sam_text_path() {
         }));
     }
 
+    use noodles_sam::alignment::record::data::field::Tag;
     for (i, (t, r)) in via_text.iter().zip(via_records.iter()).enumerate() {
+        for tag in [
+            Tag::READ_GROUP,
+            Tag::MISMATCHED_POSITIONS,
+            Tag::MATE_CIGAR,
+            Tag::OTHER_ALIGNMENTS,
+        ] {
+            assert_eq!(
+                t.data().get(&tag),
+                r.data().get(&tag),
+                "record {i}: {tag:?}"
+            );
+        }
+        for tag in [
+            Tag::EDIT_DISTANCE,
+            Tag::ALIGNMENT_SCORE,
+            Tag::MATE_MAPPING_QUALITY,
+            Tag::new(b'm', b's'),
+        ] {
+            let integer = |r: &RecordBuf| r.data().get(&tag).and_then(|value| value.as_int());
+            assert_eq!(integer(t), integer(r), "record {i}: {tag:?}");
+        }
         assert_eq!(t.name(), r.name(), "record {i}: name");
         assert_eq!(
             t.flags(),

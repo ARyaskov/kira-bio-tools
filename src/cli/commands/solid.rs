@@ -69,14 +69,17 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     // ── 2. Align → records, batch by batch, no SAM text ─────────────────────
     let t = std::time::Instant::now();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
+    let dump_bam = std::env::var("KIRA_SOLID_DUMP_BAM").ok();
     let measure_lengths = nm_weight_enabled(&args);
     let mut records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
-            super::solid_records::append_batch_with_markdup(
+            super::solid_records::append_batch_with_tags(
                 batch,
                 MAX_ALIGNMENTS,
                 args.bam_markdup,
+                Some(&header),
+                dump_bam.is_some(),
                 &mut records,
             )
         })
@@ -103,12 +106,20 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     );
 
     // KIRA_SOLID_DUMP_BAM=path — dump the post-markdup BAM for offline caller iteration.
-    if let Ok(dump) = std::env::var("KIRA_SOLID_DUMP_BAM") {
+    if let Some(dump) = dump_bam {
         use noodles_bam as bam;
         use noodles_sam::alignment::io::Write as _;
+        let mut sorted_header = header.clone();
+        if let Some(hd) = sorted_header.header_mut() {
+            hd.other_fields_mut().insert(
+                sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate".into(),
+            );
+        }
         let f = File::create(&dump).context("create dump BAM")?;
         let mut w = bam::io::Writer::new(f);
-        w.write_header(&header).context("write dump BAM header")?;
+        w.write_header(&sorted_header)
+            .context("write dump BAM header")?;
         for rb in &sorted {
             w.write_alignment_record(&header, rb as &dyn sam::alignment::Record)
                 .context("write dump BAM record")?;
@@ -193,6 +204,7 @@ pub(super) fn make_aligner(
         n_read_files: n_files,
     };
     let (mut aligner, index) = build_short_pe_aligner(&params)?;
+    aligner = aligner.with_downstream_program("kira-bt", env!("CARGO_PKG_VERSION"))?;
     if let Some(profile) = &args.aligner_mapq_calibration {
         aligner = aligner
             .with_mapq_calibration(profile.as_bytes())
@@ -429,10 +441,12 @@ fn run_windowed(
             .align_streaming(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
-                super::solid_records::append_batch_with_markdup(
+                super::solid_records::append_batch_with_tags(
                     batch,
                     MAX_ALIGNMENTS,
                     args.bam_markdup,
+                    Some(hdr),
+                    false,
                     batch_buf,
                 )?;
                 if measure_lengths {

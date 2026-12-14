@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::super::solid;
 use super::super::solid_alignment::{BatchAligner, InsertModel, tuning_fingerprint};
 use super::super::solid_fastq::PairedFastqSharder;
-use super::super::solid_records::append_batch_with_markdup;
+use super::super::solid_records::append_batch_with_tags;
 use super::super::solid_window_archive::{self, WindowArchiveWriter};
 use super::{
     HEADER_NAME, PLOIDY_NAME, PloidyInput, export_jobs, fingerprint, fingerprint_fai,
@@ -61,7 +61,7 @@ struct AlignmentJob {
 const ALGORITHM: &str = concat!(
     "kira-bt/",
     env!("CARGO_PKG_VERSION"),
-    "/kira-ls-aligner/0.8.3/1"
+    "/kira-ls-aligner/0.9.0/2"
 );
 const ALIGNMENT_REQUEST_LIMIT: u64 = u64::MAX.ilog10() as u64 + 3;
 
@@ -171,10 +171,12 @@ impl<'a> ShardBam<'a> {
         );
         self.pairs += (batch.reads.len() / 2) as u64;
         self.records.clear();
-        append_batch_with_markdup(
+        append_batch_with_tags(
             batch,
             solid::MAX_ALIGNMENTS,
             self.markdup,
+            Some(self.header),
+            false,
             &mut self.records,
         )?;
         for record in &self.records {
@@ -499,6 +501,7 @@ impl<'a> AlignmentWorker<'a> {
         )?;
         let mut pairs = 0;
         let mut records = Vec::new();
+        let header = &self.header;
         self.engine.align_files(&reads, |batch| {
             ensure!(
                 batch.reads.len().is_multiple_of(2),
@@ -506,7 +509,14 @@ impl<'a> AlignmentWorker<'a> {
             );
             pairs += (batch.reads.len() / 2) as u64;
             records.clear();
-            append_batch_with_markdup(batch, solid::MAX_ALIGNMENTS, self.markdup, &mut records)?;
+            append_batch_with_tags(
+                batch,
+                solid::MAX_ALIGNMENTS,
+                self.markdup,
+                Some(header),
+                false,
+                &mut records,
+            )?;
             for record in &mut records {
                 archive.append(record)?;
             }
