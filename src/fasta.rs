@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::fx::FxHashMap;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::bam::reader::FastaLike;
 
@@ -63,44 +63,62 @@ fn read_fai(path: &Path) -> Result<Vec<Contig>> {
     Ok(out)
 }
 
-/// A `.fai` written for another line-ending convention (a CRLF checkout of an
-/// LF file) points into the wrong bytes; check the newline geometry before
-/// trusting it.
 fn fai_matches_file(path: &Path, contigs: &[Contig]) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut b = [0u8; 2];
+    let mut expected_header = 0;
     for c in contigs {
-        if c.line_bases == 0 || c.length == 0 {
-            continue;
-        }
-        if c.offset == 0 || c.line_width < c.line_bases {
+        if c.length == 0
+            || c.line_bases == 0
+            || c.line_width < c.line_bases
+            || !header_matches_offset(&mut f, c, expected_header).unwrap_or(false)
+        {
             return false;
         }
-        let nl_before = f.seek(SeekFrom::Start(c.offset - 1)).is_ok()
-            && f.read_exact(&mut b[..1]).is_ok()
-            && b[0] == b'\n';
-        if !nl_before {
+        let separators = c.length.div_ceil(c.line_bases);
+        let Some(end) = separators
+            .checked_mul(c.line_width - c.line_bases)
+            .and_then(|n| n.checked_add(c.length))
+            .and_then(|n| n.checked_add(c.offset))
+        else {
             return false;
-        }
-        if c.length > c.line_bases {
-            if f.seek(SeekFrom::Start(c.offset + c.line_bases)).is_err()
-                || f.read_exact(&mut b).is_err()
-            {
-                return false;
-            }
-            let ok = match c.line_width - c.line_bases {
-                1 => b[0] == b'\n',
-                2 => b == *b"\r\n",
-                _ => false,
-            };
-            if !ok {
-                return false;
-            }
-        }
+        };
+        expected_header = end;
     }
-    true
+    if contigs.is_empty() || f.seek(SeekFrom::Start(expected_header)).is_err() {
+        return false;
+    }
+    let mut next = [0];
+    match f.read(&mut next) {
+        Ok(0) => true,
+        Ok(_) => next[0] != b'>',
+        Err(_) => false,
+    }
+}
+
+fn header_matches_offset(
+    file: &mut File,
+    contig: &Contig,
+    expected_header: u64,
+) -> std::io::Result<bool> {
+    let Some(size) = contig.offset.checked_sub(expected_header) else {
+        return Ok(false);
+    };
+    file.seek(SeekFrom::Start(expected_header))?;
+    let mut header = Vec::new();
+    BufReader::new(file)
+        .take(size)
+        .read_until(b'\n', &mut header)?;
+    if header.len() as u64 != size || header.last() != Some(&b'\n') {
+        return Ok(false);
+    }
+    let name = header.strip_prefix(b">").and_then(|header| {
+        header
+            .split(|b| b.is_ascii_whitespace())
+            .find(|field| !field.is_empty())
+    });
+    Ok(name == Some(contig.name.as_bytes()))
 }
 
 /// Scan a plain FASTA once: index every contig, keeping in memory only the
@@ -242,7 +260,7 @@ impl IndexedFasta {
                 return Ok(Self::from_contigs(path, contigs, None));
             }
             eprintln!(
-                "[fasta] {}: .fai does not match the file's line layout (line endings changed?); indexing in memory",
+                "[fasta] {}: .fai entries do not match FASTA; indexing in memory",
                 path.display()
             );
         }
@@ -371,21 +389,41 @@ impl IndexedFasta {
         if c.line_bases == 0 || c.length == 0 {
             return Ok(Box::default());
         }
-        let n_lines = c.length.div_ceil(c.line_bases);
-        let raw_len = c.length + (n_lines - 1) * (c.line_width - c.line_bases);
-        let mut f =
+        let mut file =
             File::open(&self.path).with_context(|| format!("open {}", self.path.display()))?;
-        f.seek(SeekFrom::Start(c.offset))?;
-        let mut raw = vec![0u8; raw_len as usize];
-        f.read_exact(&mut raw)
-            .with_context(|| format!("read contig {} at offset {}", c.name, c.offset))?;
-        let mut out = Vec::with_capacity(c.length as usize);
-        out.extend(
-            raw.iter()
-                .filter(|&&b| b != b'\n' && b != b'\r')
-                .map(|b| b.to_ascii_uppercase()),
+        let file_len = file.metadata()?.len();
+        let context = || format!("read contig {} at offset {}", c.name, c.offset);
+        ensure!(
+            c.length <= file_len.saturating_sub(c.offset),
+            "{}: indexed sequence length exceeds FASTA size",
+            context()
         );
-        out.truncate(c.length as usize);
+        file.seek(SeekFrom::Start(c.offset)).with_context(context)?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut out = Vec::with_capacity(usize::try_from(c.length)?);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).with_context(context)? == 0
+                || line.starts_with(b">")
+            {
+                break;
+            }
+            out.extend(
+                line.iter()
+                    .filter(|&&b| b != b'\n' && b != b'\r')
+                    .map(|b| b.to_ascii_uppercase()),
+            );
+            if out.len() as u64 > c.length {
+                break;
+            }
+        }
+        ensure!(
+            out.len() as u64 == c.length,
+            "{}: FASTA sequence length differs from indexed length {}",
+            context(),
+            c.length
+        );
         Ok(out.into_boxed_slice())
     }
 }

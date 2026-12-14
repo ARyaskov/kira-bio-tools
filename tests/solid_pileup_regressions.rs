@@ -60,6 +60,54 @@ fn fused_pileup_reports_reference_read_errors_and_missing_contigs() {
 }
 
 #[test]
+fn fused_pileup_with_reordered_fasta_uses_the_named_contig() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dir.path().join("ref.fa");
+    let fai = dir.path().join("ref.fa.fai");
+    let chr2_header = format!(">chr2 {}\r\n", "description".repeat(128));
+    let chr2 = format!("{chr2_header}TTTT\r\nTTTT\r\nTTTT\r\nTTTT\r\n");
+    let chr1_header = ">chr1 description\r\n";
+    let chr1 = format!("{chr1_header}ACGT\r\nAAAA\r\nCCCC\r\nGGGG\r\n");
+    std::fs::write(&reference, format!("{chr2}{chr1}")).unwrap();
+
+    let expected = pileup_with_reference(&reference).unwrap();
+    assert!(
+        std::str::from_utf8(&expected)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("chr1\t1\t.\tA\t"))
+    );
+
+    let chr1_offset = chr2.len() + chr1_header.len();
+    let chr2_offset = chr2_header.len();
+    std::fs::write(&fai, format!("chr2\t16\t{chr2_offset}\t4\t6\n")).unwrap();
+    assert_eq!(pileup_with_reference(&reference).unwrap(), expected);
+    std::fs::write(
+        &fai,
+        format!("chr2\t16\t{chr2_offset}\t4\t6\nchr1\t16\t{chr1_offset}\t4\t6\n"),
+    )
+    .unwrap();
+    assert_eq!(pileup_with_reference(&reference).unwrap(), expected);
+
+    std::fs::write(
+        &fai,
+        format!("chr1\t16\t{chr2_offset}\t4\t6\nchr2\t16\t{chr1_offset}\t4\t6\n"),
+    )
+    .unwrap();
+    assert_eq!(pileup_with_reference(&reference).unwrap(), expected);
+}
+
+#[test]
+fn fused_pileup_rejects_a_fai_that_truncates_a_contig() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = dir.path().join("ref.fa");
+    std::fs::write(&reference, b">chr1\nACGT\nAAAA\nCCCC\nGGGG\n").unwrap();
+    std::fs::write(dir.path().join("ref.fa.fai"), b"chr1\t4\t6\t4\t5\n").unwrap();
+    let error = pileup_with_reference(&reference).unwrap_err();
+    assert!(format!("{error:#}").contains("FASTA sequence length differs from indexed length 4"));
+}
+
+#[test]
 fn solid_nm_weighting_uses_one_length_estimate_across_windows() {
     use kira_bio_tools::cli::{args::SolidArgs, commands::solid::cmd_solid};
     use std::io::Write;
