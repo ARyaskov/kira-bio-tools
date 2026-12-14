@@ -44,6 +44,7 @@ pub(super) fn tuning_fingerprint() -> Result<String> {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InsertModel {
+    fitted: bool,
     min: u32,
     max: u32,
     mean: u32,
@@ -112,7 +113,7 @@ impl BatchAligner {
         pipeline.calibration = aligner.calibration();
         if let Some(model) = model {
             ensure!(
-                model.min <= model.max && model.sd > 0,
+                model.min <= model.max && (!model.fitted || model.sd > 0),
                 "invalid insert-size model"
             );
             let mut paired = pipeline.config.paired;
@@ -120,8 +121,10 @@ impl BatchAligner {
             paired.insert_max = model.max;
             paired.insert_mean = model.mean;
             paired.insert_sd = model.sd;
-            paired.estimator_locked = true;
-            pipeline.insert_estimator = Arc::new(InsertEstimator::shared(paired));
+            paired.estimator_locked = model.fitted;
+            let mut estimator = InsertEstimator::new(paired);
+            estimator.freeze();
+            pipeline.insert_estimator = Arc::new(std::sync::RwLock::new(estimator));
         }
         Ok(Self {
             pipeline,
@@ -129,6 +132,15 @@ impl BatchAligner {
             batch_bases: cfg.batch_bases,
             keep_comment: cfg.keep_comment,
         })
+    }
+
+    pub(super) fn freeze_model(&self) -> Result<()> {
+        self.pipeline
+            .insert_estimator
+            .write()
+            .map_err(|_| anyhow::anyhow!("insert-size estimator lock is poisoned"))?
+            .freeze();
+        Ok(())
     }
 
     pub(super) fn locked_model(&self) -> Result<Option<InsertModel>> {
@@ -140,6 +152,7 @@ impl BatchAligner {
         Ok(estimator.is_locked().then(|| {
             let config = estimator.current();
             InsertModel {
+                fitted: config.estimator_locked,
                 min: config.insert_min,
                 max: config.insert_max,
                 mean: config.insert_mean,

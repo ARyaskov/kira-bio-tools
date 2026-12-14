@@ -43,6 +43,21 @@ impl PairedFastqSharder {
         scratch: &Path,
         max_batches: NonZeroUsize,
     ) -> Result<Option<FastqShard>> {
+        self.shard(scratch, max_batches, self.batch_bases, u64::MAX)
+    }
+
+    pub(crate) fn pilot(&mut self, scratch: &Path) -> Result<Option<FastqShard>> {
+        use kira_ls_aligner::pipeline::insert_estimate::{MIN_SAMPLES, PILOT_BASES};
+        self.shard(scratch, NonZeroUsize::MIN, PILOT_BASES, MIN_SAMPLES as u64)
+    }
+
+    fn shard(
+        &mut self,
+        scratch: &Path,
+        max_batches: NonZeroUsize,
+        bases_limit: usize,
+        pairs_limit: u64,
+    ) -> Result<Option<FastqShard>> {
         if self.eof {
             return Ok(None);
         }
@@ -81,7 +96,7 @@ impl PairedFastqSharder {
             }
             self.next_pair += 1;
             batch_bases += r1_bases + r2_bases;
-            pending_pairs = batch_bases < self.batch_bases;
+            pending_pairs = batch_bases < bases_limit && self.next_pair - first_pair < pairs_limit;
             if !pending_pairs {
                 batch_bases = 0;
                 batch_count += 1;

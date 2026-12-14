@@ -222,11 +222,20 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         &header,
         args.bam_markdup,
     )?;
-    while engine.locked_model()?.is_none() {
-        let Some(shard) = fastq.next_shard(dir, NonZeroUsize::MIN)? else {
+    let mut pilot = Vec::new();
+    for _ in 0..kira_ls_aligner::pipeline::insert_estimate::PILOT_CHUNKS {
+        if engine.locked_model()?.is_some() {
+            break;
+        }
+        let Some(shard) = fastq.pilot(dir)? else {
             break;
         };
         ensure!(shard.batch_count == 1, "invalid calibration shard");
+        engine.align_files(&shard.paths, |_| Ok(()))?;
+        pilot.push(shard);
+    }
+    engine.freeze_model()?;
+    for shard in pilot {
         engine.align_files(&shard.paths, |batch| prefix.append(batch))?;
         ensure!(
             prefix.pairs == shard.first_pair + shard.pair_count,

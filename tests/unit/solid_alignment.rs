@@ -75,9 +75,12 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     let mut observed = Vec::new();
     let mut stream = ReadStream::new_multi_with_mode(&paths, batch_bases, IngestMode::TwoFile)?;
     let mut calibration = BatchAligner::new(&aligner, build_index()?, None)?;
+    let mut pilot = Vec::new();
     for batch_index in 0..2 {
-        let scored = calibration.align_reads(stream.next_batch()?.unwrap())?;
-        append_batch_with_tags(scored, 1, true, None, false, &mut observed)?;
+        let reads = stream.next_batch()?.unwrap();
+        calibration.align_reads(reads.clone())?;
+        pilot.push(reads);
+
         if batch_index == 0 {
             assert_eq!(calibration.locked_model()?, None);
         }
@@ -86,6 +89,16 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
         .locked_model()?
         .expect("calibration must reach the sample threshold");
     assert_eq!(model.mean, FRAGMENT as u32);
+    for reads in pilot {
+        append_batch_with_tags(
+            calibration.align_reads(reads)?,
+            1,
+            true,
+            None,
+            false,
+            &mut observed,
+        )?;
+    }
     drop(calibration);
     let restored = serde_json::from_slice(&serde_json::to_vec(&model)?)?;
     let mut worker = BatchAligner::new(&aligner, build_index()?, Some(restored))?;
