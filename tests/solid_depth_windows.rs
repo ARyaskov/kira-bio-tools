@@ -368,3 +368,92 @@ fn called_vcf_is_invariant_to_windows_batch_size_and_threads() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires samtools"]
+fn exported_bam_survives_independent_md_and_cram_checks() {
+    let fixture = Fixture::with_boundary_deletion();
+    let bam = fixture.directory.path().join("dump.bam");
+    let cram = fixture.directory.path().join("roundtrip.cram");
+    let vcf = fixture.directory.path().join("dump.vcf");
+    let samtools = std::env::var_os("SAMTOOLS").unwrap_or_else(|| "samtools".into());
+    require_success(
+        fixture
+            .command("0", "0")
+            .arg("-o")
+            .arg(vcf)
+            .args(["--aligner-rg", "@RG\\tID:lane1\\tSM:sample"])
+            .env("KIRA_SOLID_DUMP_BAM", &bam)
+            .output()
+            .unwrap(),
+    );
+    require_success(
+        Command::new(&samtools)
+            .arg("quickcheck")
+            .arg(&bam)
+            .output()
+            .unwrap(),
+    );
+    let original = require_success(
+        Command::new(&samtools)
+            .args(["view", "-h"])
+            .arg(&bam)
+            .output()
+            .unwrap(),
+    );
+    let text = String::from_utf8(original.stdout).unwrap();
+    assert!(text.contains("SO:coordinate") && text.contains("PP:kira-ls-aligner"));
+    let rows = |s: &str| {
+        s.lines()
+            .filter(|line| !line.starts_with('@'))
+            .map(|line| {
+                let mut fields = line.split('\t').take(11).collect::<Vec<_>>();
+                for name in ["RG:Z:lane1", "NM:i:", "MD:Z:"] {
+                    fields.push(
+                        line.split('\t')
+                            .skip(11)
+                            .find(|x| x.starts_with(name))
+                            .expect("missing tag"),
+                    );
+                }
+                fields.join("\t")
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = rows(&text);
+    assert!(!expected.is_empty());
+    let recalculated = require_success(
+        Command::new(&samtools)
+            .arg("calmd")
+            .arg(&bam)
+            .arg(&fixture.reference)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        rows(std::str::from_utf8(&recalculated.stdout).unwrap()),
+        expected
+    );
+    require_success(
+        Command::new(&samtools)
+            .args(["view", "-C", "-T"])
+            .arg(&fixture.reference)
+            .arg("-o")
+            .arg(&cram)
+            .arg(&bam)
+            .output()
+            .unwrap(),
+    );
+    let decoded = require_success(
+        Command::new(&samtools)
+            .args(["view", "-T"])
+            .arg(&fixture.reference)
+            .arg(cram)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        rows(std::str::from_utf8(&decoded.stdout).unwrap()),
+        expected
+    );
+}
