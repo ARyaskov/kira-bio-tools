@@ -193,8 +193,7 @@ fn streaming_records_match_the_sam_text_path() {
     let mut via_records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
-            append_batch(batch, 1, &mut via_records);
-            Ok(())
+            append_batch(batch, 1, &mut via_records)
         })
         .unwrap();
 
@@ -305,7 +304,8 @@ fn unmapped_records_preserve_iupac_sequence() {
         },
         1,
         &mut records,
-    );
+    )
+    .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].sequence().as_ref(), sam_seq);
 }
@@ -357,21 +357,40 @@ fn asymmetric_hard_clips_keep_oriented_bases_and_qualities() {
             xs_strand: None,
             mate: Default::default(),
         };
+        let mut primary = alignment.clone();
+        primary.is_supplementary = false;
+        let mut bad_primary = primary.clone();
+        bad_primary.cigar[1].len -= 1;
         let mut records = Vec::new();
-        append_batch(
+        let error = append_batch(
             ScoredBatch {
-                reads: vec![read],
-                alignments: vec![vec![alignment]],
+                reads: vec![read.clone()],
+                alignments: vec![vec![bad_primary]],
                 xa_has_alt: vec![false],
                 unmapped_mate_info: vec![None],
                 stats: Default::default(),
             },
             1,
             &mut records,
-        );
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].sequence().as_ref(), sequence);
-        assert_eq!(records[0].quality_scores().as_ref(), qualities);
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("CIGAR query length differs"));
+        assert!(records.is_empty());
+        append_batch(
+            ScoredBatch {
+                reads: vec![read],
+                alignments: vec![vec![primary, alignment]],
+                xa_has_alt: vec![false],
+                unmapped_mate_info: vec![None],
+                stats: Default::default(),
+            },
+            1,
+            &mut records,
+        )
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].sequence().as_ref(), sequence);
+        assert_eq!(records[1].quality_scores().as_ref(), qualities);
     }
 }
 
@@ -387,10 +406,7 @@ fn nm_tag_is_preserved() {
     let index = Index::build(read_reference(&ref_path).unwrap(), IndexConfig::default());
     let mut recs: Vec<RecordBuf> = Vec::new();
     aligner
-        .align_streaming(index, &reads, |batch| {
-            append_batch(batch, 1, &mut recs);
-            Ok(())
-        })
+        .align_streaming(index, &reads, |batch| append_batch(batch, 1, &mut recs))
         .unwrap();
 
     let mapped: Vec<&RecordBuf> = recs
@@ -527,4 +543,44 @@ fn solid_markdup_keeps_the_same_whole_template_as_samtools() {
         ]
     );
     assert_eq!(duplicate_flags(&dump), oracle);
+}
+
+#[test]
+fn invalid_scored_batch_does_not_append_any_records() {
+    use kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch;
+    use kira_ls_aligner::types::ReadRecord;
+
+    let mut records = vec![RecordBuf::default()];
+    let bad = ScoredBatch {
+        reads: vec![ReadRecord::new_unpaired(
+            "missing".into(),
+            b"ACGT".to_vec(),
+            None,
+        )],
+        alignments: vec![],
+        xa_has_alt: vec![false],
+        unmapped_mate_info: vec![None],
+        stats: Default::default(),
+    };
+    let error = append_batch(bad, 1, &mut records).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("inconsistent scored batch lengths")
+    );
+    assert_eq!(records.len(), 1);
+
+    let bad = ScoredBatch {
+        reads: vec![
+            ReadRecord::new_unpaired("valid".into(), b"A".to_vec(), None),
+            ReadRecord::new_unpaired("bad-qual".into(), b"ACGT".to_vec(), Some(vec![33])),
+        ],
+        alignments: vec![vec![], vec![]],
+        xa_has_alt: vec![false; 2],
+        unmapped_mate_info: vec![None; 2],
+        stats: Default::default(),
+    };
+    let error = append_batch(bad, 1, &mut records).unwrap_err();
+    assert!(error.to_string().contains("read bad-qual"));
+    assert_eq!(records.len(), 1);
 }

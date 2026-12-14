@@ -69,8 +69,7 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     };
     let mut expected = Vec::<RecordBuf>::new();
     aligner.align_streaming(build_index()?, &paths, |scored| {
-        append_batch_with_markdup(scored, 1, true, &mut expected);
-        Ok(())
+        append_batch_with_markdup(scored, 1, true, &mut expected)
     })?;
     assert_eq!(expected.len(), 2 * (MIN_SAMPLES + TAIL));
     let mut observed = Vec::new();
@@ -78,7 +77,7 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
     let mut calibration = BatchAligner::new(&aligner, build_index()?, None)?;
     for batch_index in 0..2 {
         let scored = calibration.align_reads(stream.next_batch()?.unwrap())?;
-        append_batch_with_markdup(scored, 1, true, &mut observed);
+        append_batch_with_markdup(scored, 1, true, &mut observed)?;
         if batch_index == 0 {
             assert_eq!(calibration.locked_model()?, None);
         }
@@ -98,8 +97,8 @@ fn calibrated_restart_matches_uninterrupted_alignment_records() -> Result<()> {
         1,
         true,
         &mut wrong_tail,
-    );
-    append_batch_with_markdup(worker.align_reads(tail)?, 1, true, &mut observed);
+    )?;
+    append_batch_with_markdup(worker.align_reads(tail)?, 1, true, &mut observed)?;
     assert!(stream.next_batch()?.is_none());
     let expected_tail = &expected[2 * MIN_SAMPLES..];
     assert!(

@@ -78,8 +78,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
                 MAX_ALIGNMENTS,
                 args.bam_markdup,
                 &mut records,
-            );
-            Ok(())
+            )
         })
         .context("alignment")?;
     let mut lengths = ReadLengths::default();
@@ -425,7 +424,7 @@ fn run_windowed(
                     MAX_ALIGNMENTS,
                     args.bam_markdup,
                     batch_buf,
-                );
+                )?;
                 if measure_lengths {
                     lengths_ref.observe(batch_buf);
                 }

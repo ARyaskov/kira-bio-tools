@@ -21,6 +21,8 @@
 
 use std::fmt::Write as _;
 
+use anyhow::{Context, Result, ensure};
+
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam::alignment::record::cigar::Op;
 use noodles_sam::alignment::record::cigar::op::Kind;
@@ -30,7 +32,7 @@ use noodles_sam::alignment::record_buf::data::field::Value;
 use noodles_sam::alignment::record_buf::{Cigar, Data, QualityScores, Sequence};
 
 use kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch;
-use kira_ls_aligner::types::{Alignment, CigarKind, MateInfo, ReadRecord};
+use kira_ls_aligner::types::{Alignment, CigarKind, MateInfo, PairRole, ReadRecord};
 
 /// Phred+33 ASCII → raw Phred score, the encoding `RecordBuf` holds.
 #[inline]
@@ -154,17 +156,21 @@ fn cigar_query_consumed(ops: &[kira_ls_aligner::types::CigarOp]) -> u32 {
         .fold(0u32, |n, op| n.saturating_add(op.len))
 }
 
-/// Convert one mapped alignment. Returns `None` when the CIGAR does not account
-/// for exactly the read's bases — the text emitter writes `*` there, which the
-/// sorter and pileup cannot use, so the record is dropped instead of being
-/// carried through in a shape that silently misplaces bases.
-fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Option<RecordBuf> {
+fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Result<RecordBuf> {
     let seq_len = read.seq.len() as u32;
-    // The consumed-length check runs against the soft-clipped form, since that
-    // is what the aligner produced.
-    if cigar_query_consumed(&aln.cigar) != seq_len {
-        return None;
-    }
+    ensure!(
+        cigar_query_consumed(&aln.cigar) == seq_len,
+        "CIGAR query length differs from SEQ length"
+    );
+    ensure!(
+        aln.cigar.iter().all(|op| op.len > 0)
+            && aln.cigar.iter().any(|op| op.op == CigarKind::Match),
+        "mapped CIGAR must contain a match and have positive operation lengths"
+    );
+    ensure!(
+        aln.ref_start < i32::MAX as u32 && aln.ref_start < aln.ref_end,
+        "invalid mapped position or reference span"
+    );
 
     // bwa-mem hard-clips supplementary segments unless `-Y`, which the fused
     // aligner leaves at its default: the terminal clips become `H` and their
@@ -254,7 +260,7 @@ fn mapped_record(read: &ReadRecord, aln: &Alignment) -> Option<RecordBuf> {
     data.insert(Tag::EDIT_DISTANCE, Value::from(aln.nm as i32));
     builder = builder.set_data(data);
 
-    Some(builder.build())
+    Ok(builder.build())
 }
 
 /// Convert one unmapped read.
@@ -290,8 +296,12 @@ fn unmapped_record(read: &ReadRecord, mate: Option<&MateInfo>) -> RecordBuf {
 /// `max_alignments` caps reported primary/secondary records per read exactly as
 /// the SAM path's `retain_reported_alignments` does; supplementary records are
 /// never dropped.
-pub fn append_batch(batch: ScoredBatch, max_alignments: usize, out: &mut Vec<RecordBuf>) {
-    append_batch_with_markdup(batch, max_alignments, false, out);
+pub fn append_batch(
+    batch: ScoredBatch,
+    max_alignments: usize,
+    out: &mut Vec<RecordBuf>,
+) -> Result<()> {
+    append_batch_with_markdup(batch, max_alignments, false, out)
 }
 
 pub(super) fn append_batch_with_markdup(
@@ -299,13 +309,62 @@ pub(super) fn append_batch_with_markdup(
     max_alignments: usize,
     markdup: bool,
     out: &mut Vec<RecordBuf>,
-) {
+) -> Result<()> {
+    let start = out.len();
+    let result = append_records(batch, max_alignments, markdup, out);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+fn validate_mate(role: PairRole, mate: Option<&MateInfo>) -> Result<()> {
+    match mate {
+        None => ensure!(role == PairRole::Unpaired, "missing mate information"),
+        Some(mate) => {
+            ensure!(
+                mate.is_paired == (role != PairRole::Unpaired)
+                    && mate.is_first_in_pair == (role == PairRole::R1)
+                    && mate.is_second_in_pair == (role == PairRole::R2),
+                "mate flags disagree with read role"
+            );
+            if mate.is_paired {
+                ensure!(
+                    mate.mate_ref_id.is_some() != mate.mate_is_unmapped
+                        && (!mate.mate_is_unmapped || !mate.is_proper_pair)
+                        && (mate.mate_is_unmapped || mate.mate_pos < i32::MAX as u32),
+                    "inconsistent mate alignment fields"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_records(
+    batch: ScoredBatch,
+    max_alignments: usize,
+    markdup: bool,
+    out: &mut Vec<RecordBuf>,
+) -> Result<()> {
     let ScoredBatch {
         reads,
         alignments,
         unmapped_mate_info,
+        xa_has_alt,
         ..
     } = batch;
+
+    ensure!(
+        reads.len() == alignments.len()
+            && reads.len() == unmapped_mate_info.len()
+            && reads.len() == xa_has_alt.len(),
+        "inconsistent scored batch lengths: reads={}, alignments={}, mate information={}, ALT markers={}",
+        reads.len(),
+        alignments.len(),
+        unmapped_mate_info.len(),
+        xa_has_alt.len(),
+    );
 
     for (i, ((read, alns), mate)) in reads
         .iter()
@@ -313,10 +372,30 @@ pub(super) fn append_batch_with_markdup(
         .zip(unmapped_mate_info.iter())
         .enumerate()
     {
+        ensure!(
+            read.sequence_for_output().len() == read.seq.len()
+                && read
+                    .qual
+                    .as_ref()
+                    .is_none_or(|q| q.is_empty() || q.len() == read.seq.len()),
+            "read {} has inconsistent SEQ or QUAL length",
+            read.id
+        );
         if alns.is_empty() {
+            validate_mate(read.pair_role, mate.as_ref())
+                .with_context(|| format!("unmapped read {}", read.id))?;
             out.push(unmapped_record(read, mate.as_ref()));
             continue;
         }
+        ensure!(
+            !alns[0].is_secondary
+                && !alns[0].is_supplementary
+                && alns[1..]
+                    .iter()
+                    .all(|a| a.is_secondary || a.is_supplementary),
+            "read {} must have exactly one primary alignment in its first slot",
+            read.id
+        );
         let mut reported = 0usize;
         for aln in alns {
             if !aln.is_supplementary {
@@ -325,22 +404,26 @@ pub(super) fn append_batch_with_markdup(
                 }
                 reported += 1;
             }
-            if let Some(mut rec) = mapped_record(read, aln) {
-                if markdup
-                    && aln.mate.is_paired
-                    && !aln.mate.mate_is_unmapped
-                    && !aln.is_secondary
-                    && !aln.is_supplementary
-                    && let Some(mate_aln) = alignments.get(i ^ 1).and_then(|alns| {
-                        alns.iter().find(|a| !a.is_secondary && !a.is_supplementary)
-                    })
-                {
-                    add_duplicate_mate_tags(&mut rec, &reads[i ^ 1], mate_aln);
-                }
-                out.push(rec);
+            let context = || format!("mapped read {}", read.id);
+            validate_mate(read.pair_role, Some(&aln.mate)).with_context(context)?;
+            let mut rec = mapped_record(read, aln).with_context(context)?;
+            if markdup
+                && aln.mate.is_paired
+                && !aln.mate.mate_is_unmapped
+                && !aln.is_secondary
+                && !aln.is_supplementary
+            {
+                let mate_aln = alignments
+                    .get(i ^ 1)
+                    .and_then(|alns| alns.first())
+                    .filter(|a| !a.is_secondary && !a.is_supplementary)
+                    .with_context(|| format!("read {} is missing its mapped mate", read.id))?;
+                add_duplicate_mate_tags(&mut rec, &reads[i ^ 1], mate_aln);
             }
+            out.push(rec);
         }
     }
+    Ok(())
 }
 
 fn add_duplicate_mate_tags(rec: &mut RecordBuf, mate_read: &ReadRecord, mate_aln: &Alignment) {

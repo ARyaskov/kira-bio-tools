@@ -176,7 +176,7 @@ impl<'a> ShardBam<'a> {
             solid::MAX_ALIGNMENTS,
             self.markdup,
             &mut self.records,
-        );
+        )?;
         for record in &self.records {
             self.writer.write_alignment_record(self.header, record)?;
         }
@@ -506,7 +506,7 @@ impl<'a> AlignmentWorker<'a> {
             );
             pairs += (batch.reads.len() / 2) as u64;
             records.clear();
-            append_batch_with_markdup(batch, solid::MAX_ALIGNMENTS, self.markdup, &mut records);
+            append_batch_with_markdup(batch, solid::MAX_ALIGNMENTS, self.markdup, &mut records)?;
             for record in &mut records {
                 archive.append(record)?;
             }
