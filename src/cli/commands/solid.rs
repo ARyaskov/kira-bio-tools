@@ -192,7 +192,13 @@ pub(super) fn make_aligner(
         insert_window: args.aligner_insert_size.clone(),
         n_read_files: n_files,
     };
-    build_short_pe_aligner(&params)
+    let (mut aligner, index) = build_short_pe_aligner(&params)?;
+    if let Some(profile) = &args.aligner_mapq_calibration {
+        aligner = aligner
+            .with_mapq_calibration(profile.as_bytes())
+            .context("load MAPQ calibration")?;
+    }
+    Ok((aligner, index))
 }
 
 pub(super) fn load_index(args: &SolidArgs, path: Option<&std::path::Path>) -> Result<Index> {

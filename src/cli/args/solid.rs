@@ -10,6 +10,10 @@ use clap::Parser;
 /// and the optional caller uses `--call-*`.
 #[derive(Parser, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolidArgs {
+    #[arg(long, value_name = "TSV", value_parser = read_profile, help = "Empirical MAPQ profile from aligner eval")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligner_mapq_calibration: Option<String>,
+
     /// Reference FASTA (shared by the aligner and mpileup/BAQ).
     #[arg(long = "aligner-ref", value_name = "REF")]
     pub aligner_ref: PathBuf,
@@ -150,6 +154,10 @@ pub struct SolidArgs {
         default_value_if("export_jobs", clap::builder::ArgPredicate::IsPresent, "calls.vcf")
     )]
     pub output: PathBuf,
+}
+
+fn read_profile(value: &str) -> Result<String, String> {
+    std::fs::read_to_string(value).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

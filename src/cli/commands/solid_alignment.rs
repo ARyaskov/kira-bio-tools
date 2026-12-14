@@ -107,6 +107,7 @@ impl BatchAligner {
         .context("create the alignment thread pool")?;
         let mut pipeline = Pipeline::with_pool(pipeline_cfg, Arc::new(pool))
             .with_junctions(cfg.junctions.clone(), cfg.junc_bed_tolerance);
+        pipeline.calibration = aligner.calibration();
         if let Some(model) = model {
             ensure!(
                 model.min <= model.max && model.sd > 0,
