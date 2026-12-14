@@ -702,8 +702,6 @@ impl Cnv {
     /// `update_sample_args`: re-estimate the aberrant cell fraction from the
     /// CN3 posteriors; returns true when converged.
     fn update_sample_args(&mut self, is_control: bool) -> Result<bool> {
-        let nstates = self.nstates;
-        let fwd = self.hmm.fwd_bwd_prob().to_vec();
         let nsites = self.sites.len();
         let s = if is_control {
             &self.control
@@ -722,7 +720,7 @@ impl Cnv {
             if (baf as f64) < 1.0 / 5.0 {
                 continue;
             }
-            let probs = &fwd[i * nstates..(i + 1) * nstates];
+            let probs = self.hmm.site_posterior(i);
             let mut prob_cn3 = 0.0;
             if !self.two {
                 prob_cn3 = probs[CN3];
@@ -1014,7 +1012,6 @@ impl Cnv {
         self.eprob = eprob;
         self.sites = sites;
         let ns = self.nstates;
-        let fwd = self.hmm.fwd_bwd_prob().to_vec();
         let mut qual = 0.0f64;
         let mut start_cn = self.hmm.vstate(0) as usize;
         let mut start_pos = self.sites[0];
@@ -1022,8 +1019,7 @@ impl Cnv {
         let mut counts = [0usize; 4];
         for isite in 0..nsites {
             let state = self.hmm.vstate(isite) as usize;
-            // bcftools reads row isite, the posterior of the previous site.
-            let pval = &fwd[isite * ns..(isite + 1) * ns];
+            let pval = self.hmm.site_posterior(isite);
             qual += pval[start_cn];
             let pos1 = self.sites[isite] + 1;
             {

@@ -36,7 +36,7 @@ fn viterbi_and_marginals_match_exhaustive_state_paths() {
     for (i, marginal) in marginals.iter().enumerate() {
         assert_eq!(hmm.vstate(i) as usize, (best.1 >> (i + 1)) & 1);
         for (state, expected) in marginal.iter().enumerate() {
-            assert!((hmm.fwd_bwd_prob()[(i + 1) * 2 + state] - expected / total).abs() < 1e-12);
+            assert!((hmm.site_posterior(i)[state] - expected / total).abs() < 1e-12);
         }
     }
 }

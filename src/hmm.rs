@@ -376,6 +376,11 @@ impl<T: TransitionFn> Hmm<T> {
         &self.fwd
     }
 
+    pub(crate) fn site_posterior(&self, site: usize) -> &[f64] {
+        let start = (site + 1) * self.nstates;
+        &self.fwd[start..start + self.nstates]
+    }
+
     /// `hmm_run_baum_welch`: one re-estimation of the transition matrix;
     /// the result stays valid until the next run.
     pub fn run_baum_welch(&mut self, eprobs: &[f64], sites: &[u32]) -> &[f64] {

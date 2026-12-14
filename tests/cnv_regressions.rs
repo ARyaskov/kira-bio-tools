@@ -119,5 +119,69 @@ fn a_single_site_accepts_an_oversized_window() {
     let data = std::fs::read_to_string(output.join("cn.Q.tab")).unwrap();
     let rows: Vec<_> = data.lines().filter(|line| !line.starts_with('#')).collect();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0], "2\t100\t2\t0.145833\t0.145833\t0.562500\t0.145833");
+    assert_eq!(rows[0], "2\t100\t2\t0.000000\t0.000048\t0.715451\t0.284501");
+}
+
+fn write_paired_observations(input: &Path, query: &[&str]) {
+    let mut text = include_str!("cnv/test6/in.vcf")
+        .lines()
+        .take_while(|line| line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (i, obs) in query.iter().enumerate() {
+        text.push_str(&format!(
+            "\n1\t{}\t.\tA\tG\t.\tPASS\t.\tGT:BAF:LRR\t0/1:{obs}\t0/1:0.5:0",
+            100 + 10 * i
+        ));
+    }
+    std::fs::write(input, text + "\n").unwrap();
+}
+
+#[test]
+fn single_site_quality_and_posteriors_include_the_observation() {
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join("one.vcf");
+    write_paired_observations(&input, &["0.4:-0.1"]);
+    let output = work.path().join("out");
+    run(&input, &output, &["-L", "3", "-l", "0.8"]);
+    assert_eq!(
+        records(&output, None),
+        [
+            "###summary.tab",
+            "RG\t1\t100\t100\t2\t2\t9.6\t1\t1\t1\t1",
+            "###summary.Q.tab",
+            "RG\t1\t100\t100\t2\t9.6\t1\t1",
+            "###summary.C.tab",
+            "RG\t1\t100\t100\t2\t9.6\t1\t1",
+            "###cn.Q.tab",
+            "1\t100\t2\t0.000000\t0.000069\t0.890113\t0.109818",
+            "###cn.C.tab",
+            "1\t100\t2\t0.000000\t0.000019\t0.999949\t0.000033",
+            "###dat.Q.tab",
+            "1\t100\t0.400\t-0.100",
+            "###dat.C.tab",
+            "1\t100\t0.500\t0.000"
+        ]
+    );
+}
+
+#[test]
+fn posteriors_stay_aligned_across_a_copy_number_change() {
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join("transition.vcf");
+    write_paired_observations(&input, &["0.5:0", "0.3:0.4", "0.4:0", "0.33:0.4"]);
+    let output = work.path().join("out");
+    run(&input, &output, &["-x", "0.05", "-l", "0.8", "-L", "3"]);
+    let cn = std::fs::read_to_string(output.join("cn.Q.tab")).unwrap();
+    assert_eq!(
+        cn.lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>(),
+        [
+            "1\t100\t2\t0.000000\t0.000057\t0.998884\t0.001059",
+            "1\t110\t3\t0.000000\t0.000022\t0.000272\t0.999707",
+            "1\t120\t3\t0.000000\t0.000000\t0.000232\t0.999768",
+            "1\t130\t3\t0.000000\t0.000016\t0.000100\t0.999884",
+        ]
+    );
 }

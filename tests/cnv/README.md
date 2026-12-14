@@ -1,6 +1,9 @@
 # Cnv Test Suite
 
-This suite validates kira-bt cnv behavior and regression stability.
+The reference records in this suite come from bcftools 1.24. The CNV caller
+uses the posterior for the current site in both output and cell fraction
+estimation. Earlier 1.23 reference files included the initial distribution
+in the first row and omitted the last site's posterior.
 
 Short comparison fixtures use an explicit safe LRR window. The optimization
 fixture has 32 heterozygous sites per chromosome, enough for the internal

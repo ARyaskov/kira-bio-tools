@@ -727,7 +727,7 @@ Current readers accept KBI v4 through v7 and KTILE v1 and v2. KBI v7 keeps all r
   CN0..CN3 states (16 paired states with `-c`), per-genotype Gaussian BAF
   mixtures, LRR smoothing, `-O` aberrant-cell-fraction estimation and the
   `dat.*.tab`/`cn.*.tab`/`summary*.tab` outputs (plus the plotting
-  scripts). Tested against bcftools 1.23 with defined smoothing windows.
+  scripts). Tested against bcftools 1.24 with defined smoothing windows.
   Short segments use only observed values; temporary smoothing storage is
   bounded by the segment length even for oversized windows.
   Args: `[-- ]<bcftools cnv options> FILE.vcf`: `-s/--query-sample`,
