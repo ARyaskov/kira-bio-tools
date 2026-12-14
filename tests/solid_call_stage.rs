@@ -1,8 +1,5 @@
 #![cfg(feature = "cli")]
 
-//! `solid --call` fuses the caller into the pileup with no VCF in between, so
-//! only running both paths on the same reads proves they compute the same thing.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -160,7 +157,7 @@ fn call_separately(pileup: &Path, cfg: CallConfig) -> String {
 }
 
 #[test]
-fn fused_call_matches_the_separate_call_step() {
+fn legacy_call_matches_the_separate_call_step() {
     let dir = tempfile::tempdir().unwrap();
     let (ref_path, r1, r2) = make_fixture(dir.path());
 
@@ -173,9 +170,8 @@ fn fused_call_matches_the_separate_call_step() {
         "fixture produced no pileup sites"
     );
 
-    // Fused: the same pileup piped straight into the caller.
     let fused = dir.path().join("called.vcf");
-    run_solid(&ref_path, &r1, &r2, &fused, &["--call"]);
+    run_solid(&ref_path, &r1, &r2, &fused, &["--call", "--legacy-call"]);
     let fused_text = std::fs::read_to_string(&fused).unwrap();
 
     let expected = call_separately(
@@ -353,8 +349,10 @@ fn windowed_call_emits_a_boundary_insertion_once() {
                     allele.ends_with(std::str::from_utf8(&insertion).unwrap())
                 })
         })
-        .count();
-    assert_eq!(matching_calls, 1, "{windowed}");
+        .collect::<Vec<_>>();
+    assert_eq!(matching_calls.len(), 1, "{windowed}");
+    assert_eq!(sample_field(matching_calls[0], "AD"), "0,32");
+    assert_eq!(sample_field(matching_calls[0], "DP"), "32");
 }
 
 #[test]
@@ -419,4 +417,162 @@ fn windowed_solid_without_markdup_matches_the_unwindowed_calls() {
     let expected = data_lines(&whole);
     assert!(!expected.is_empty());
     assert_eq!(data_lines(&windowed), expected);
+}
+
+fn sample_field<'a>(line: &'a str, key: &str) -> &'a str {
+    let keys = line.split('\t').nth(8).unwrap();
+    let index = keys.split(':').position(|k| k == key).unwrap();
+    sample_col(line).split(':').nth(index).unwrap()
+}
+
+fn mixed_depth_fixture(dir: &Path) {
+    let reference = dna(2500, 0x77ef7c);
+    std::fs::write(
+        dir.join("ref.fa"),
+        format!(">chrT\n{}\n", std::str::from_utf8(&reference).unwrap()),
+    )
+    .unwrap();
+    let mut fastq = std::fs::File::create(dir.join("r1.fq")).unwrap();
+    for (pos, depth, alt) in [(500, 25, 4), (1000, 18, 18), (1500, 1, 1), (2000, 12, 6)] {
+        for i in 0..depth {
+            let start = pos - 75 + i;
+            let mut read = reference[start..start + 150].to_owned();
+            if i < alt {
+                read[pos - start] = substitute(reference[pos]);
+            }
+            writeln!(
+                fastq,
+                "@{pos}_{i}\n{}\n+\n{}",
+                std::str::from_utf8(&read).unwrap(),
+                "I".repeat(150)
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn mixed_calls(dir: &Path, extra: &[&str], dump: bool) -> String {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bt"));
+    command
+        .current_dir(dir)
+        .args([
+            "solid",
+            "--aligner-ref",
+            "ref.fa",
+            "--aligner-r1",
+            "r1.fq",
+            "--call",
+            "-t",
+            "2",
+            "-o",
+            "out.vcf",
+        ])
+        .args(extra);
+    if dump {
+        command.env("KIRA_SOLID_DUMP_BAM", "aligned.bam");
+    }
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::read_to_string(dir.join("out.vcf")).unwrap()
+}
+
+#[test]
+fn solid_calls_low_fraction_and_single_observations_without_diploid_preselection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let positions = |vcf: &str| {
+        data_lines(vcf)
+            .iter()
+            .map(|line| line.split('\t').nth(1).unwrap().parse::<usize>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let direct = mixed_calls(path, &[], false);
+    assert_eq!(positions(&direct), [501, 1001, 1501, 2001]);
+    let calls = data_lines(&direct);
+    assert_eq!(sample_field(calls[0], "AD"), "21,4");
+    assert_eq!(sample_field(calls[0], "GT"), "0/1");
+    assert_eq!(sample_field(calls[0], "PL"), "57,0,174");
+    assert_eq!(sample_field(calls[2], "AD"), "0,1");
+    assert_eq!(sample_field(calls[2], "GT"), "1/1");
+    assert_eq!(
+        positions(&mixed_calls(path, &["--legacy-call"], false)),
+        [1001, 2001]
+    );
+    assert_eq!(
+        positions(&mixed_calls(path, &["--call-consensus"], false)),
+        positions(&direct)
+    );
+    let haploid = mixed_calls(path, &["--call-ploidy", "1"], false);
+    assert_eq!(positions(&haploid), [1001, 1501]);
+    assert_eq!(sample_field(data_lines(&haploid)[1], "GT"), "1");
+    assert_eq!(sample_field(data_lines(&haploid)[1], "PL"), "40,0");
+    let annotated = mixed_calls(path, &["--mpileup-annotate", "AD,DP,-PL,GQ"], false);
+    assert_eq!(positions(&annotated), positions(&direct));
+    assert_eq!(sample_field(data_lines(&annotated)[0], "GQ"), "52");
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn solid_likelihoods_match_bcftools_on_the_same_alignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let bcftools = |args: &[&str]| {
+        let output = std::process::Command::new(
+            std::env::var_os("BCFTOOLS").unwrap_or_else(|| "bcftools".into()),
+        )
+        .current_dir(path)
+        .args(args)
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let query = |file: &str| {
+        bcftools(&[
+            "query",
+            "-f",
+            "%CHROM\t%POS\t%REF\t%ALT\t%QUAL\t%AC\t%AN[\t%GT\t%DP\t%AD\t%PL]\n",
+            file,
+        ])
+    };
+    for prior in ["0", "0.0011"] {
+        mixed_calls(path, &["--call-prior", prior], true);
+        bcftools(&[
+            "mpileup",
+            "-B",
+            "-Q",
+            "13",
+            "-a",
+            "FORMAT/AD,FORMAT/DP",
+            "-Ob",
+            "-f",
+            "ref.fa",
+            "-o",
+            "pileup.bcf",
+            "aligned.bam",
+        ]);
+        bcftools(&[
+            "call",
+            "-mv",
+            "-P",
+            prior,
+            "-Ov",
+            "-o",
+            "expected.vcf",
+            "pileup.bcf",
+        ]);
+        let expected = query("expected.vcf");
+        assert_eq!(expected.lines().count(), 4);
+        assert_eq!(query("out.vcf"), expected);
+    }
 }

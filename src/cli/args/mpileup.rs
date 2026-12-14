@@ -1,9 +1,20 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+#[derive(Debug, Default)]
+pub(crate) enum PileupOutput {
+    #[default]
+    Standard,
+    Evidence,
+    Call(Box<crate::call::CallConfig>),
+}
+
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
 pub struct MpileupArgs {
+    #[arg(skip)]
+    pub(crate) stage: PileupOutput,
+
     #[arg(long = "help", action = clap::ArgAction::Help, help = "Print help")]
     pub help: Option<bool>,
 

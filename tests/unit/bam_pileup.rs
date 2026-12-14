@@ -84,15 +84,17 @@ fn cursor_walks_cigar_once() {
     assert_eq!(lr.ref_end(), 9);
     let mut site = PileupSite::default();
     let mut got = Vec::new();
+    let opts = EngineOpts::new(0, 0, false, false);
     for p in 0..9u32 {
         site.reset(0, p, 1);
-        observe(
-            &mut lr,
-            0,
-            p,
-            &EngineOpts::new(0, 0, false, false),
-            &mut site,
-        );
+        if observe(&mut lr, 0, p, &opts, &mut site) {
+            collect_indel_support(
+                std::slice::from_ref(&lr),
+                &mut site,
+                &opts,
+                &mut FxHashMap::default(),
+            );
+        }
         let s = &site.per_sample[0];
         let base = (0..4)
             .find(|&i| s.base_counts[i] == 1)
@@ -256,10 +258,11 @@ fn lookahead_pair_updates_neighbour_quality_before_emission() {
     .unwrap();
     assert_eq!(qualities[0], 30);
     let mut live = VecDeque::from([a]);
-    fold_overlap(&mut live, &mut b);
+    let mut fragment_id = 0;
+    fold_overlap(&mut live, &mut b, &mut fragment_id);
     assert_eq!(adjusted_baseq(live[0].qual(), 0, Some(30), Some(60)), 30);
     let before = b.qual().to_vec();
-    push_live(&mut live, b, true);
+    push_live(&mut live, b, true, &mut fragment_id);
     assert_eq!(live[1].qual(), before);
 }
 

@@ -1021,3 +1021,66 @@ fn kbi_queries_cover_records_beginning_outside_the_region() {
     std::fs::write(&index, legacy).unwrap();
     check();
 }
+
+fn likelihood_fixture(path: &Path) {
+    std::fs::write(path, "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n##INFO=<ID=QS,Number=R,Type=Float,Description=\"Quality sums\">\n##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nchr1\t11\t.\tA\tG\t.\t.\tQS=0.5,0.5\tPL\t20,0,20\nchr1\t22\t.\tT\tTA\t.\t.\tQS=0.5,0.5\tPL\t20,0,20\nchr1\t33\t.\tA\tC\t.\t.\tQS=0.01,0.99\tPL\t100,50,0\n").unwrap();
+}
+
+#[test]
+fn zero_prior_retains_weak_snp_and_indel_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let vcf = dir.path().join("prior.vcf");
+    likelihood_fixture(&vcf);
+    let path = vcf.to_str().unwrap();
+    let positions = |args: &[&str]| {
+        data(&run(&kira(), args).stdout)
+            .iter()
+            .map(|line| line.split('\t').nth(1).unwrap().parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&["call", "-mv", path]), [33]);
+    assert_eq!(positions(&["call", "-mv", "-P", "0", path]), [11, 22, 33]);
+    for value in ["-1", "NaN", "inf"] {
+        for args in [
+            vec!["call", "-mv", &format!("--prior={value}"), path],
+            vec![
+                "solid",
+                "--call",
+                &format!("--call-prior={value}"),
+                "--aligner-ref",
+                path,
+                "--aligner-r1",
+                path,
+                "-o",
+                dir.path().to_str().unwrap(),
+            ],
+            vec![
+                "mpileup",
+                "--native-layout",
+                &format!("--prior={value}"),
+                path,
+            ],
+        ] {
+            let out = Command::new(kira()).args(&args).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains("prior must be finite and non-negative"),
+                "{args:?} {error}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn zero_and_positive_priors_match_bcftools() {
+    let dir = tempfile::tempdir().unwrap();
+    let vcf = dir.path().join("prior.vcf");
+    likelihood_fixture(&vcf);
+    for (theta, count) in [("0", 3), ("0.0011", 1)] {
+        let args = ["call", "-mv", "-P", theta, "-Ov", vcf.to_str().unwrap()];
+        let expected = data(&run(&tool("bcftools"), &args).stdout);
+        assert_eq!(expected.len(), count);
+        assert_eq!(data(&run(&kira(), &args).stdout), expected);
+    }
+}

@@ -10,7 +10,7 @@ use crate::bam::BamReader;
 use crate::bam::pileup::{LiveRead, build_live_from_cram};
 use crate::call::pedigree::parse_ploidy_file;
 use crate::call::stream::{CallConfig, CallMode, CallSink};
-use crate::cli::args::{MpileupArgs, SolidArgs};
+use crate::cli::args::{MpileupArgs, PileupOutput, SolidArgs};
 use crate::cli::commands::mpileup::{
     Fasta, WindowOutput, load_fasta, run_mpileup_from_bams_with_reference,
 };
@@ -51,7 +51,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         reads.push(r2.clone());
     }
 
-    let mp_args = build_mpileup_args(&args)?;
+    let mp_args = configured_pileup(&args, call_cfg.as_ref())?;
     let sample = sample_name(&args);
 
     if args.window_mb > 0 {
@@ -331,7 +331,7 @@ fn run_pileup<W: Write>(
     mean_read_len: Option<usize>,
     out: &mut W,
 ) -> Result<()> {
-    let Some(cfg) = call_cfg else {
+    let Some(cfg) = call_cfg.filter(|_| matches!(mp_args.stage, PileupOutput::Standard)) else {
         return run_mpileup_from_bams_with_reference(
             bams,
             mp_args,
@@ -387,7 +387,8 @@ pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> 
     if !args.call {
         return Ok(None);
     }
-    let mut emit_gq = false;
+    let mut emit_gq =
+        !args.legacy_call && crate::bam::AnnotateSpec::parse(Some(&args.mpileup_annotate))?.fmt_gq;
     let mut emit_gp = false;
     if let Some(spec) = &args.call_annotate {
         for t in spec.split(',').map(str::trim) {
@@ -469,12 +470,22 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
     MpileupArgs::try_parse_from(&argv).context("assemble mpileup args")
 }
 
-/// Windowed execution: spill alignments to per-window temporary BAMs, then sort,
-/// deduplicate and call one window at a time.
-///
-/// Peak memory becomes one window's depth rather than the whole run, at the cost
-/// of writing the alignments to scratch once. See `solid_windows` for the
-/// boundary handling — reads that straddle a window are written to both sides.
+fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<MpileupArgs> {
+    let mut mp = build_mpileup_args(args)?;
+    if args.call && !args.legacy_call {
+        mp.min_alt_reads = 1;
+        mp.min_af = 0.0;
+        mp.min_qual = 0;
+        mp.min_ireads = 1;
+        mp.gap_frac = 0.0;
+        mp.stage = match config {
+            Some(cfg) => PileupOutput::Call(Box::new(cfg.clone())),
+            None => PileupOutput::Evidence,
+        };
+    }
+    Ok(mp)
+}
+
 fn run_windowed(
     args: &SolidArgs,
     aligner: kira_ls_aligner::aligner_core::Aligner,
@@ -508,15 +519,14 @@ fn run_windowed(
     let has_long = index.has_long_table();
     let header_bytes = aligner.sam_header_bytes(&index).context("SAM header")?;
     let header = parse_header(&header_bytes)?;
-    let mark_before_pileup = args.bam_markdup && args.mpileup_max_depth > 0;
     let measure_lengths = nm_weight_enabled(args);
     let mut lengths = ReadLengths::default();
-    let mut spiller = if mark_before_pileup {
+    let mut spiller = if args.bam_markdup {
         WindowSpiller::with_duplicate_anchors(scratch.clone(), window_len)
     } else if args.mpileup_max_depth > 0 {
         WindowSpiller::with_start_positions(scratch.clone(), window_len)
     } else {
-        WindowSpiller::with_mate_context(scratch.clone(), window_len, args.bam_markdup)
+        WindowSpiller::with_mate_context(scratch.clone(), window_len, false)
     };
     let mut batch_records: Vec<RecordBuf> = Vec::new();
     let mut total: u64 = 0;
@@ -543,7 +553,7 @@ fn run_windowed(
                     lengths_ref.observe(batch_buf);
                 }
                 for rec in batch_buf.iter_mut() {
-                    if mark_before_pileup {
+                    if args.bam_markdup {
                         let order = *total_ref;
                         rec.data_mut()
                             .insert(SPILL_ORDER_LOW, Value::from(order as u32));
@@ -562,7 +572,7 @@ fn run_windowed(
     let unplaced = spiller.unplaced_records();
     let mean_read_len = lengths.mean();
     let windows = spiller.finish_covered().context("finish window spill")?;
-    let windows = if mark_before_pileup {
+    let windows = if args.bam_markdup {
         let ordered = scratch.join("coordinate");
         std::fs::create_dir(&ordered).context("create coordinate spill directory")?;
         mark_duplicates_and_rebucket(&header, &windows, ordered, window_len)?
@@ -637,8 +647,8 @@ pub(super) fn run_exported_contig<W: Write>(
     range: Option<PileupRange>,
     out: &mut W,
 ) -> Result<()> {
-    let mp_args = build_mpileup_args(args)?;
     let call_cfg = build_call_config(args)?;
+    let mp_args = configured_pileup(args, call_cfg.as_ref())?;
     write_windowed_vcf(
         args,
         (&mp_args, call_cfg.as_ref()),
@@ -661,7 +671,7 @@ fn write_windowed_vcf<W: Write>(
     range: Option<PileupRange>,
     out: &mut W,
 ) -> Result<()> {
-    if let Some(cfg) = call_cfg {
+    if let Some(cfg) = call_cfg.filter(|_| args.legacy_call) {
         let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
         run_windowed_pileup(
             args,
@@ -698,7 +708,7 @@ pub(super) fn write_exported_pileup<W: Write>(
     range: PileupRange,
     out: &mut W,
 ) -> Result<()> {
-    let mp_args = build_mpileup_args(args)?;
+    let mp_args = configured_pileup(args, None)?;
     run_windowed_pileup(
         args,
         &mp_args,
@@ -775,7 +785,7 @@ fn run_windowed_pileup<W: Write>(
         .context("mpileup");
     }
 
-    if args.mpileup_max_depth > 0 {
+    if args.bam_markdup || args.mpileup_max_depth > 0 {
         let report_progress = std::env::var_os("KIRA_SOLID_PROGRESS").is_some();
         let report_timing = std::env::var_os("KIRA_BT_TIMING").is_some();
         let mut loaded_windows = 0;
@@ -857,8 +867,7 @@ fn run_windowed_pileup<W: Write>(
         region.add(name, lo as u32, hi as u32);
 
         let (_, records) = window.load().context("load window")?;
-        let sorted = super::solid_sort::sort_and_markdup(records, args.bam_markdup)
-            .context("sort/markdup")?;
+        let sorted = super::solid_sort::sort_and_markdup(records, false).context("sort window")?;
         let live = sorted
             .into_iter()
             .filter_map(|rb| build_live_from_cram(&rb, 0))

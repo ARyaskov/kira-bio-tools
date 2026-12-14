@@ -13,7 +13,8 @@ use crate::bam::{
 use crate::call::GvcfBlocker;
 use crate::call::haplotype::haplotype_pls;
 use crate::call::mcall::{CallResult, CallSite, Caller, CallerOpts, PL_MISSING};
-use crate::cli::args::MpileupArgs;
+use crate::call::{CallMode, CallStream};
+use crate::cli::args::{MpileupArgs, PileupOutput};
 use crate::fx::FxHashMap;
 use crate::regions::RegionSet;
 use anyhow::{Context, Result, bail};
@@ -165,6 +166,9 @@ fn prepare_bams(
 }
 
 pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
+    if !args.prior.is_finite() || args.prior < 0.0 {
+        bail!("mpileup: prior must be finite and non-negative");
+    }
     if args.inputs.is_empty() {
         bail!("mpileup: need at least one BAM input");
     }
@@ -563,6 +567,7 @@ fn engine_opts(args: &MpileupArgs, min_mq: u8, min_bq: u8, skip_indels: bool) ->
     let mut o = EngineOpts::new(min_mq, min_bq, skip_indels, !args.ignore_overlaps);
     let clamp = |v: u32| v.min(255) as u8;
     if args.bcftools_layout() {
+        o.native_indel_counts = false;
         o.max_bq = Some(clamp(args.max_bq.unwrap_or(60)));
         o.delta_bq = Some(clamp(args.delta_bq.unwrap_or(30)));
         o.skip_orphans = !args.count_orphans;
@@ -900,6 +905,7 @@ fn run_streaming<W: Write>(
         rng: std::sync::Mutex::new(Drand48::new(args.seed as u32)),
         snp_bias: std::sync::Mutex::new((Some(0.0), Some(0.0))),
         caller: &caller,
+        fused: None,
         annotate,
         fmt_keys: format_keys(annotate).join(":"),
         fasta: fasta.as_deref(),
@@ -972,7 +978,7 @@ fn write_site<W: Write>(
     buf.clear();
     if let Some(g) = gvcf.as_mut() {
         if ctx.args.bcftools_layout() {
-            emit_site(site, reads, ctx, buf);
+            emit_site(site, reads, ctx, buf)?;
             g.write_likelihoods(std::str::from_utf8(buf)?, out)?;
             return Ok(());
         }
@@ -980,7 +986,7 @@ fn write_site<W: Write>(
             return Ok(());
         }
     } else {
-        emit_site(site, reads, ctx, buf);
+        emit_site(site, reads, ctx, buf)?;
     }
     out.write_all(buf).context("write mpileup output")
 }
@@ -1219,7 +1225,45 @@ fn run_prepared<W: Write>(
     let ref_names: Vec<String> = bams[0].ref_names.clone();
     let ref_lengths: Vec<u64> = bams[0].ref_lengths.clone();
 
-    if write_header {
+    let mut tags = annotate.clone();
+    let mut fused = None;
+    if !matches!(args.stage, PileupOutput::Standard) {
+        anyhow::ensure!(samples.len() == 1, "SOLID requires one sample");
+        let mut header = Vec::new();
+        tags.fmt_gq = false;
+        tags.fmt_pl = true;
+        write_vcf_header(
+            &mut header,
+            &tags,
+            &ref_names,
+            &ref_lengths,
+            &samples,
+            &sample_keep,
+            any_filter,
+        )?;
+        if let PileupOutput::Call(cfg) = &args.stage {
+            let mut caller = CallStream::new(Vec::new(), cfg.as_ref().clone())?;
+            let lines = std::str::from_utf8(&header)?
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            caller.write_header(&lines)?;
+            if write_header {
+                out.write_all(&caller.take_header())?;
+            }
+            fused = Some(caller);
+        } else if write_header {
+            for line in std::str::from_utf8(&header)?.lines() {
+                if line.starts_with("#CHROM") {
+                    writeln!(
+                        out,
+                        "##INFO=<ID=QS,Number=R,Type=Float,Description=\"Normalized allele quality sums\">"
+                    )?;
+                }
+                writeln!(out, "{line}")?;
+            }
+        }
+    } else if write_header {
         if args.bcftools_layout() {
             write_bcftools_header(
                 out,
@@ -1245,6 +1289,7 @@ fn run_prepared<W: Write>(
         }
     }
 
+    let annotate = &tags;
     let em = ErrorModel::new();
     let mut gvcf_blocker = args
         .gvcf
@@ -1264,7 +1309,11 @@ fn run_prepared<W: Write>(
     // The skip-list drops reference-only sites; that is only valid when such
     // sites are never emitted. It is then applied on every path so the output
     // does not depend on the thread count.
-    let pos_filter = if args.variants_only && gvcf_blocker.is_none() && engine.max_depth.is_none() {
+    let pos_filter = if read_source.is_none()
+        && args.variants_only
+        && gvcf_blocker.is_none()
+        && engine.max_depth.is_none()
+    {
         combined_filter
     } else {
         None
@@ -1278,6 +1327,7 @@ fn run_prepared<W: Write>(
         rng: std::sync::Mutex::new(Drand48::new(args.seed as u32)),
         snp_bias: std::sync::Mutex::new((Some(0.0), Some(0.0))),
         caller: &caller,
+        fused: fused.as_ref(),
         annotate,
         fmt_keys: format_keys(annotate).join(":"),
         fasta,
@@ -1566,6 +1616,7 @@ struct EmitCtx<'a> {
     snp_bias: std::sync::Mutex<(Option<f64>, Option<f64>)>,
     /// Multiallelic caller (bcftools `call -m`) applied to every site.
     caller: &'a Caller,
+    fused: Option<&'a CallStream<Vec<u8>>>,
     annotate: &'a AnnotateSpec,
     /// FORMAT column of the kira layout, built once.
     fmt_keys: String,
@@ -1609,6 +1660,11 @@ fn site_caller(args: &MpileupArgs, sample_keep: &[bool], any_filter: bool) -> Ca
     Caller::new(
         CallerOpts {
             theta: args.prior,
+            indel_theta: if args.prior == 0.0 {
+                0.0
+            } else {
+                CallerOpts::default().indel_theta
+            },
             ploidy: 2,
             ..CallerOpts::default()
         },
@@ -1782,6 +1838,7 @@ fn run_parallel<W: Write>(
                             .collect()
                     })
                     .collect();
+                let mut result = Ok(());
                 mpileup_engine_from_records_opts(
                     per_sample,
                     &engine_opts(ctx.args, min_mq, min_bq, skip_indels),
@@ -1794,9 +1851,12 @@ fn run_parallel<W: Write>(
                         if site.pos < chunk.start || site.pos >= chunk.end {
                             return;
                         }
-                        emit_site(site, overlapping, ctx, &mut buf);
+                        if result.is_ok() {
+                            result = emit_site(site, overlapping, ctx, &mut buf);
+                        }
                     },
                 )?;
+                result?;
                 pb.inc(1);
                 Ok(buf)
             })
@@ -2128,9 +2188,99 @@ fn site_info(
     info
 }
 
+fn emit_candidate(
+    ctx: &EmitCtx,
+    out: &mut Vec<u8>,
+    site: &PileupSite,
+    mut evidence: CallSite,
+    reference: &str,
+    alt: &str,
+    depth: u32,
+    mean_mq: f64,
+    counts: &[u32],
+    forward: &[u32],
+    quals: &[u32],
+) -> Result<()> {
+    if let Some(qs) = &mut evidence.qs {
+        for value in qs {
+            *value = f64::from(*value as f32);
+        }
+    }
+    let chrom = &ctx.ref_names[site.ref_id];
+    let pos = site.pos + 1;
+    let clips = site.per_sample[0].n_softclip;
+    let info = site_info(
+        depth,
+        mean_mq,
+        counts,
+        forward,
+        clips,
+        ctx.annotate,
+        evidence.is_indel,
+    );
+    let mut sample = Vec::new();
+    let pl = match &ctx.args.stage {
+        PileupOutput::Call(cfg) if cfg.mode == CallMode::Multiallelic => &[PL_MISSING][..],
+        _ => &evidence.pls,
+    };
+    push_sample_col(
+        &mut sample,
+        ctx.annotate,
+        &[],
+        None,
+        depth,
+        counts,
+        forward,
+        quals,
+        clips,
+        pl,
+        0,
+    );
+    if let Some(caller) = ctx.fused {
+        let rec = crate::vcf::structs::VcfRecord {
+            chrom: chrom.clone(),
+            pos,
+            id: ".".into(),
+            ref_allele: reference.into(),
+            alt: alt.into(),
+            qual: ".".into(),
+            filter: ".".into(),
+            info,
+            format: Some(ctx.fmt_keys.clone()),
+            samples: vec![String::from_utf8(sample)?],
+            chr_id: site.ref_id as u32,
+            position: pos,
+            offset: 0,
+        };
+        if let Some(line) = caller.call_evidence(&rec, evidence)? {
+            writeln!(out, "{line}")?;
+        }
+    } else {
+        let qs = evidence
+            .qs
+            .context("missing allele quality sums")?
+            .iter()
+            .map(|q| (*q as f32).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            out,
+            "{chrom}\t{pos}\t.\t{reference}\t{alt}\t.\t.\t{info};QS={qs}\t{}\t{}",
+            ctx.fmt_keys,
+            std::str::from_utf8(&sample)?
+        )?;
+    }
+    Ok(())
+}
+
 /// Per-site emit, writing the formatted VCF line into `out` (a Vec<u8> buffer
 /// in the parallel runner; a BufWriter slice in the sequential one).
-fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, out: &mut Vec<u8>) {
+fn emit_site(
+    site: &PileupSite,
+    overlapping_reads: &[LiveRead],
+    ctx: &EmitCtx,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let args = ctx.args;
     let annotate = ctx.annotate;
     let chr = ctx
@@ -2140,30 +2290,30 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
         .unwrap_or(".");
     let pos1 = site.pos as u64 + 1;
     if !ctx.in_regions(chr, pos1) {
-        return;
+        return Ok(());
     }
     if args.bcftools_layout() {
         emit_site_bcftools(site, overlapping_reads, ctx, chr, pos1, out);
-        return;
+        return Ok(());
     }
     let ref_base = ctx
         .fasta
         .and_then(|fa| fa.base(chr, pos1 as u32))
         .unwrap_or(b'N');
     if ref_base == b'N' || ref_base == b'n' {
-        return;
+        return Ok(());
     }
     let ref_idx = match ref_base {
         b'A' | b'a' => 0,
         b'C' | b'c' => 1,
         b'G' | b'g' => 2,
         b'T' | b't' => 3,
-        _ => return,
+        _ => return Ok(()),
     };
     let agg = site.aggregated();
     let total: u32 = agg.base_counts.iter().sum();
     if total == 0 {
-        return;
+        return Ok(());
     }
 
     let (alt_min_reads, alt_min_af) = if args.variants_only {
@@ -2191,6 +2341,24 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
     let mut cand: Vec<usize> = std::iter::once(ref_idx)
         .chain(snv_alts.iter().map(|a| a.0))
         .collect();
+    let direct = !matches!(args.stage, PileupOutput::Standard);
+    let mean_mq = (agg.mq_sum as f64) / (total as f64);
+    if direct && args.variants_only && cand.len() == 1 {
+        if !ctx.skip_indels {
+            emit_indels(
+                site,
+                &agg,
+                chr,
+                pos1,
+                ref_base,
+                mean_mq,
+                ctx,
+                out,
+                overlapping_reads,
+            )?;
+        }
+        return Ok(());
+    }
     let unseen = (0..4usize)
         .filter(|i| !cand.contains(i))
         .min_by_key(|&i| agg.base_counts[i])
@@ -2201,8 +2369,6 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
     let n_cand = cand.len();
     let n_gt = n_cand * (n_cand + 1) / 2;
     let codes: Vec<u8> = cand.iter().map(|&c| c as u8).collect();
-    let mean_mq = (agg.mq_sum as f64) / (total as f64);
-
     // Per-sample PLs from the dependent-error model, then the multiallelic caller.
     let mut kept_samples: Vec<usize> = Vec::new();
     let mut pls_all: Vec<i32> = Vec::new();
@@ -2252,6 +2418,50 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
         sample_af: None,
         prior_an_ac: None,
     };
+    if direct {
+        let counts = cand.iter().map(|&i| agg.base_counts[i]).collect::<Vec<_>>();
+        let forward = cand.iter().map(|&i| agg.fwd_counts[i]).collect::<Vec<_>>();
+        let quals = cand.iter().map(|&i| agg.base_quals[i]).collect::<Vec<_>>();
+        let alt = cand[1..]
+            .iter()
+            .enumerate()
+            .map(|(idx, &i)| {
+                if Some(idx + 1) == unseen {
+                    "<*>".to_owned()
+                } else {
+                    (b"ACGT"[i] as char).to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        emit_candidate(
+            ctx,
+            out,
+            site,
+            call_site,
+            &(ref_base as char).to_string(),
+            &alt,
+            total,
+            mean_mq,
+            &counts,
+            &forward,
+            &quals,
+        )?;
+        if !ctx.skip_indels {
+            emit_indels(
+                site,
+                &agg,
+                chr,
+                pos1,
+                ref_base,
+                mean_mq,
+                ctx,
+                out,
+                overlapping_reads,
+            )?;
+        }
+        return Ok(());
+    }
     let CallResult::Called {
         alleles_kept,
         qual: site_qual,
@@ -2261,7 +2471,7 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
         ..
     } = ctx.caller.call_site(&mut call_site)
     else {
-        return;
+        return Ok(());
     };
     let site_qual = site_qual.unwrap_or(0.0);
     let any_variant = alleles_kept.len() > 1;
@@ -2276,7 +2486,7 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
             || agg.del_alleles.iter().any(|(_, c, _)| *c >= m)
     };
     if args.variants_only && (!any_variant || site_qual < args.min_qual as f64) && !have_indel {
-        return;
+        return Ok(());
     }
 
     let n_alleles = alleles_kept.len();
@@ -2353,12 +2563,11 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
             chr,
             pos1,
             ref_base,
-            total,
             mean_mq,
             ctx,
             out,
             overlapping_reads,
-        );
+        )?;
     }
 
     // `--assemble`: at non-reference sites without a CIGAR indel, realign the
@@ -2392,6 +2601,7 @@ fn emit_site(site: &PileupSite, overlapping_reads: &[LiveRead], ctx: &EmitCtx, o
             }
         }
     }
+    Ok(())
 }
 
 fn emit_site_bcftools(
@@ -2559,12 +2769,11 @@ fn emit_indels(
     chr: &str,
     pos1: u64,
     ref_base: u8,
-    total: u32,
     mean_mq: f64,
     ctx: &EmitCtx,
     out: &mut Vec<u8>,
     overlapping_reads: &[LiveRead],
-) {
+) -> Result<()> {
     let args = ctx.args;
     let annotate = ctx.annotate;
     let (ind_min, ind_af) = if args.variants_only {
@@ -2575,6 +2784,7 @@ fn emit_indels(
     } else {
         (ctx.min_ireads, ctx.gap_frac)
     };
+    let total = agg.indel_depth;
     let denom = total.max(1) as f64;
 
     // For each indel allele, emit a biallelic record (REF + this one ALT).
@@ -2602,7 +2812,7 @@ fn emit_indels(
         let alt_str = format!("{}{}", ref_base as char, seq);
         emit_one_indel(
             site, agg, chr, pos1, &ref_str, &alt_str, *c, *f, total, mean_mq, ctx, out, annotate,
-        );
+        )?;
     }
     for (l, c, f) in &agg.del_alleles {
         // REF = anchor + deleted bases from FASTA; ALT = anchor.
@@ -2639,8 +2849,9 @@ fn emit_indels(
         let alt_str = (ref_base as char).to_string();
         emit_one_indel(
             site, agg, chr, pos1, &ref_str, &alt_str, *c, *f, total, mean_mq, ctx, out, annotate,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2658,7 +2869,7 @@ fn emit_one_indel(
     ctx: &EmitCtx,
     out: &mut Vec<u8>,
     annotate: &AnnotateSpec,
-) {
+) -> Result<()> {
     let args = ctx.args;
     // Per sample, a synthetic biallelic pileup: reference reads at quality 30,
     // indel reads at `indel_qual`, strands from the forward counts; the
@@ -2680,7 +2891,7 @@ fn emit_one_indel(
             continue;
         }
         kept_samples.push(si);
-        if s.depth == 0 {
+        if s.indel_depth == 0 {
             per_counts.push((0, 0, 0, 0));
             pls_all.extend([PL_MISSING; 3]);
             continue;
@@ -2701,9 +2912,7 @@ fn emit_one_indel(
                 .map(|(_, c, f)| (*c, *f))
                 .unwrap_or((0, 0))
         };
-        let ref_c = s.depth.saturating_sub(indel_c);
-        let ref_f_total: u32 = s.fwd_counts.iter().sum();
-        let ref_f = ref_f_total.saturating_sub(indel_f).min(ref_c);
+        let (ref_c, ref_f) = indel_reference_counts(s);
         bases.clear();
         bases.extend((0..ref_c).map(|i| pack_base(30, i >= ref_f, 0)));
         bases.extend((0..indel_c).map(|i| pack_base(indel_qual, i >= indel_f, 1)));
@@ -2731,6 +2940,22 @@ fn emit_one_indel(
         sample_af: None,
         prior_an_ac: None,
     };
+    let (ref_total, ref_fwd_total) = indel_reference_counts(agg);
+    if !matches!(args.stage, PileupOutput::Standard) {
+        return emit_candidate(
+            ctx,
+            out,
+            site,
+            call_site,
+            ref_str,
+            alt_str,
+            total,
+            mean_mq,
+            &[ref_total, indel_count],
+            &[ref_fwd_total, indel_fwd],
+            &[ref_total * 30, indel_count * u32::from(indel_qual)],
+        );
+    }
     let CallResult::Called {
         alleles_kept,
         qual: site_qual,
@@ -2740,20 +2965,13 @@ fn emit_one_indel(
         ..
     } = ctx.caller.call_site(&mut call_site)
     else {
-        return;
+        return Ok(());
     };
     let site_qual = site_qual.unwrap_or(0.0);
     let any_variant = alleles_kept.len() > 1;
     if args.variants_only && (!any_variant || site_qual < args.min_qual as f64) {
-        return;
+        return Ok(());
     }
-    let ref_total = total.saturating_sub(indel_count);
-    let ref_fwd_total: u32 = agg
-        .fwd_counts
-        .iter()
-        .sum::<u32>()
-        .saturating_sub(indel_fwd)
-        .min(ref_total);
     let ad = [ref_total, indel_count];
     let adf = [ref_fwd_total, indel_fwd];
     let info = site_info(total, mean_mq, &ad, &adf, agg.n_softclip, annotate, true);
@@ -2767,7 +2985,7 @@ fn emit_one_indel(
     for (k, &si) in kept_samples.iter().enumerate() {
         out.push(b'\t');
         let s = &site.per_sample[si];
-        if s.depth == 0 {
+        if s.indel_depth == 0 {
             push_empty_sample_col(out, annotate, n_alleles);
             continue;
         }
@@ -2787,7 +3005,7 @@ fn emit_one_indel(
             annotate,
             &alleles_kept,
             gts[k],
-            s.depth,
+            s.indel_depth,
             &counts,
             &fwd,
             &quals,
@@ -2797,6 +3015,18 @@ fn emit_one_indel(
         );
     }
     out.push(b'\n');
+    Ok(())
+}
+
+fn indel_reference_counts(s: &crate::bam::SampleSiteCounts) -> (u32, u32) {
+    let events = s
+        .ins_alleles
+        .iter()
+        .map(|&(_, c, f)| (c, f))
+        .chain(s.del_alleles.iter().map(|&(_, c, f)| (c, f)));
+    events.fold((s.indel_depth, s.indel_fwd), |(n, f), (alt, forward)| {
+        (n - alt, f - forward)
+    })
 }
 
 /// The repeat context of an indel anchored at `pos1`: `seq` is the inserted
@@ -3052,7 +3282,7 @@ fn emit_site_or_gvcf<W: Write>(
         }
         g.flush(direct_out)?;
     }
-    emit_site(site, overlapping_reads, ctx, buf);
+    emit_site(site, overlapping_reads, ctx, buf)?;
     Ok(true)
 }
 

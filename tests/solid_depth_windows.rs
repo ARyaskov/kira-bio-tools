@@ -94,6 +94,32 @@ impl Fixture {
         })
     }
 
+    fn with_clipped_duplicate() -> Self {
+        Self::with_reads(|fastq, sequence| {
+            let mut donor = sequence.to_vec();
+            let snv = SNVS[0];
+            donor[snv] = if sequence[snv] == b'A' { b'C' } else { b'A' };
+            let anchor = BOUNDARY - 25;
+            let clipped_start = BOUNDARY + 5;
+            let mut clipped = sequence[anchor..anchor + 150].to_vec();
+            for base in &mut clipped[..clipped_start - anchor] {
+                let index = b"ACGT"
+                    .iter()
+                    .position(|&expected| expected == *base)
+                    .unwrap();
+                *base = b"CGTA"[index];
+            }
+            write_read_with_quality(fastq, "unclipped", &donor[anchor..anchor + 150], ':');
+            write_read(fastq, "clipped", &clipped);
+            for (name, start) in [
+                ("independent-a", BOUNDARY - 130),
+                ("independent-b", BOUNDARY - 110),
+            ] {
+                write_read(fastq, name, &donor[start..start + 150]);
+            }
+        })
+    }
+
     fn command(&self, windows: &str, cap: &str) -> Command {
         self.command_threads(windows, cap, "1")
     }
@@ -150,8 +176,12 @@ impl Fixture {
 }
 
 fn write_read(fastq: &mut BufWriter<File>, name: &str, bases: &[u8]) {
+    write_read_with_quality(fastq, name, bases, 'I');
+}
+
+fn write_read_with_quality(fastq: &mut BufWriter<File>, name: &str, bases: &[u8], quality: char) {
     let sequence = std::str::from_utf8(bases).unwrap();
-    let quality = "I".repeat(bases.len());
+    let quality = quality.to_string().repeat(bases.len());
     writeln!(fastq, "@{name}\n{sequence}\n+\n{quality}").unwrap();
 }
 
@@ -217,6 +247,78 @@ fn capped_windows_preserve_duplicate_marking_and_tie_order() {
         SNVS.map(|pos| (pos + 1, 2, vec![0, 2]))
     );
     assert_eq!(windowed, whole);
+}
+
+#[test]
+fn uncapped_windows_mark_clipped_duplicates_before_splitting_coverage() {
+    let fixture = Fixture::with_clipped_duplicate();
+    let bam = fixture.directory.path().join("marked.bam");
+    let (unmarked, _) = fixture.solid("unmarked.vcf", "0", "0", None, false);
+    let (whole, _) = fixture.solid("whole-marked.vcf", "0", "0", Some(&bam), true);
+    let (windowed, log) = fixture.solid("windowed-marked.vcf", "1", "0", None, true);
+    assert!(log.contains("into 2 window(s)"), "{log}");
+
+    use noodles_sam::alignment::record::cigar::op::Kind;
+    let mut reader = noodles_bam::io::Reader::new(File::open(bam).unwrap());
+    let header = reader.read_header().unwrap();
+    let mut duplicates = Vec::new();
+    for record in reader.record_bufs(&header) {
+        let record = record.unwrap();
+        let name: &[u8] = record.name().unwrap().as_ref();
+        if name != b"unclipped" && name != b"clipped" {
+            continue;
+        }
+        let start = usize::from(record.alignment_start().unwrap());
+        let first_op = record.cigar().as_ref()[0];
+        let clip = if first_op.kind() == Kind::SoftClip {
+            first_op.len()
+        } else {
+            0
+        };
+        assert_eq!(start - clip, BOUNDARY - 24);
+        duplicates.push((start, clip, record.flags().is_duplicate()));
+    }
+    assert_eq!(
+        duplicates,
+        [(BOUNDARY - 24, 0, true), (BOUNDARY + 6, 30, false)]
+    );
+    assert_eq!(depth_and_ad(&unmarked), [(SNVS[0] + 1, 3, vec![0, 3])]);
+    assert_eq!(depth_and_ad(&whole), [(SNVS[0] + 1, 2, vec![0, 2])]);
+    assert_eq!(windowed, whole);
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn uncapped_window_duplicate_depth_matches_bcftools() {
+    let fixture = Fixture::with_clipped_duplicate();
+    let bam = fixture.directory.path().join("marked.bam");
+    fixture.solid("whole-marked.vcf", "0", "0", Some(&bam), true);
+    let (windowed, _) = fixture.solid("windowed-marked.vcf", "1", "0", None, true);
+    let bcftools = std::env::var_os("BCFTOOLS").unwrap_or_else(|| "bcftools".into());
+    let oracle = require_success(
+        Command::new(bcftools)
+            .args([
+                "mpileup",
+                "-B",
+                "-Q",
+                "13",
+                "-d",
+                "0",
+                "-a",
+                "FORMAT/DP,FORMAT/AD",
+                "-Ov",
+                "-f",
+            ])
+            .arg(&fixture.reference)
+            .arg(&bam)
+            .output()
+            .unwrap(),
+    );
+    let expected = depth_and_ad(&oracle.stdout);
+    assert!(expected.contains(&(SNVS[0] + 1, 2, vec![0, 2])));
+    let actual = depth_and_ad(&windowed);
+    assert_eq!(actual, [(SNVS[0] + 1, 2, vec![0, 2])]);
+    assert!(actual.iter().all(|site| expected.contains(site)));
 }
 
 #[test]

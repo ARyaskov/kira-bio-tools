@@ -87,9 +87,11 @@ impl Default for CallerOpts {
     }
 }
 
+static PL2P: std::sync::LazyLock<[f64; PL2P_SIZE]> = std::sync::LazyLock::new(init_pl2p);
+
 pub struct Caller {
     pub opts: CallerOpts,
-    pl2p: [f64; PL2P_SIZE],
+
     log_theta_snv: f64,
     log_theta_indel: f64,
 }
@@ -176,21 +178,18 @@ impl Caller {
             .prior_alleles
             .unwrap_or_else(|| total_alleles(n_samples, &opts));
         let a_m = watterson_factor(n_total);
-        let scaled_snv = (opts.theta * a_m).min(0.99);
-        let scaled_indel = (opts.indel_theta * a_m).min(0.99);
-        let log_theta_snv = if scaled_snv > 0.0 {
-            scaled_snv.ln()
-        } else {
-            f64::NEG_INFINITY
+        let log_prior = |theta: f64| {
+            if theta == 0.0 {
+                0.0
+            } else {
+                (theta * a_m).min(0.99).ln()
+            }
         };
-        let log_theta_indel = if scaled_indel > 0.0 {
-            scaled_indel.ln()
-        } else {
-            f64::NEG_INFINITY
-        };
+        let log_theta_snv = log_prior(opts.theta);
+        let log_theta_indel = log_prior(opts.indel_theta);
         Self {
             opts,
-            pl2p: init_pl2p(),
+
             log_theta_snv,
             log_theta_indel,
         }
@@ -281,7 +280,7 @@ impl Caller {
             set_pdg_row(
                 &mut site.pls[si * n_gt..(si + 1) * n_gt],
                 &mut pdg[si * n_gt..(si + 1) * n_gt],
-                &self.pl2p,
+                &PL2P,
                 n_als,
                 site.unseen,
             );

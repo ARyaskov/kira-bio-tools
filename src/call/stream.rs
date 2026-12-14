@@ -86,6 +86,9 @@ impl Default for CallConfig {
 impl CallConfig {
     /// Reject ploidy the callers cannot honour, rather than silently calling diploid.
     pub fn validate(&self) -> Result<()> {
+        if !self.theta.is_finite() || self.theta < 0.0 {
+            bail!("call: prior must be finite and non-negative");
+        }
         if !self.consensus_threshold.is_finite() || !(0.0..=1.0).contains(&self.consensus_threshold)
         {
             bail!("call: --pval-threshold must be between 0 and 1");
@@ -393,6 +396,36 @@ impl<W: Write> CallStream<W> {
 
     pub fn into_inner(self) -> W {
         self.out
+    }
+}
+
+impl CallStream<Vec<u8>> {
+    pub(crate) fn take_header(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
+
+    pub(crate) fn call_evidence(
+        &self,
+        rec: &VcfRecord,
+        evidence: super::mcall::CallSite,
+    ) -> Result<Option<String>> {
+        if self.cfg.mode == CallMode::Consensus {
+            return super::consensus::call_record(rec, &self.selected, &self.cfg, &self.hdr);
+        }
+        let site = SiteCtx {
+            families: &self.families,
+            groups: self.groups.as_deref(),
+            hdr: &self.hdr,
+        };
+        Ok(call_record_mcall(
+            rec,
+            &self.selected,
+            &self.cfg,
+            self.ploidies_at(rec).as_deref(),
+            &site,
+            Some(evidence),
+        )?
+        .map(|(line, _)| line))
     }
 }
 
@@ -785,7 +818,7 @@ fn call_record(
     site: &SiteCtx<'_>,
 ) -> Result<Option<(String, bool)>> {
     if cfg.mode == CallMode::Multiallelic {
-        return call_record_mcall(rec, selected, cfg, ploidies, site);
+        return call_record_mcall(rec, selected, cfg, ploidies, site, None);
     }
     legacy_out(super::consensus::call_record(rec, selected, cfg, site.hdr))
 }
@@ -796,6 +829,7 @@ fn call_record_mcall(
     cfg: &CallConfig,
     ploidies: Option<&[u8]>,
     site_ctx: &SiteCtx<'_>,
+    prepared: Option<super::mcall::CallSite>,
 ) -> Result<Option<(String, bool)>> {
     use crate::call::mcall::{CallResult, CallSite, PL_MISSING, PL_VECTOR_END};
     use crate::call::{Caller, CallerOpts};
@@ -812,75 +846,94 @@ fn call_record_mcall(
         .map(String::from)
         .collect();
     let n_als = 1 + raw_alts.len();
-    let n_gt = n_als * (n_als + 1) / 2;
-    let unseen = raw_alts
-        .iter()
-        .position(|a| is_unseen_allele(a))
-        .map(|i| i + 1);
-
     let format_keys: Vec<&str> = rec.format.as_deref().unwrap_or("").split(':').collect();
-    let pl_idx = format_keys.iter().position(|k| *k == "PL");
     let n_smpl = selected.len();
-    if n_smpl == 0 || pl_idx.is_none() {
-        return legacy_out(call_record_legacy(rec, selected, cfg, ploidies));
-    }
-    let pl_idx = pl_idx.unwrap();
-
-    let mut pls: Vec<i32> = vec![0; n_smpl * n_gt];
-    for (out_i, &si) in selected.iter().enumerate() {
-        let sval = rec.samples.get(si).map(|s| s.as_str()).unwrap_or(".");
-        let parts: Vec<&str> = sval.split(':').collect();
-        let pl_str = parts.get(pl_idx).copied().unwrap_or(".");
-        let row = &mut pls[out_i * n_gt..(out_i + 1) * n_gt];
-        if pl_str == "." {
-            for v in row.iter_mut() {
-                *v = PL_MISSING;
-            }
-            continue;
-        }
-        let parsed: Vec<i32> = pl_str
-            .split(',')
-            .map(|s| s.parse::<i32>().unwrap_or(PL_MISSING))
-            .collect();
-        let ploidy = sample_ploidy(cfg, ploidies, out_i);
-        for v in row.iter_mut() {
-            *v = PL_VECTOR_END;
-        }
-        if ploidy == 1 && parsed.len() == n_als {
-            // Haploid PL (a kira extension; bcftools expects diploid PLs):
-            // one value per allele at the homozygous indices, heterozygotes
-            // as good as absent.
-            for v in row.iter_mut() {
-                *v = 255;
-            }
-            for (a, v) in parsed.iter().enumerate() {
-                row[crate::call::math::gt_index(a, a)] = *v;
-            }
-        } else {
-            for (i, v) in parsed.iter().enumerate().take(n_gt) {
-                row[i] = *v;
-            }
-        }
-    }
-
-    let is_indel = rec.ref_allele.len() > 1
-        || raw_alts
+    let mut site = if let Some(site) = prepared {
+        anyhow::ensure!(
+            site.n_samples == n_smpl && site.n_alleles == n_als,
+            "inconsistent pileup likelihoods"
+        );
+        site
+    } else {
+        let n_gt = n_als * (n_als + 1) / 2;
+        let unseen = raw_alts
             .iter()
-            .any(|a| !a.starts_with('<') && a.len() != rec.ref_allele.len());
-    let info_items = split_info(&rec.info);
-    // QS is a Float tag: single precision, like bcftools' qsum.
-    let qs = info_value(&info_items, "QS").map(|v| {
-        v.split(',')
-            .map(|s| s.trim().parse::<f32>().unwrap_or(0.0) as f64)
-            .collect::<Vec<f64>>()
-    });
-    let prior_an_ac = cfg
-        .prior_freqs
-        .as_ref()
-        .and_then(|spec| prior_counts(spec, &info_items, n_als, n_smpl));
-    let sample_af = site_ctx
-        .groups
-        .map(|_| group_fractions(rec, selected, &format_keys, &cfg.group_tag, n_als));
+            .position(|a| is_unseen_allele(a))
+            .map(|i| i + 1);
+
+        let pl_idx = format_keys.iter().position(|k| *k == "PL");
+        if n_smpl == 0 || pl_idx.is_none() {
+            return legacy_out(call_record_legacy(rec, selected, cfg, ploidies));
+        }
+        let pl_idx = pl_idx.unwrap();
+
+        let mut pls: Vec<i32> = vec![0; n_smpl * n_gt];
+        for (out_i, &si) in selected.iter().enumerate() {
+            let sval = rec.samples.get(si).map(|s| s.as_str()).unwrap_or(".");
+            let parts: Vec<&str> = sval.split(':').collect();
+            let pl_str = parts.get(pl_idx).copied().unwrap_or(".");
+            let row = &mut pls[out_i * n_gt..(out_i + 1) * n_gt];
+            if pl_str == "." {
+                for v in row.iter_mut() {
+                    *v = PL_MISSING;
+                }
+                continue;
+            }
+            let parsed: Vec<i32> = pl_str
+                .split(',')
+                .map(|s| s.parse::<i32>().unwrap_or(PL_MISSING))
+                .collect();
+            let ploidy = sample_ploidy(cfg, ploidies, out_i);
+            for v in row.iter_mut() {
+                *v = PL_VECTOR_END;
+            }
+            if ploidy == 1 && parsed.len() == n_als {
+                // Haploid PL (a kira extension; bcftools expects diploid PLs):
+                // one value per allele at the homozygous indices, heterozygotes
+                // as good as absent.
+                for v in row.iter_mut() {
+                    *v = 255;
+                }
+                for (a, v) in parsed.iter().enumerate() {
+                    row[crate::call::math::gt_index(a, a)] = *v;
+                }
+            } else {
+                for (i, v) in parsed.iter().enumerate().take(n_gt) {
+                    row[i] = *v;
+                }
+            }
+        }
+
+        let is_indel = rec.ref_allele.len() > 1
+            || raw_alts
+                .iter()
+                .any(|a| !a.starts_with('<') && a.len() != rec.ref_allele.len());
+        let info_items = split_info(&rec.info);
+        // QS is a Float tag: single precision, like bcftools' qsum.
+        let qs = info_value(&info_items, "QS").map(|v| {
+            v.split(',')
+                .map(|s| s.trim().parse::<f32>().unwrap_or(0.0) as f64)
+                .collect::<Vec<f64>>()
+        });
+        let prior_an_ac = cfg
+            .prior_freqs
+            .as_ref()
+            .and_then(|spec| prior_counts(spec, &info_items, n_als, n_smpl));
+        let sample_af = site_ctx
+            .groups
+            .map(|_| group_fractions(rec, selected, &format_keys, &cfg.group_tag, n_als));
+        CallSite {
+            n_samples: n_smpl,
+            n_alleles: n_als,
+            pls,
+            is_indel,
+            depths: None,
+            qs,
+            unseen,
+            sample_af,
+            prior_an_ac,
+        }
+    };
     // bcftools sizes the Watterson prior as if every sample had the ploidy
     // file's maximum ploidy.
     let max_ploidy = cfg
@@ -905,18 +958,6 @@ fn call_record_mcall(
         ..CallerOpts::default()
     };
     let caller = Caller::new(opts, n_smpl);
-    let mut site = CallSite {
-        n_samples: n_smpl,
-        n_alleles: n_als,
-        pls,
-        is_indel,
-        depths: None,
-        qs,
-        unseen,
-        sample_af,
-        prior_an_ac,
-    };
-
     let result = caller.call_site(&mut site);
     match result {
         CallResult::Skip => Ok(None),

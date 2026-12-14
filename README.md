@@ -286,6 +286,13 @@ Commands: `query`, `cnv`.
   output VCF means), `--call-ploidy <0|1|2>`, `--call-ploidy-file`,
   `--call-consensus`, `--call-annotate <GQ[,GP]>`, `--call-prior`.
 
+  With `--call`, the chosen caller receives unfiltered candidate likelihoods
+  after read and base quality checks. The multiallelic caller uses the original
+  PL and normalized QS values. Set `--call-prior 0` to disable its prior penalty.
+  Use `--call --legacy-call` for the previous diploid preselection step.
+  In native pileup, overlapping mates count once for indels. Conflicting
+  events and low-quality anchors or inserted bases do not support an allele.
+
   Memory: `--window-mb <MB>` processes the genome in reference windows instead
   of holding every alignment at once, with `--window-tmpdir` for the spill
   directory. The default (0) is fastest but peak memory scales with the input.

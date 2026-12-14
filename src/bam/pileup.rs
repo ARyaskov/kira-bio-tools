@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 use std::collections::VecDeque;
 
 use crate::bam::pos_filter::InterestingMap;
+use crate::fx::FxHashMap;
 
 /// CIGAR ops, inline for typical short reads (one heap block for long ones).
 pub type CigarOps = SmallVec<[(Kind, u32); 8]>;
@@ -37,6 +38,8 @@ pub struct SampleSiteCounts {
     /// Reads with a base at this position before any quality filter
     /// (bcftools' raw depth, INFO/DP).
     pub raw_depth: u32,
+    pub indel_depth: u32,
+    pub indel_fwd: u32,
     /// Insertions after this position: (sequence, count, forward count).
     pub ins_alleles: Vec<(String, u32, u32)>,
     /// Deletions after this position: (length, count, forward count).
@@ -60,6 +63,8 @@ impl SampleSiteCounts {
         self.obs.clear();
         self.obs_src.clear();
         self.raw_depth = 0;
+        self.indel_depth = 0;
+        self.indel_fwd = 0;
         self.ins_alleles.clear();
         self.del_alleles.clear();
     }
@@ -88,6 +93,8 @@ impl PileupSite {
             }
             a.mq_sum += s.mq_sum;
             a.n_softclip += s.n_softclip;
+            a.indel_depth += s.indel_depth;
+            a.indel_fwd += s.indel_fwd;
             for (seq, c, f) in &s.ins_alleles {
                 if let Some(e) = a.ins_alleles.iter_mut().find(|(s, _, _)| s == seq) {
                     e.1 += c;
@@ -164,6 +171,7 @@ pub struct LiveRead {
     /// BAQ has been applied (bcftools realigns a read once, lazily).
     pub realigned: bool,
     overlap_processed: bool,
+    fragment_id: u64,
     /// `NM` tag (edit distance), -1 when absent.
     pub nm: i32,
     /// Stored `BQ` tag (BAQ offsets from `samtools calmd`), applied instead
@@ -264,6 +272,7 @@ impl LiveRead {
             mate_pos,
             realigned: false,
             overlap_processed: false,
+            fragment_id: 0,
             nm: -1,
             bq_tag: None,
             baq_delta: None,
@@ -585,7 +594,7 @@ fn overlap_runs(
 /// that is already there (`bcftools mpileup` default; `-x` disables).
 /// Like htslib's `overlap_push`, only proper pairs with a mapped mate on
 /// the same contig take part.
-fn fold_overlap(live: &mut VecDeque<LiveRead>, lr: &mut LiveRead) {
+fn fold_overlap(live: &mut VecDeque<LiveRead>, lr: &mut LiveRead, fragment_id: &mut u64) {
     if !lr.overlap_processed
         && lr.flags & 0x2 != 0
         && lr.mate_pos != u32::MAX
@@ -602,13 +611,21 @@ fn fold_overlap(live: &mut VecDeque<LiveRead>, lr: &mut LiveRead) {
         if let Some(mate) = mate {
             tweak_overlap_quality(mate, lr);
             lr.overlap_processed = true;
+            *fragment_id += 1;
+            mate.fragment_id = *fragment_id;
+            lr.fragment_id = *fragment_id;
         }
     }
 }
 
-fn push_live(live: &mut VecDeque<LiveRead>, mut lr: LiveRead, overlaps: bool) {
+fn push_live(
+    live: &mut VecDeque<LiveRead>,
+    mut lr: LiveRead,
+    overlaps: bool,
+    fragment_id: &mut u64,
+) {
     if overlaps {
-        fold_overlap(live, &mut lr);
+        fold_overlap(live, &mut lr, fragment_id);
     }
     live.push_back(lr);
 }
@@ -633,6 +650,7 @@ pub struct EngineOpts {
     pub min_mq: u8,
     pub min_bq: u8,
     pub skip_indels: bool,
+    pub native_indel_counts: bool,
     /// Merge overlapping mates so a fragment counts once.
     pub overlaps: bool,
     /// `--max-BQ`: cap on the (neighbour-adjusted) base quality.
@@ -663,6 +681,7 @@ impl EngineOpts {
             min_mq,
             min_bq,
             skip_indels,
+            native_indel_counts: true,
             overlaps,
             max_bq: None,
             delta_bq: None,
@@ -727,7 +746,7 @@ fn observe(
     cur_pos: u32,
     opts: &EngineOpts,
     site: &mut PileupSite,
-) {
+) -> bool {
     lr.seek(cur_pos);
     if let Some((b, q_raw, qi)) = lr.base_at_cursor(cur_pos) {
         let s = &mut site.per_sample[lr.sample_idx];
@@ -766,26 +785,119 @@ fn observe(
             }
         }
     }
-    if opts.skip_indels {
-        return;
+    opts.native_indel_counts && !opts.skip_indels && lr.indel_after_cursor(cur_pos).is_some()
+}
+
+#[derive(Clone, Copy)]
+enum IndelAllele<'a> {
+    Reference,
+    Insertion(&'a [u8]),
+    Deletion(u32),
+}
+
+impl PartialEq for IndelAllele<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Reference, Self::Reference) => true,
+            (Self::Insertion(a), Self::Insertion(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Deletion(a), Self::Deletion(b)) => a == b,
+            _ => false,
+        }
     }
-    let f = u32::from(!lr.is_reverse());
-    let s = &mut site.per_sample[lr.sample_idx];
-    match lr.indel_after_cursor(cur_pos) {
-        Some(IndelEvent::Ins(seq)) => {
+}
+
+struct IndelObservation<'a> {
+    allele: IndelAllele<'a>,
+    anchor_quality: u8,
+    usable: bool,
+    forward: bool,
+}
+
+fn indel_observation<'a>(
+    lr: &'a LiveRead,
+    pos: u32,
+    opts: &EngineOpts,
+) -> Option<IndelObservation<'a>> {
+    let (base, raw_quality, qi) = lr.base_at_cursor(pos)?;
+    base_to_idx(base)?;
+    let qual = lr.qual();
+    let anchor_quality = if opts.delta_bq.is_some() || opts.max_bq.is_some() {
+        adjusted_baseq(qual, qi, opts.delta_bq, opts.max_bq)
+    } else {
+        raw_quality
+    };
+    let (allele, usable) = match lr.indel_after_cursor(pos) {
+        Some(IndelEvent::Ins(bases)) => (
+            IndelAllele::Insertion(bases),
+            lr.cigar_pairs[lr.cur_op as usize + 1].1 as usize == bases.len()
+                && bases.iter().enumerate().all(|(offset, &base)| {
+                    base_to_idx(base).is_some()
+                        && adjusted_baseq(qual, qi + 1 + offset, opts.delta_bq, opts.max_bq)
+                            >= opts.min_bq
+                }),
+        ),
+        Some(IndelEvent::Del(length)) => (IndelAllele::Deletion(length), length > 0),
+        None => {
+            let (_, length) = lr.cigar_pairs[lr.cur_op as usize];
+            if pos + 1 == lr.cur_r + length
+                && !lr
+                    .cigar_pairs
+                    .get(lr.cur_op as usize + 1)
+                    .is_some_and(|&(kind, len)| is_aligned(kind) && len > 0)
+            {
+                return None;
+            }
+            (IndelAllele::Reference, true)
+        }
+    };
+    Some(IndelObservation {
+        allele,
+        anchor_quality,
+        usable: usable && anchor_quality >= opts.min_bq,
+        forward: !lr.is_reverse(),
+    })
+}
+
+fn merge_indel_observations<'a>(
+    first: Option<IndelObservation<'a>>,
+    second: Option<IndelObservation<'a>>,
+) -> Option<IndelObservation<'a>> {
+    match (first, second) {
+        (Some(a), Some(b)) if a.allele == b.allele => {
+            if (a.usable, a.anchor_quality) >= (b.usable, b.anchor_quality) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(_), Some(_)) => None,
+        (a, b) => a.or(b),
+    }
+}
+
+fn count_indel_observation(s: &mut SampleSiteCounts, observation: IndelObservation<'_>) {
+    let f = u32::from(observation.forward);
+    s.indel_depth += 1;
+    s.indel_fwd += f;
+    match observation.allele {
+        IndelAllele::Reference => {}
+        IndelAllele::Insertion(seq) => {
             if let Some(e) = s
                 .ins_alleles
                 .iter_mut()
-                .find(|(k, _, _)| k.as_bytes() == seq)
+                .find(|(k, _, _)| k.as_bytes().eq_ignore_ascii_case(seq))
             {
                 e.1 += 1;
                 e.2 += f;
             } else {
-                s.ins_alleles
-                    .push((String::from_utf8_lossy(seq).into_owned(), 1, f));
+                let sequence = seq
+                    .iter()
+                    .map(|base| char::from(base.to_ascii_uppercase()))
+                    .collect();
+                s.ins_alleles.push((sequence, 1, f));
             }
         }
-        Some(IndelEvent::Del(l)) => {
+        IndelAllele::Deletion(l) => {
             if let Some(e) = s.del_alleles.iter_mut().find(|(k, _, _)| *k == l) {
                 e.1 += 1;
                 e.2 += f;
@@ -793,7 +905,37 @@ fn observe(
                 s.del_alleles.push((l, 1, f));
             }
         }
-        None => {}
+    }
+}
+
+fn collect_indel_support(
+    reads: &[LiveRead],
+    site: &mut PileupSite,
+    opts: &EngineOpts,
+    mates: &mut FxHashMap<u64, (usize, Option<usize>)>,
+) {
+    mates.clear();
+    if opts.overlaps {
+        for (i, read) in reads.iter().enumerate().filter(|(_, r)| r.fragment_id != 0) {
+            mates
+                .entry(read.fragment_id)
+                .and_modify(|(_, second)| *second = Some(i))
+                .or_insert((i, None));
+        }
+    }
+    for (i, read) in reads.iter().enumerate() {
+        let mate = match mates.get(&read.fragment_id) {
+            Some(&(first, _)) if first != i => continue,
+            Some(&(_, second)) => second.map(|index| &reads[index]),
+            None => None,
+        };
+        let observation = merge_indel_observations(
+            indel_observation(read, site.pos, opts),
+            mate.and_then(|mate| indel_observation(mate, site.pos, opts)),
+        );
+        if let Some(observation) = observation.filter(|observation| observation.usable) {
+            count_indel_observation(&mut site.per_sample[read.sample_idx], observation);
+        }
     }
 }
 
@@ -871,6 +1013,8 @@ where
     let mut live: VecDeque<LiveRead> = VecDeque::new();
     let mut site = PileupSite::default();
     let mut pool: Vec<u32> = Vec::new();
+    let mut indel_mates = FxHashMap::default();
+    let mut fragment_id = 0;
     let mut cur_ref: i32 = -1;
     let mut cur_pos: u32 = 0;
 
@@ -896,7 +1040,12 @@ where
             let Some((idx, rid, p)) = pick else { break };
             cur_ref = rid;
             cur_pos = p;
-            push_live(&mut live, next[idx].take().unwrap(), overlaps);
+            push_live(
+                &mut live,
+                next[idx].take().unwrap(),
+                overlaps,
+                &mut fragment_id,
+            );
             next[idx] = sources[idx].next_read(opts, idx);
             continue;
         }
@@ -937,7 +1086,7 @@ where
                         }
                         if !drop {
                             pool[i] += 1;
-                            push_live(&mut live, r, overlaps);
+                            push_live(&mut live, r, overlaps, &mut fragment_id);
                         }
                     } else {
                         break;
@@ -948,7 +1097,12 @@ where
             for i in 0..n_samples {
                 while let Some(lr) = &next[i] {
                     if lr.ref_id as i32 == cur_ref && lr.ref_start <= cur_pos {
-                        push_live(&mut live, next[i].take().unwrap(), overlaps);
+                        push_live(
+                            &mut live,
+                            next[i].take().unwrap(),
+                            overlaps,
+                            &mut fragment_id,
+                        );
                         next[i] = sources[i].next_read(opts, i);
                     } else {
                         break;
@@ -959,7 +1113,7 @@ where
 
         if overlaps {
             for read in next.iter_mut().flatten() {
-                fold_overlap(&mut live, read);
+                fold_overlap(&mut live, read, &mut fragment_id);
             }
         }
         live.retain(|lr| lr.ref_end() > cur_pos);
@@ -967,8 +1121,12 @@ where
         if let Some(h) = hook.as_mut() {
             h(live.make_contiguous(), cur_ref as usize, cur_pos);
         }
+        let mut has_indel = false;
         for (i, lr) in live.iter_mut().enumerate() {
-            observe(lr, i as u32, cur_pos, opts, &mut site);
+            has_indel |= observe(lr, i as u32, cur_pos, opts, &mut site);
+        }
+        if has_indel {
+            collect_indel_support(live.make_contiguous(), &mut site, opts, &mut indel_mates);
         }
         if site.total_depth() > 0 || (opts.emit_covered && !live.is_empty()) {
             // Every live read starts at or before `cur_pos` and ends after it.

@@ -108,6 +108,14 @@ pub struct SolidArgs {
     #[arg(long = "call", default_value_t = false)]
     pub call: bool,
 
+    #[arg(
+        long,
+        requires = "call",
+        help = "Apply the historical diploid candidate caller before the requested caller"
+    )]
+    #[serde(default = "legacy_manifest", skip_serializing_if = "is_legacy")]
+    pub legacy_call: bool,
+
     /// Ploidy for the call stage: 1 (haploid), 2 (diploid) or 0 (no call).
     /// Ignored unless `--call` is set.
     #[arg(long = "call-ploidy", value_name = "N", default_value_t = 2)]
@@ -175,9 +183,38 @@ fn read_profile(value: &str) -> Result<String, String> {
     std::fs::read_to_string(value).map_err(|e| e.to_string())
 }
 
+fn legacy_manifest() -> bool {
+    true
+}
+
+fn is_legacy(value: &bool) -> bool {
+    *value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_manifests_retain_their_call_stage() {
+        let args = SolidArgs::try_parse_from([
+            "solid",
+            "--aligner-ref",
+            "ref.fa",
+            "--aligner-r1",
+            "r1.fq",
+            "--call",
+            "-o",
+            "out.vcf",
+        ])
+        .unwrap();
+        let mut manifest = serde_json::to_value(&args).unwrap();
+        assert_eq!(manifest["legacy_call"], false);
+        manifest.as_object_mut().unwrap().remove("legacy_call");
+        let legacy: SolidArgs = serde_json::from_value(manifest.clone()).unwrap();
+        assert!(legacy.legacy_call);
+        assert_eq!(serde_json::to_value(legacy).unwrap(), manifest);
+    }
 
     #[test]
     fn mapping_quality_must_fit_in_one_byte() {
