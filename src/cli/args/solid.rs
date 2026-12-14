@@ -12,6 +12,14 @@ use clap::Parser;
 pub struct SolidArgs {
     #[arg(
         long,
+        value_name = "JSON",
+        help = "Write alignment provenance and insert model to a new file"
+    )]
+    #[serde(skip)]
+    pub aligner_report: Option<PathBuf>,
+
+    #[arg(
+        long,
         help = "Build both minimizer tables for reads of 500 bases or longer"
     )]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

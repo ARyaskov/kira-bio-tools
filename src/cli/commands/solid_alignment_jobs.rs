@@ -196,6 +196,10 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         args.window_mb > 0 && args.mpileup_max_depth > 0 && args.export_jobs.is_none(),
         "paired alignment jobs require a positive window and max-depth"
     );
+    ensure!(
+        args.aligner_report.is_none(),
+        "--aligner-report is only available for local solid runs"
+    );
     solid::build_call_config(&args)?;
     solid::build_mpileup_args(&args)?;
     let r2 = args

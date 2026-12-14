@@ -457,3 +457,34 @@ fn exported_bam_survives_independent_md_and_cram_checks() {
         expected
     );
 }
+
+#[test]
+fn report_identifies_reference_and_captured_settings() {
+    let f = Fixture::new();
+    let report = f.directory.path().join("settings.json");
+    let output = f.directory.path().join("out.vcf");
+    let mut cmd = f.command("1", "0");
+    cmd.arg("--aligner-report")
+        .arg(&report)
+        .arg("-o")
+        .arg(output)
+        .env("KIRA_K_HITS", "7");
+    require_success(cmd.output().unwrap());
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(data["settings"]["knobs"]["KIRA_K_HITS"], "7");
+    assert_eq!(data["settings"]["long"], serde_json::Value::Null);
+    assert_eq!(
+        data["settings"]["contigs"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(
+        data["settings"]["pipeline"]
+            .as_str()
+            .unwrap()
+            .contains("seed_occ_cap=7 ")
+    );
+    assert!(!cmd.output().unwrap().status.success());
+}

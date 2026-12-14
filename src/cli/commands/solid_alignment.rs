@@ -28,7 +28,7 @@ pub(super) fn tuning_fingerprint() -> Result<String> {
             | "KIRA_HOT_CACHE_MAX_OCCS" => continue,
             _ => {}
         }
-        match std::env::var(knob.name) {
+        match kira_ls_aligner::knobs::value(knob.name) {
             Ok(value) => tuning.push((knob.name, value)),
             Err(std::env::VarError::NotPresent) => {}
             Err(e) => return Err(e).with_context(|| format!("read {}", knob.name)),
@@ -87,12 +87,12 @@ impl BatchAligner {
                 .collect();
             pipeline_cfg.set_alt_mask(mask.iter().any(|&alt| alt).then(|| mask.into()));
         }
-        let hot_n = std::env::var("KIRA_HOT_CACHE_N")
+        let hot_n = kira_ls_aligner::knobs::value("KIRA_HOT_CACHE_N")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(50_000);
         if hot_n > 0 {
-            let max_occs = std::env::var("KIRA_HOT_CACHE_MAX_OCCS")
+            let max_occs = kira_ls_aligner::knobs::value("KIRA_HOT_CACHE_MAX_OCCS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8_000_000);

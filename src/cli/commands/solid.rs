@@ -68,13 +68,14 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
 
     // ── 2. Align → records, batch by batch, no SAM text ─────────────────────
     let t = std::time::Instant::now();
+    let report = alignment_report(&args, &aligner, &index)?;
     let has_long = index.has_long_table();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
     let dump_bam = std::env::var("KIRA_SOLID_DUMP_BAM").ok();
     let measure_lengths = nm_weight_enabled(&args);
     let mut records: Vec<RecordBuf> = Vec::new();
-    aligner
-        .align_streaming(index, &reads, |batch| {
+    let model = aligner
+        .align_streaming_with_model(index, &reads, |batch| {
             validate_lengths(&batch, has_long)?;
             super::solid_records::append_batch_with_tags(
                 batch,
@@ -86,6 +87,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             )
         })
         .context("alignment")?;
+    finish_report(report, model)?;
     let mut lengths = ReadLengths::default();
     if measure_lengths {
         lengths.observe(&records);
@@ -168,6 +170,73 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         args.output.display(),
         t.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+type Report = Option<(std::path::PathBuf, serde_json::Value)>;
+
+fn alignment_report(
+    args: &SolidArgs,
+    aligner: &kira_ls_aligner::aligner_core::Aligner,
+    index: &Index,
+) -> Result<Report> {
+    use super::solid_jobs::hex_digest;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let Some(path) = &args.aligner_report else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        path != &args.output && !path.try_exists()?,
+        "alignment report needs a new, separate output file"
+    );
+    let contigs: Vec<_> = index.reference.sequences.iter().enumerate().map(|(id, seq)| {
+        let bases = index.ref_bases(id);
+        Ok(json!({"name":seq.name, "length":bases.len(), "sha256":hex_digest(&Sha256::digest(bases))?}))
+    }).collect::<Result<_>>()?;
+    let cfg = aligner.config();
+    let knobs: std::collections::BTreeMap<_, _> = kira_ls_aligner::knobs::KNOBS
+        .iter()
+        .filter(|k| k.name != "KIRA_INDEX_TMPDIR")
+        .map(|k| {
+            (
+                k.name,
+                kira_ls_aligner::knobs::value(k.name).unwrap_or_else(|_| k.default.to_owned()),
+            )
+        })
+        .collect();
+    let mut alt: Vec<_> = cfg.alt_contigs.iter().flat_map(|a| a.iter()).collect();
+    alt.sort();
+    let settings = json!({
+        "contigs":contigs, "alt_contigs":alt,
+        "short":[index.short.k,index.short.w,index.short.max_occ],
+        "long":index.has_long_table().then_some([index.long.k,index.long.w,index.long.max_occ]),
+        "knobs":knobs, "insert_prior":args.aligner_insert_size,
+        "paired":args.aligner_r2.is_some(),
+        "mapq_profile_sha256":args.aligner_mapq_calibration.as_ref().map(|text| hex_digest(&Sha256::digest(text.as_bytes()))).transpose()?,
+        "pipeline":kira_ls_aligner::aligner_core::config_fingerprint(&cfg.pipeline, cfg.threads, cfg.batch_bases),
+        "backend":format!("{:?}", kira_ls_aligner::simd::detect_cached()),
+        "kira_bt":env!("CARGO_PKG_VERSION"),"algorithm":kira_ls_aligner::VERSION
+    });
+    let digest = hex_digest(&Sha256::digest(serde_json::to_vec(&settings)?))?;
+    Ok(Some((
+        path.clone(),
+        json!({"settings":settings,"settings_sha256":digest}),
+    )))
+}
+
+fn finish_report(
+    report: Report,
+    model: kira_ls_aligner::pipeline::pairing::PairedConfig,
+) -> Result<()> {
+    if let Some((path, mut data)) = report {
+        if model.is_paired() {
+            data["insert_model"] = serde_json::json!({"min":model.insert_min,"max":model.insert_max,"mean":model.insert_mean,"sd":model.insert_sd,"fitted":model.estimator_locked});
+        }
+        let mut file = File::create_new(path).context("create alignment report")?;
+        serde_json::to_writer_pretty(&mut file, &data)?;
+        file.flush()?;
+    }
     Ok(())
 }
 
@@ -435,6 +504,7 @@ fn run_windowed(
 
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
+    let report = alignment_report(args, &aligner, &index)?;
     let has_long = index.has_long_table();
     let header_bytes = aligner.sam_header_bytes(&index).context("SAM header")?;
     let header = parse_header(&header_bytes)?;
@@ -456,8 +526,8 @@ fn run_windowed(
         let batch_buf = &mut batch_records;
         let total_ref = &mut total;
         let lengths_ref = &mut lengths;
-        aligner
-            .align_streaming(index, reads, move |batch| {
+        let model = aligner
+            .align_streaming_with_model(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
                 validate_lengths(&batch, has_long)?;
@@ -486,6 +556,7 @@ fn run_windowed(
                 Ok(())
             })
             .context("alignment")?;
+        finish_report(report, model)?;
     }
     drop(batch_records);
     let unplaced = spiller.unplaced_records();

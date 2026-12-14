@@ -612,7 +612,7 @@ fn fingerprint_file(mut file: File) -> Result<String> {
     }
 }
 
-fn hex_digest(bytes: &[u8]) -> Result<String> {
+pub(super) fn hex_digest(bytes: &[u8]) -> Result<String> {
     let mut digest = String::with_capacity(64);
     for byte in bytes {
         write!(digest, "{byte:02x}")?;
