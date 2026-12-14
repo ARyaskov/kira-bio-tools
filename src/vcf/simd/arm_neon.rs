@@ -15,7 +15,7 @@ const MAX_TABS: usize = 138;
 /// always available; the caller only has to be compiling for aarch64.
 #[target_feature(enable = "neon")]
 pub unsafe fn parse_vcf_line_simd(line: &[u8]) -> Option<VcfFieldsFull<'_>> {
-    if line.len() < 20 {
+    if line.len() < 15 {
         return None;
     }
 
@@ -88,7 +88,7 @@ pub unsafe fn parse_vcf_line_simd(line: &[u8]) -> Option<VcfFieldsFull<'_>> {
 /// always available; the caller only has to be compiling for aarch64.
 #[target_feature(enable = "neon")]
 pub unsafe fn parse_vcf_fields_neon(line: &[u8]) -> Option<VcfFields<'_>> {
-    if line.len() < 20 {
+    if line.len() < 15 {
         return None;
     }
 

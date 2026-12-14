@@ -6,8 +6,9 @@ use crate::annotate::cpu_v2::{
 };
 use crate::cli::args::{AnnotateArgs, AnnotateIndexArgs, AnnotateServeArgs, DbBuildArgs};
 use anyhow::{Context, Result};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "gpu")]
 use std::time::Instant;
@@ -16,7 +17,10 @@ use std::time::Instant;
 mod intervals;
 
 pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
-    let mut input_path = resolve_input_path(&args.input, args.cache_plain)?;
+    let input_cache = resolve_cached_input(&args.input, args.cache_plain)?;
+    let mut input_path = input_cache
+        .as_ref()
+        .map_or_else(|| args.input.clone(), |cache| cache.path.clone());
     let mut extra_header_lines = read_header_lines(args.header_lines.as_deref())?;
     for h in &args.header_line {
         let trimmed = h.trim();
@@ -99,46 +103,12 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
         args.force_build_ktile,
     );
 
-    let annotations = args.annotations.as_ref();
-    let ani_path = if let Some(ani) = &args.ani {
-        ani.clone()
-    } else if let Some(ann) = annotations {
-        if ann.extension().unwrap_or_default() == "ani" {
-            ann.clone()
-        } else {
-            let mut p = ann.clone();
-            p.set_extension("ani");
-            p
-        }
-    } else {
-        anyhow::bail!("Either --annotations or --ani must be provided");
-    };
-
-    if args.ani.is_none() {
-        let Some(ann) = annotations else {
-            anyhow::bail!("--annotations is required to build ANI index");
-        };
-        let ext = ann.extension().and_then(|e| e.to_str());
-        if ext != Some("ani") {
-            if should_rebuild_ani(ann, &ani_path, args.columns.as_deref())? {
-                eprintln!("[annotate] Building ANI index from source...");
-                if ext == Some("tab") {
-                    annotate::build_ani_index_from_tab(ann, &ani_path, args.columns.as_deref())?;
-                } else {
-                    annotate::build_ani_index_auto_v2(ann, &ani_path)?;
-                }
-                write_ani_meta(ann, &ani_path, args.columns.as_deref())?;
-            } else {
-                eprintln!("[annotate] Using existing ANI index.");
-            }
-        } else if !ani_path.exists() {
-            anyhow::bail!("ANI file not found: {:?}", ani_path);
-        }
-    } else if !ani_path.exists() {
-        anyhow::bail!("ANI file not found: {:?}", ani_path);
-    }
-
-    eprintln!("[annotate] ANI = {:?}", ani_path);
+    let resolved_ani = resolve_ani(
+        args.annotations.as_deref(),
+        args.ani.as_deref(),
+        args.columns.as_deref(),
+    )?;
+    let ani_path = resolved_ani.path;
     eprintln!("[annotate] Input = {:?}", input_path);
     eprintln!("[annotate] Output = {:?}", out);
 
@@ -698,44 +668,12 @@ pub fn cmd_annotate_serve(args: AnnotateServeArgs) -> Result<()> {
         anyhow::bail!("GPU feature not enabled");
     }
 
-    let annotations = args.annotations.as_ref();
-    let ani_path = if let Some(ani) = &args.ani {
-        ani.clone()
-    } else if let Some(ann) = annotations {
-        if ann.extension().unwrap_or_default() == "ani" {
-            ann.clone()
-        } else {
-            let mut p = ann.clone();
-            p.set_extension("ani");
-            p
-        }
-    } else {
-        anyhow::bail!("Either --annotations or --ani must be provided");
-    };
-
-    if args.ani.is_none() {
-        let Some(ann) = annotations else {
-            anyhow::bail!("--annotations is required to build ANI index");
-        };
-        let ext = ann.extension().and_then(|e| e.to_str());
-        if ext != Some("ani") {
-            if should_rebuild_ani(ann, &ani_path, args.columns.as_deref())? {
-                eprintln!("[annotate] Building ANI index from source...");
-                if ext == Some("tab") {
-                    annotate::build_ani_index_from_tab(ann, &ani_path, args.columns.as_deref())?;
-                } else {
-                    annotate::build_ani_index_auto_v2(ann, &ani_path)?;
-                }
-                write_ani_meta(ann, &ani_path, args.columns.as_deref())?;
-            } else {
-                eprintln!("[annotate] Using existing ANI index.");
-            }
-        } else if !ani_path.exists() {
-            anyhow::bail!("ANI file not found: {:?}", ani_path);
-        }
-    } else if !ani_path.exists() {
-        anyhow::bail!("ANI file not found: {:?}", ani_path);
-    }
+    let resolved_ani = resolve_ani(
+        args.annotations.as_deref(),
+        args.ani.as_deref(),
+        args.columns.as_deref(),
+    )?;
+    let ani_path = resolved_ani.path;
 
     #[cfg(feature = "gpu")]
     let ani = annotate::AniIndex::open(&ani_path)?;
@@ -859,11 +797,12 @@ pub fn cmd_annotate_serve(args: AnnotateServeArgs) -> Result<()> {
         if use_gpu && input_outputs.len() > 1 {
             #[cfg(feature = "gpu")]
             {
+                let mut snapshots = Vec::with_capacity(input_outputs.len());
                 let mut jobs = Vec::with_capacity(input_outputs.len());
                 let mut bgzf_after_jobs = Vec::with_capacity(input_outputs.len());
 
                 for (input, output) in &input_outputs {
-                    let input_path = match resolve_input_path(input, cache_plain) {
+                    let (input_path, _snapshot) = match resolve_input_path(input, cache_plain) {
                         Ok(v) => v,
                         Err(e) => {
                             writeln!(stdout, "ERR\t{}", e)?;
@@ -898,6 +837,7 @@ pub fn cmd_annotate_serve(args: AnnotateServeArgs) -> Result<()> {
                     let db_samples = extract_samples_from_headers(&ani_headers);
                     let sample_map = build_sample_map(&input_samples, &db_samples);
 
+                    snapshots.push(_snapshot);
                     jobs.push(annotate::cuda::GpuJob {
                         input: input_path,
                         output: out_for_annotate,
@@ -955,7 +895,7 @@ pub fn cmd_annotate_serve(args: AnnotateServeArgs) -> Result<()> {
         }
 
         let (input, output) = (&input_outputs[0].0, &input_outputs[0].1);
-        let input_path = match resolve_input_path(input, cache_plain) {
+        let (input_path, _snapshot) = match resolve_input_path(input, cache_plain) {
             Ok(v) => v,
             Err(e) => {
                 writeln!(stdout, "ERR\t{}", e)?;
@@ -1037,35 +977,49 @@ pub fn cmd_annotate_serve(args: AnnotateServeArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_input_path(input: &Path, cache_plain: bool) -> Result<PathBuf> {
-    if !cache_plain {
-        return Ok(input.to_path_buf());
+fn resolve_input_path(
+    input: &Path,
+    cache_plain: bool,
+) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    if let Some(cache) = resolve_cached_input(input, cache_plain)? {
+        let (path, snapshot) = cache.snapshot("input.vcf")?;
+        Ok((path, Some(snapshot)))
+    } else {
+        Ok((input.to_owned(), None))
+    }
+}
+
+fn resolve_cached_input(input: &Path, cache_plain: bool) -> Result<Option<SourceCache>> {
+    let extension = input
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if !cache_plain || !matches!(extension, "gz" | "bgz" | "bgzf") {
+        return Ok(None);
     }
 
-    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if !matches!(ext, "gz" | "bgz" | "bgzf") {
-        return Ok(input.to_path_buf());
+    let identity = input
+        .canonicalize()
+        .with_context(|| format!("Identify {}", input.display()))?;
+    let key = hex_digest(&Sha256::digest(identity.as_os_str().as_encoded_bytes()));
+    let cached = std::env::current_dir()?.join(format!(".kira-bt-plain-{key}.vcf"));
+    let cache = SourceCache::lock(cached)?;
+    let digest = file_digest(input)?;
+    let fingerprint = format!("plain-v1 {digest}");
+    if !cache.matches(&fingerprint)? {
+        let mut temporary = cache.temporary()?;
+        let mut decoder = flate2::read::MultiGzDecoder::new(BufReader::new(File::open(input)?));
+        io::copy(&mut decoder, &mut temporary)
+            .with_context(|| format!("Decompress {}", input.display()))?;
+        anyhow::ensure!(
+            file_digest(input)? == digest,
+            "Input changed while building its cache: {}",
+            input.display()
+        );
+        invalidate_cache_file(&annotate::ktile::ktile_path_for(&cache.path))?;
+        cache.publish(temporary, &fingerprint)?;
     }
-
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .context("Input file has no stem")?;
-    let mut cached = std::env::current_dir().context("Failed to get CWD")?;
-    cached.push(stem);
-
-    if cached.exists() {
-        return Ok(cached);
-    }
-
-    let input_file = File::open(input).with_context(|| format!("Failed to open {:?}", input))?;
-    let mut decoder = flate2::read::MultiGzDecoder::new(input_file);
-    let mut out =
-        File::create(&cached).with_context(|| format!("Failed to create {:?}", cached))?;
-    std::io::copy(&mut decoder, &mut out).context("Failed to decompress input")?;
-    out.flush().ok();
-
-    Ok(cached)
+    Ok(Some(cache))
 }
 
 fn parse_columns(s: Option<&str>) -> Vec<String> {
@@ -1101,78 +1055,238 @@ fn read_header_lines(path: Option<&Path>) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-fn should_rebuild_ani(source: &Path, ani: &Path, columns: Option<&str>) -> Result<bool> {
-    if !ani.exists() {
-        return Ok(true);
-    }
-    let mut index_header = [0u8; 16];
-    if std::io::Read::read_exact(&mut File::open(ani)?, &mut index_header).is_err()
-        || u64::from_le_bytes(index_header[8..16].try_into().unwrap())
-            != crate::annotate::structs::ani::ANI_VERSION
-    {
-        return Ok(true);
-    }
-    let source_meta = std::fs::metadata(source)
-        .with_context(|| format!("Failed to stat annotation source {:?}", source))?;
-    let ani_meta =
-        std::fs::metadata(ani).with_context(|| format!("Failed to stat ANI index {:?}", ani))?;
-    if let (Ok(src_time), Ok(ani_time)) = (source_meta.modified(), ani_meta.modified())
-        && src_time > ani_time
-    {
-        return Ok(true);
-    }
-    if source.extension().and_then(|e| e.to_str()) == Some("tab") {
-        return Ok(!ani_meta_matches(source, ani, columns, &source_meta)?);
-    }
-    Ok(false)
+struct SourceCache {
+    path: PathBuf,
+    metadata: PathBuf,
+    _lock: File,
 }
 
-fn ani_meta_matches(
-    source: &Path,
-    ani: &Path,
-    columns: Option<&str>,
-    source_meta: &std::fs::Metadata,
-) -> Result<bool> {
-    let meta_path = ani.with_extension("ani.meta");
-    if !meta_path.exists() {
-        return Ok(false);
+impl SourceCache {
+    fn lock(path: PathBuf) -> Result<Self> {
+        let metadata = cache_sidecar(&path, ".meta");
+        let lock_path = cache_sidecar(&path, ".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Open cache lock {}", lock_path.display()))?;
+        lock.lock()
+            .with_context(|| format!("Lock {}", lock_path.display()))?;
+        Ok(Self {
+            path,
+            metadata,
+            _lock: lock,
+        })
     }
-    let text = std::fs::read_to_string(&meta_path)
-        .with_context(|| format!("Failed to read {:?}", meta_path))?;
-    let expected_path = source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
-    let expected_len = source_meta.len().to_string();
-    let expected_columns = columns.unwrap_or("");
-    let mut path_ok = false;
-    let mut len_ok = false;
-    let mut columns_ok = false;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("source=") {
-            path_ok = v == expected_path.to_string_lossy();
-        } else if let Some(v) = line.strip_prefix("source_len=") {
-            len_ok = v == expected_len;
-        } else if let Some(v) = line.strip_prefix("columns=") {
-            columns_ok = v == expected_columns;
+
+    fn matches(&self, fingerprint: &str) -> Result<bool> {
+        let contents = match fs::read_to_string(&self.metadata) {
+            Ok(contents) => contents,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Read {}", self.metadata.display()));
+            }
+        };
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Stat {}", self.path.display()));
+            }
+        };
+        Ok(contents == format!("{fingerprint}\n{}\n", metadata.len()))
+    }
+
+    fn directory(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn snapshot(&self, name: &str) -> Result<(PathBuf, tempfile::TempDir)> {
+        let snapshot = tempfile::tempdir_in(self.directory())?;
+        let path = snapshot.path().join(name);
+        if fs::hard_link(&self.path, &path).is_err() {
+            fs::copy(&self.path, &path)
+                .with_context(|| format!("Snapshot cache {}", self.path.display()))?;
         }
+        Ok((path, snapshot))
     }
-    Ok(path_ok && len_ok && columns_ok)
+
+    fn temporary(&self) -> Result<tempfile::NamedTempFile> {
+        tempfile::NamedTempFile::new_in(self.directory())
+            .with_context(|| format!("Create temporary cache near {}", self.path.display()))
+    }
+
+    fn publish(&self, mut temporary: tempfile::NamedTempFile, fingerprint: &str) -> Result<()> {
+        temporary.flush()?;
+        temporary.as_file().sync_all()?;
+        let mut metadata = self.temporary()?;
+        writeln!(
+            metadata,
+            "{fingerprint}\n{}",
+            temporary.as_file().metadata()?.len()
+        )?;
+        metadata.flush()?;
+        metadata.as_file().sync_all()?;
+        invalidate_cache_file(&self.metadata)?;
+        temporary
+            .persist(&self.path)
+            .with_context(|| format!("Publish {}", self.path.display()))?;
+        metadata
+            .persist(&self.metadata)
+            .with_context(|| format!("Publish {}", self.metadata.display()))?;
+        Ok(())
+    }
 }
 
-fn write_ani_meta(source: &Path, ani: &Path, columns: Option<&str>) -> Result<()> {
-    let source_meta = std::fs::metadata(source)
-        .with_context(|| format!("Failed to stat annotation source {:?}", source))?;
-    let source_path = source
+fn invalidate_cache_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Invalidate {}", path.display())),
+    }
+}
+
+fn cache_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(output, "{byte:02x}").expect("write to String");
+    }
+    output
+}
+
+fn file_digest(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        let size = file
+            .read(&mut buffer)
+            .with_context(|| format!("Read {}", path.display()))?;
+        if size == 0 {
+            return Ok(hex_digest(&hash.finalize()));
+        }
+        hash.update(&buffer[..size]);
+    }
+}
+
+struct ResolvedAni {
+    path: PathBuf,
+    _snapshot: Option<tempfile::TempDir>,
+}
+
+fn resolve_ani(
+    annotations: Option<&Path>,
+    explicit: Option<&Path>,
+    columns: Option<&str>,
+) -> Result<ResolvedAni> {
+    let source = explicit
+        .or(annotations)
+        .context("Either --annotations or --ani must be provided")?;
+    if explicit.is_some() || source.extension().is_some_and(|ext| ext == "ani") {
+        anyhow::ensure!(source.is_file(), "ANI file not found: {:?}", source);
+        return Ok(ResolvedAni {
+            path: source.to_path_buf(),
+            _snapshot: None,
+        });
+    }
+
+    let cache = SourceCache::lock(source.with_extension("ani"))?;
+    let fingerprint = ani_fingerprint(source, columns)?;
+    if cache.matches(&fingerprint)? && current_ani_header(&cache.path)? {
+        eprintln!("[annotate] Using existing ANI index.");
+    } else {
+        eprintln!("[annotate] Building ANI index from source...");
+        rebuild_ani(source, &cache, columns, &fingerprint)?;
+    }
+
+    let (path, snapshot) = cache.snapshot("annotations.ani")?;
+    eprintln!("[annotate] ANI = {:?}", cache.path);
+    Ok(ResolvedAni {
+        path,
+        _snapshot: Some(snapshot),
+    })
+}
+
+fn current_ani_header(path: &Path) -> Result<bool> {
+    use crate::annotate::structs::ani::{ANI_MAGIC, ANI_VERSION};
+    let mut header = [0; 16];
+    match File::open(path)?.read_exact(&mut header) {
+        Ok(()) => {
+            Ok(header[..8] == ANI_MAGIC.to_le_bytes() && header[8..] == ANI_VERSION.to_le_bytes())
+        }
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ani_fingerprint(source: &Path, columns: Option<&str>) -> Result<String> {
+    use crate::annotate::structs::ani::ANI_VERSION;
+    let identity = source
         .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
-    let meta_path = ani.with_extension("ani.meta");
-    let text = format!(
-        "source={}\nsource_len={}\ncolumns={}\n",
-        source_path.to_string_lossy(),
-        source_meta.len(),
-        columns.unwrap_or("")
+        .with_context(|| format!("Identify {}", source.display()))?;
+    let identity_digest = hex_digest(&Sha256::digest(identity.as_os_str().as_encoded_bytes()));
+    let source_digest = file_digest(source)?;
+    let is_tab = source.extension().is_some_and(|ext| ext == "tab");
+    let columns = if is_tab { columns } else { None };
+    let columns_digest = columns
+        .map(|value| hex_digest(&Sha256::digest(value.as_bytes())))
+        .unwrap_or_default();
+    let header_digest = if is_tab {
+        let header = source.with_extension("hdr");
+        if header.try_exists()? {
+            file_digest(&header)?
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "ani-v1 {ANI_VERSION} {identity_digest} {source_digest} {is_tab} {columns_digest} {header_digest}"
+    ))
+}
+
+fn rebuild_ani(
+    source: &Path,
+    cache: &SourceCache,
+    columns: Option<&str>,
+    fingerprint: &str,
+) -> Result<()> {
+    let temporary = cache.temporary()?;
+    if source
+        .extension()
+        .is_some_and(|extension| extension == "tab")
+    {
+        annotate::build_ani_index_from_tab(source, temporary.path(), columns)?;
+    } else {
+        annotate::build_ani_index_auto_v2(source, temporary.path())?;
+    }
+    anyhow::ensure!(
+        ani_fingerprint(source, columns)? == fingerprint,
+        "Annotation source changed while building its index: {}",
+        source.display()
     );
-    std::fs::write(&meta_path, text).with_context(|| format!("Failed to write {:?}", meta_path))
+    cache.publish(temporary, fingerprint)
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -1214,14 +1328,9 @@ pub fn cmd_annotate_index(args: AnnotateIndexArgs) -> Result<()> {
     eprintln!("[annotate-index] Input  = {:?}", args.input);
     eprintln!("[annotate-index] Output = {:?}", out);
 
-    let ext = args.input.extension().and_then(|e| e.to_str());
-
-    if ext == Some("tab") {
-        annotate::build_ani_index_from_tab(&args.input, &out, None)?;
-    } else {
-        annotate::build_ani_index_auto_v2(&args.input, &out)?;
-    }
-    write_ani_meta(&args.input, &out, None)?;
+    let cache = SourceCache::lock(out)?;
+    let fingerprint = ani_fingerprint(&args.input, None)?;
+    rebuild_ani(&args.input, &cache, None, &fingerprint)?;
 
     Ok(())
 }
@@ -1247,14 +1356,9 @@ pub fn cmd_db_build(args: DbBuildArgs) -> Result<()> {
     eprintln!("[db-build] Input: {:?}", args.input);
     eprintln!("[db-build] Output: {:?}", out);
 
-    let ext = args.input.extension().and_then(|e| e.to_str());
-
-    if ext == Some("tab") {
-        annotate::build_ani_index_from_tab(&args.input, &out, None)?;
-    } else {
-        annotate::build_ani_index_auto_v2(&args.input, &out)?;
-    }
-    write_ani_meta(&args.input, &out, None)?;
+    let cache = SourceCache::lock(out)?;
+    let fingerprint = ani_fingerprint(&args.input, None)?;
+    rebuild_ani(&args.input, &cache, None, &fingerprint)?;
 
     eprintln!("[db-build] Done");
     Ok(())

@@ -3,7 +3,7 @@ use crate::vcf::structs::{VcfFields, VcfFieldsFull};
 const MAX_TABS: usize = 138;
 
 pub fn parse_vcf_line_scalar(line: &[u8]) -> Option<VcfFieldsFull<'_>> {
-    if line.len() < 20 {
+    if line.len() < 15 {
         return None;
     }
 
@@ -56,7 +56,7 @@ pub fn parse_vcf_line_scalar(line: &[u8]) -> Option<VcfFieldsFull<'_>> {
 }
 
 pub fn parse_vcf_fields_scalar(line: &[u8]) -> Option<VcfFields<'_>> {
-    if line.len() < 20 {
+    if line.len() < 15 {
         return None;
     }
 
