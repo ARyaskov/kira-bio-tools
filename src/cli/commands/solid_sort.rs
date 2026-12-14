@@ -3,6 +3,7 @@ use std::mem;
 use anyhow::Result;
 use noodles_sam::alignment::RecordBuf;
 use noodles_sam_kira_bam::alignment::RecordBuf as SortRecord;
+use rayon::prelude::*;
 
 macro_rules! record_conversion {
     ($convert:ident, $source:ident, $destination:ident) => {
@@ -88,10 +89,47 @@ macro_rules! record_conversion {
 record_conversion!(to_sort_record, noodles_sam, noodles_sam_kira_bam);
 record_conversion!(from_sort_record, noodles_sam_kira_bam, noodles_sam);
 
-pub(super) fn sort_and_markdup(records: Vec<RecordBuf>, markdup: bool) -> Result<Vec<RecordBuf>> {
+pub(super) fn sort_and_markdup(
+    mut records: Vec<RecordBuf>,
+    markdup: bool,
+) -> Result<Vec<RecordBuf>> {
+    if !markdup {
+        sort_coordinate(&mut records);
+        return Ok(records);
+    }
     let records: Vec<SortRecord> = records.into_iter().map(to_sort_record).collect();
-    let sorted = kira_bam::sort::sort_and_markdup_in_memory(records, markdup)?;
+    let sorted = kira_bam::sort::sort_and_markdup_in_memory(records, true)?;
     Ok(sorted.into_iter().map(from_sort_record).collect())
+}
+
+fn sort_coordinate(records: &mut [RecordBuf]) {
+    let mut keys: Vec<_> = records
+        .par_iter()
+        .enumerate()
+        .map(|(index, record)| {
+            (
+                record.reference_sequence_id().unwrap_or(usize::MAX),
+                record
+                    .alignment_start()
+                    .map(usize::from)
+                    .unwrap_or(usize::MAX),
+                record.flags().is_reverse_complemented(),
+                index,
+            )
+        })
+        .collect();
+    keys.par_sort_unstable();
+    for start in 0..records.len() {
+        let mut current = start;
+        loop {
+            let source = mem::replace(&mut keys[current].3, current);
+            if source == current || source == start {
+                break;
+            }
+            records.swap(current, source);
+            current = source;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +173,42 @@ mod tests {
                 .collect(),
             )
             .build()
+    }
+
+    #[test]
+    fn sorting_without_markdup_matches_kira_bam_order() -> anyhow::Result<()> {
+        let mut reverse = record("reverse", 80, 30);
+        *reverse.flags_mut() = Flags::REVERSE_COMPLEMENTED;
+        let mut other_contig = record("other-contig", 1, 30);
+        *other_contig.reference_sequence_id_mut() = Some(1);
+        let mut unplaced = RecordBuf::default();
+        *unplaced.flags_mut() = Flags::UNMAPPED;
+        let input = vec![
+            other_contig.clone(),
+            record("later", 300, 30),
+            reverse,
+            record("first-tie", 80, 30),
+            unplaced.clone(),
+            record("second-tie", 80, 30),
+            record("sole", 10, 30),
+        ];
+        let sorted = sort_and_markdup(input.clone(), false)?;
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(
+            input.into_iter().map(super::to_sort_record).collect(),
+            false,
+        )?;
+        assert_eq!(
+            sorted,
+            expected
+                .into_iter()
+                .map(super::from_sort_record)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(sorted[1].name().unwrap(), b"first-tie" as &[u8]);
+        assert_eq!(sorted[2].name().unwrap(), b"second-tie" as &[u8]);
+        assert_eq!(sorted[5], other_contig);
+        assert_eq!(sorted[6], unplaced);
+        Ok(())
     }
 
     #[test]
