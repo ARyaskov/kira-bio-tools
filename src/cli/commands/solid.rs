@@ -199,7 +199,11 @@ pub(super) fn load_index(args: &SolidArgs, path: Option<&std::path::Path>) -> Re
     let index = match path {
         Some(p) => {
             eprintln!("[KIRA_SOLID] loading index {}", p.display());
-            Index::load(p).context("load index")?
+            let index = Index::load(p).context("load index")?;
+            index
+                .verify_reference(&args.aligner_ref)
+                .context("verify indexed reference")?;
+            index
         }
         None => {
             eprintln!(

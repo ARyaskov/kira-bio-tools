@@ -1245,8 +1245,6 @@ dependencies = [
 [[package]]
 name = "kira-ls-aligner"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31a449977788b7b4b52e7ae6fa5b269166ffa85ea3d89a736291f8d915d2830e"
 dependencies = [
  "aho-corasick",
  "anyhow",

@@ -14,6 +14,8 @@ From crates.io:
 cargo install kira-bio-tools --features cli
 ```
 
+This development branch requires the matching `kira-ls-aligner` checkout beside `kira-bio-tools`. The published aligner 0.9.0 lacks the new streaming and calibration APIs. Switch the path dependency back to a registry pin once a compatible release is available.
+
 From source:
 
 ```bash
