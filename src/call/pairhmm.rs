@@ -31,6 +31,12 @@ impl HaplotypeScorer {
     }
 
     pub(crate) fn score(&mut self, read: &[u8], quals: &[u8]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.haplotypes.len());
+        self.score_into(read, quals, &mut out);
+        out
+    }
+
+    pub(crate) fn score_into(&mut self, read: &[u8], quals: &[u8], out: &mut Vec<f64>) {
         let PairScratch {
             query,
             qualities,
@@ -41,12 +47,10 @@ impl HaplotypeScorer {
         query.extend(read.iter().map(|&b| encode_nt(b)));
         qualities.clear();
         qualities.extend((0..read.len()).map(|i| quals.get(i).copied().unwrap_or(30).max(1)));
-        self.haplotypes
-            .iter()
-            .map(|h| {
-                glocal_loglik_with(hmm, h, query, Some(qualities), &params(read.len(), h.len()))
-            })
-            .collect()
+        out.clear();
+        out.extend(self.haplotypes.iter().map(|h| {
+            glocal_loglik_with(hmm, h, query, Some(qualities), &params(read.len(), h.len()))
+        }));
     }
 }
 

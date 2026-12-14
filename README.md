@@ -292,6 +292,13 @@ Commands: `query`, `cnv`.
   Use `--call --legacy-call` for the previous diploid preselection step.
   In native pileup, overlapping mates count once for indels. Conflicting
   events and low-quality anchors or inserted bases do not support an allele.
+  At each active anchor, native pileup scores competing indel haplotypes
+  together using a pair HMM with read qualities and mapping confidence.
+  AD counts accepted CIGAR observations. The bcftools layout has its own
+  indel model. To recall native candidates with `bcftools call -m`, request
+  `-a INFO/QS,AD,DP,PL`. With `--call`, `-PL` in `--mpileup-annotate` suppresses output
+  only. Standalone calling requires FORMAT/PL. See the
+  [germline validation guide](bench/accuracy/README.md) for truth comparisons.
 
   Memory: `--window-mb <MB>` processes the genome in reference windows instead
   of holding every alignment at once, with `--window-tmpdir` for the spill
@@ -319,8 +326,9 @@ Commands: `query`, `cnv`.
   The coordinator aligns and exports the work once. Each range job emits only
   positions it owns and reads neighboring BAM windows when needed to reproduce
   depth selection and base alignment qualities at the boundary. On continuously
-  covered stretches, jobs may reread earlier windows to recover that state. Use the
-  same `kira-bt` build, reference FASTA and, when present, its `.fai` on each worker.
+  covered stretches, consecutive ranges with long shared context run as a
+  single job. This bounds repeated reads at the cost of fewer independent
+  jobs. Use the same `kira-bt` build, reference FASTA and, when present, its `.fai` on each worker.
 
   ```bash
   kira-bt solid --aligner-ref ref.fa --aligner-r1 r1.fq.gz --aligner-r2 r2.fq.gz \

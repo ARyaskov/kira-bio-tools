@@ -2,9 +2,9 @@ use std::mem;
 
 use anyhow::Result;
 use noodles_sam::alignment::RecordBuf;
-use noodles_sam_kira_bam::alignment::RecordBuf as SortRecord;
 use rayon::prelude::*;
 
+#[cfg(test)]
 macro_rules! record_conversion {
     ($convert:ident, $source:ident, $destination:ident) => {
         fn $convert(
@@ -86,20 +86,74 @@ macro_rules! record_conversion {
     };
 }
 
+#[cfg(test)]
 record_conversion!(to_sort_record, noodles_sam, noodles_sam_kira_bam);
+#[cfg(test)]
 record_conversion!(from_sort_record, noodles_sam_kira_bam, noodles_sam);
 
 pub(super) fn sort_and_markdup(
     mut records: Vec<RecordBuf>,
     markdup: bool,
 ) -> Result<Vec<RecordBuf>> {
-    if !markdup {
-        sort_coordinate(&mut records);
-        return Ok(records);
+    sort_coordinate(&mut records);
+    if markdup {
+        mark_duplicates(&mut records);
     }
-    let records: Vec<SortRecord> = records.into_iter().map(to_sort_record).collect();
-    let sorted = kira_bam::sort::sort_and_markdup_in_memory(records, true)?;
-    Ok(sorted.into_iter().map(from_sort_record).collect())
+    Ok(records)
+}
+
+fn mark_duplicates(records: &mut [RecordBuf]) {
+    use crate::fx::FxHashMap;
+    use noodles_sam::alignment::record::{Flags, data::field::Tag};
+    let mut winners = FxHashMap::default();
+    let name = |i: usize| -> &[u8] { records[i].name().map_or(&[], |n| n.as_ref()) };
+    let mut slots = Vec::with_capacity(records.len());
+    let mut templates = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        let flags = record.flags();
+        if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
+            continue;
+        }
+        let (Some(id), Some(pos)) = (record.reference_sequence_id(), record.alignment_start())
+        else {
+            continue;
+        };
+        let key = super::solid_windows::duplicate_key(record, id, usize::from(pos) - 1);
+        let mate_score = if key.1.is_some() {
+            record
+                .data()
+                .get(&Tag::new(b'm', b's'))
+                .and_then(|v| v.as_int())
+                .unwrap_or(0)
+                .max(0) as u64
+        } else {
+            0
+        };
+        let score = mate_score
+            + record
+                .quality_scores()
+                .as_ref()
+                .iter()
+                .filter(|&&q| q >= 15)
+                .map(|&q| u64::from(q))
+                .sum::<u64>();
+        let slot = *winners.entry(key).or_insert_with(|| {
+            templates.push((i, score));
+            templates.len() - 1
+        });
+        slots.push((i, slot));
+        let (winner, best) = templates[slot];
+        if name(i) != name(winner) && (score > best || (score == best && name(i) < name(winner))) {
+            templates[slot] = (i, score);
+        }
+    }
+    drop(winners);
+    for (i, slot) in slots {
+        let winner = templates[slot].0;
+        if records[i].name() != records[winner].name() {
+            *records[i].flags_mut() |= Flags::DUPLICATE;
+        }
+    }
 }
 
 fn sort_coordinate(records: &mut [RecordBuf]) {
@@ -208,6 +262,45 @@ mod tests {
         assert_eq!(sorted[2].name().unwrap(), b"second-tie" as &[u8]);
         assert_eq!(sorted[5], other_contig);
         assert_eq!(sorted[6], unplaced);
+        Ok(())
+    }
+
+    #[test]
+    fn native_markdup_matches_template_and_tie_decisions() -> anyhow::Result<()> {
+        let mut records = vec![record("z", 1, 20), record("a", 1, 20), record("low", 1, 14)];
+        for (name, q1, q2) in [("t2", 40, 16), ("t1", 20, 40), ("t3", 30, 30)] {
+            for (pos, other, q, mate_q, orientation) in [
+                (10, 80, q1, q2, Flags::MATE_REVERSE_COMPLEMENTED),
+                (80, 10, q2, q1, Flags::REVERSE_COMPLEMENTED),
+            ] {
+                let mut rec = record(name, pos, q);
+                *rec.flags_mut() = Flags::SEGMENTED | orientation;
+                *rec.mate_reference_sequence_id_mut() = Some(0);
+                *rec.mate_alignment_start_mut() = Position::new(other);
+                rec.data_mut()
+                    .insert(Tag::MATE_CIGAR, Value::String("4M".into()));
+                rec.data_mut()
+                    .insert(Tag::new(b'm', b's'), Value::Int32(4 * i32::from(mate_q)));
+                records.push(rec);
+            }
+        }
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(
+            records
+                .clone()
+                .into_iter()
+                .map(super::to_sort_record)
+                .collect(),
+            true,
+        )?;
+        let got = sort_and_markdup(records, true)?;
+        assert_eq!(
+            got,
+            expected
+                .into_iter()
+                .map(super::from_sort_record)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(got.iter().filter(|r| !r.flags().is_duplicate()).count(), 3);
         Ok(())
     }
 

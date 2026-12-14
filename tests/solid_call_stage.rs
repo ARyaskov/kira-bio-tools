@@ -280,6 +280,15 @@ fn windowed_mode_runs_the_call_stage_too() {
 
 #[test]
 fn windowed_call_emits_a_boundary_insertion_once() {
+    boundary_insertion(32, false);
+}
+
+#[test]
+fn haploid_indel_is_normalized_before_phred_clipping() {
+    boundary_insertion(20, true);
+}
+
+fn boundary_insertion(inserted: usize, haploid: bool) {
     let dir = tempfile::tempdir().unwrap();
     let reference = dna(2000, 0x7C45AD);
     let prefix = 999_000;
@@ -305,6 +314,7 @@ fn windowed_call_emits_a_boundary_insertion_once() {
     let quality = "I".repeat(150);
     for i in 0..32 {
         let start = 900 + i;
+        let donor = if i < inserted { &donor } else { &reference };
         let forward = &donor[start..start + 150];
         let reverse: Vec<u8> = donor[start + 50..start + 200]
             .iter()
@@ -327,15 +337,14 @@ fn windowed_call_emits_a_boundary_insertion_once() {
     drop((first, second));
 
     let whole = dir.path().join("whole.vcf");
-    run_solid(&reference_path, &r1, &r2, &whole, &["--call"]);
+    let mut args = vec!["--call"];
+    if haploid {
+        args.extend(["--call-ploidy", "1", "--call-annotate", "GQ,GP"]);
+    }
+    run_solid(&reference_path, &r1, &r2, &whole, &args);
+    args.extend(["--window-mb", "1"]);
     let windowed = dir.path().join("windowed.vcf");
-    run_solid(
-        &reference_path,
-        &r1,
-        &r2,
-        &windowed,
-        &["--call", "--window-mb", "1"],
-    );
+    run_solid(&reference_path, &r1, &r2, &windowed, &args);
     let whole = std::fs::read_to_string(whole).unwrap();
     let windowed = std::fs::read_to_string(windowed).unwrap();
     assert_eq!(windowed, whole);
@@ -351,7 +360,15 @@ fn windowed_call_emits_a_boundary_insertion_once() {
         })
         .collect::<Vec<_>>();
     assert_eq!(matching_calls.len(), 1, "{windowed}");
-    assert_eq!(sample_field(matching_calls[0], "AD"), "0,32");
+    if haploid {
+        assert_eq!(sample_field(matching_calls[0], "GT"), "1");
+        assert_eq!(sample_field(matching_calls[0], "GP").split(',').count(), 2);
+        assert!(sample_field(matching_calls[0], "PL").ends_with(",0"));
+    }
+    assert_eq!(
+        sample_field(matching_calls[0], "AD"),
+        format!("{},{}", 32 - inserted, inserted)
+    );
     assert_eq!(sample_field(matching_calls[0], "DP"), "32");
 }
 

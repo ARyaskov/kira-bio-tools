@@ -99,6 +99,7 @@ fn config_from_args(args: &CallArgs) -> Result<CallConfig> {
         consensus_threshold: args.pval_threshold,
         emit_gq,
         emit_gp,
+        hide_pl: false,
         theta: args.prior,
         ploidy: parse_ploidy(args.ploidy.as_deref())?,
         ploidy_regions,

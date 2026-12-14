@@ -6,7 +6,7 @@ use crate::util::{erfc, fmt_g};
 use crate::vcf::VcfRecord;
 use crate::vcf::header::{FieldNumber, HeaderInfo};
 
-use super::stream::CallConfig;
+use super::stream::{CallConfig, trim_call_info, trim_call_sample};
 
 struct Spectrum {
     reference: f64,
@@ -615,14 +615,17 @@ pub(super) fn call_record(
     }
     kept = kept.min(alleles.len());
     let mut output_keys = vec!["GT"];
-    output_keys.extend(
-        keys.iter()
-            .copied()
-            .filter(|key| *key != "GT" && (!cfg.emit_gq || *key != "GQ")),
-    );
+    output_keys.extend(keys.iter().copied().filter(|key| match *key {
+        "GT" | "GQ" | "GP" => false,
+        "PL" => !cfg.hide_pl,
+        _ => true,
+    }));
     if cfg.emit_gq {
         output_keys.push("GQ");
     }
+    let allele_map: Vec<_> = (0..alleles.len())
+        .map(|i| (i < kept).then_some(i))
+        .collect();
     let mut output_samples = Vec::new();
     let frequency = prediction.frequency;
     let weights = [
@@ -649,30 +652,31 @@ pub(super) fn call_record(
         if !is_variant {
             best = 2;
         }
-        let genotype = ["1/1", "0/1", "0/0"][best];
+        let missing = samples[i].get(pl_index).copied().unwrap_or(".") == ".";
+        let genotype = if missing {
+            "./."
+        } else {
+            ["1/1", "0/1", "0/0"][best]
+        };
         let gq = ((-4.343 * (1.0 - probabilities[best]).max(1e-308).ln() + 0.499) as i32).min(99);
         let mut values = vec![genotype.to_string()];
         for key in output_keys.iter().skip(1) {
-            if *key == "GQ" && cfg.emit_gq {
-                values.push(gq.to_string());
+            if *key == "GQ" {
+                values.push(if missing {
+                    ".".to_string()
+                } else {
+                    gq.to_string()
+                });
                 continue;
             }
             let index = keys.iter().position(|source| source == key).unwrap();
             let value = samples[i].get(index).copied().unwrap_or(".");
-            if *key == "PL" && kept < alleles.len() {
-                values.push(
-                    pls[i]
-                        .iter()
-                        .take(kept * (kept + 1) / 2)
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-            } else if kept < alleles.len() && hdr.format_number(key) == FieldNumber::R {
-                values.push(value.split(',').take(kept).collect::<Vec<_>>().join(","));
+            let number = if *key == "PL" {
+                FieldNumber::G
             } else {
-                values.push(value.to_string());
-            }
+                hdr.format_number(key)
+            };
+            values.push(trim_call_sample(value, number, 2, kept, &allele_map));
         }
         output_samples.push(values.join(":"));
     }
@@ -681,17 +685,13 @@ pub(super) fn call_record(
         .map(|(key, value)| {
             if value.is_empty() {
                 key.clone()
-            } else if kept < alleles.len() && hdr.info_number(key) == FieldNumber::R {
-                format!(
-                    "{key}={}",
-                    value.split(',').take(kept).collect::<Vec<_>>().join(",")
-                )
             } else {
                 format!("{key}={value}")
             }
         })
         .collect::<Vec<_>>()
         .join(";");
+    let info = trim_call_info(&info, hdr, kept, &allele_map);
     Ok(Some(format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         rec.chrom,

@@ -74,7 +74,7 @@ fn call_vcf(
     ploidy: u8,
 ) -> anyhow::Result<usize> {
     anyhow::ensure!(
-        flags & !0x0f == 0 && theta.is_finite(),
+        flags & !0x1f == 0 && theta.is_finite(),
         "invalid SOLID call options"
     );
     let cfg = CallConfig {
@@ -86,6 +86,7 @@ fn call_vcf(
         variants_only: flags & 2 != 0,
         emit_gq: flags & 4 != 0,
         emit_gp: flags & 8 != 0,
+        hide_pl: flags & 16 != 0,
         theta,
         ploidy,
         ..CallConfig::default()
@@ -138,7 +139,14 @@ mod tests {
         let site = called.lines().find(|line| !line.starts_with('#')).unwrap();
         assert!(site.ends_with("1/1:255,255,0:127"), "{site}");
         assert!(call_vcf(input.as_bytes(), &mut output[..1], 0, 0.0011, 2).is_err());
-        assert!(call_vcf(input.as_bytes(), &mut output, 16, 0.0011, 2).is_err());
+        let size = call_vcf(input.as_bytes(), &mut output, 0b10110, 0.0011, 2).unwrap();
+        let hidden = std::str::from_utf8(&output[..size]).unwrap();
+        assert!(!hidden.contains("##FORMAT=<ID=PL,"));
+        assert!(
+            hidden.lines().last().unwrap().ends_with("GT:GQ\t1/1:127"),
+            "{hidden}"
+        );
+        assert!(call_vcf(input.as_bytes(), &mut output, 32, 0.0011, 2).is_err());
         assert!(call_vcf(input.as_bytes(), &mut output, 0, f64::NAN, 2).is_err());
     }
 }

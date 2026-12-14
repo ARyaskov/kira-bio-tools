@@ -13,7 +13,7 @@ onmessage = async ({ data: { bytes, call } }) => {
     new Uint8Array(memory.buffer, input_ptr(), bytes.byteLength).set(new Uint8Array(bytes));
     if (call) {
       const flags = Number(call.consensus) | (Number(call.variants_only) << 1) |
-        (Number(call.emit_gq) << 2) | (Number(call.emit_gp) << 3);
+        (Number(call.emit_gq) << 2) | (Number(call.emit_gp) << 3) | (Number(call.hide_pl === true) << 4);
       const pointer = call_window(bytes.byteLength, flags, call.theta, call.ploidy);
       if (!pointer) throw new Error("SOLID could not call variants for this window");
       const result = new Uint8Array(memory.buffer, pointer, call_output_len()).slice();

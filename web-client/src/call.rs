@@ -10,5 +10,3 @@ pub mod mcall;
 pub mod pedigree;
 #[path = "../../src/call/stream.rs"]
 pub mod stream;
-
-pub use mcall::{Caller, CallerOpts};

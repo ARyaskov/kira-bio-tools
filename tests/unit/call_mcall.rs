@@ -144,10 +144,10 @@ fn het_calls_correctly() {
 #[test]
 fn gq_is_phred_of_one_minus_best_posterior() {
     // Balanced weights between two genotypes give GQ = 3 (phred 0.5).
-    let (gq, gp) = gq_gp(&[0.0, 1.0, 1.0]);
+    let (gq, gp) = gq_gp(&[0.0, 1.0, 1.0], None);
     assert_eq!(gq, 3);
     assert!((gp[1] - 0.5).abs() < 1e-12);
-    let (gq, _) = gq_gp(&[1.0, 1e-30, 0.0]);
+    let (gq, _) = gq_gp(&[1.0, 1e-30, 0.0], None);
     assert_eq!(gq, 127);
 }
 

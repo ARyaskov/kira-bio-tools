@@ -5,11 +5,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::vcf::structs::VcfRecord;
 
-use super::mcall::{ConstrainMode, SampleGroup, TrioFamily};
+use super::mcall::{Caller, CallerOpts, ConstrainMode, SampleGroup, TrioFamily};
 use super::pedigree::{PloidyRegion, PriorFreqsSpec, ploidy_at_site};
 use crate::vcf::header::HeaderInfo;
 
@@ -29,6 +29,7 @@ pub struct CallConfig {
     pub consensus_threshold: f64,
     pub emit_gq: bool,
     pub emit_gp: bool,
+    pub hide_pl: bool,
     /// Mutation rate prior (`-P`).
     pub theta: f64,
     /// Ploidy applied to every sample unless `ploidy_regions` overrides it.
@@ -66,6 +67,7 @@ impl Default for CallConfig {
             consensus_threshold: 0.5,
             emit_gq: false,
             emit_gp: false,
+            hide_pl: false,
             theta: 1.1e-3,
             ploidy: 2,
             ploidy_regions: Vec::new(),
@@ -140,6 +142,7 @@ pub struct CallStream<W: Write> {
     families: Vec<TrioFamily>,
     /// Sample groups over selected-sample indices (`-G`).
     groups: Option<Vec<SampleGroup>>,
+    uniform_caller: Option<Caller>,
     /// Open gVCF block (`-g`).
     gvcf_block: Option<GvcfBlock>,
     /// Header field numbers, for subsetting A/R/G tags to the kept alleles.
@@ -158,6 +161,7 @@ impl<W: Write> CallStream<W> {
             selected_names: Vec::new(),
             families: Vec::new(),
             groups: None,
+            uniform_caller: None,
             gvcf_block: None,
             hdr: HeaderInfo::parse(&Vec::<String>::new()),
             header_written: false,
@@ -217,6 +221,17 @@ impl<W: Write> CallStream<W> {
                 Some(g)
             }
         };
+        self.uniform_caller = (self.cfg.mode == CallMode::Multiallelic
+            && self.cfg.ploidy_regions.is_empty())
+        .then(|| {
+            make_caller(
+                &self.cfg,
+                self.selected.len(),
+                None,
+                self.groups.as_deref(),
+                &self.families,
+            )
+        });
         write_headers(
             &mut self.out,
             headers,
@@ -233,10 +248,11 @@ impl<W: Write> CallStream<W> {
         if !self.header_written {
             bail!("CallStream::push before write_header");
         }
-        let ploidies = self.ploidies_at(rec);
+        let ploidies = self.ploidies_at(&rec.chrom, rec.pos);
         let site = SiteCtx {
             families: &self.families,
             groups: self.groups.as_deref(),
+            uniform_caller: self.uniform_caller.as_ref(),
             hdr: &self.hdr,
         };
         let Some((line, is_ref)) =
@@ -376,13 +392,13 @@ impl<W: Write> CallStream<W> {
         Ok(())
     }
 
-    fn ploidies_at(&self, rec: &VcfRecord) -> Option<Vec<u8>> {
+    fn ploidies_at(&self, chrom: &str, pos: u32) -> Option<Vec<u8>> {
         if self.cfg.ploidy_regions.is_empty() {
             return None;
         }
         Some(ploidy_at_site(
-            &rec.chrom,
-            rec.pos,
+            chrom,
+            pos,
             &self.selected_names,
             &self.cfg.sex_map,
             &self.cfg.ploidy_regions,
@@ -400,6 +416,10 @@ impl<W: Write> CallStream<W> {
 }
 
 impl CallStream<Vec<u8>> {
+    pub(crate) fn first_ploidy_at(&self, chrom: &str, pos: u32) -> u8 {
+        sample_ploidy(&self.cfg, self.ploidies_at(chrom, pos).as_deref(), 0)
+    }
+
     pub(crate) fn take_header(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
     }
@@ -415,13 +435,14 @@ impl CallStream<Vec<u8>> {
         let site = SiteCtx {
             families: &self.families,
             groups: self.groups.as_deref(),
+            uniform_caller: self.uniform_caller.as_ref(),
             hdr: &self.hdr,
         };
         Ok(call_record_mcall(
             rec,
             &self.selected,
             &self.cfg,
-            self.ploidies_at(rec).as_deref(),
+            self.ploidies_at(&rec.chrom, rec.pos).as_deref(),
             &site,
             Some(evidence),
         )?
@@ -678,10 +699,19 @@ fn write_headers<W: Write>(
             has_gt = true;
         }
         if h.starts_with("##FORMAT=<ID=GQ,") {
+            if !cfg.emit_gq {
+                continue;
+            }
             has_gq = true;
         }
         if h.starts_with("##FORMAT=<ID=GP,") {
+            if !cfg.emit_gp {
+                continue;
+            }
             has_gp = true;
+        }
+        if cfg.hide_pl && h.starts_with("##FORMAT=<ID=PL,") {
+            continue;
         }
         if h.starts_with("##INFO=<ID=AC,") {
             has_ac = true;
@@ -805,6 +835,7 @@ fn write_headers<W: Write>(
 struct SiteCtx<'a> {
     families: &'a [TrioFamily],
     groups: Option<&'a [SampleGroup]>,
+    uniform_caller: Option<&'a Caller>,
     hdr: &'a HeaderInfo,
 }
 
@@ -823,6 +854,39 @@ fn call_record(
     legacy_out(super::consensus::call_record(rec, selected, cfg, site.hdr))
 }
 
+fn make_caller(
+    cfg: &CallConfig,
+    n_smpl: usize,
+    ploidies: Option<&[u8]>,
+    groups: Option<&[SampleGroup]>,
+    families: &[TrioFamily],
+) -> Caller {
+    // bcftools sizes the Watterson prior as if every sample had the ploidy
+    // file's maximum ploidy.
+    let max_ploidy = cfg
+        .ploidy_regions
+        .iter()
+        .map(|r| r.ploidy)
+        .fold(cfg.ploidy, u8::max) as usize;
+    let opts = CallerOpts {
+        theta: cfg.theta,
+        indel_theta: cfg.theta,
+        keep_alts: cfg.keep_alts,
+        variants_only: cfg.variants_only,
+        min_ac: 0,
+        ploidy: cfg.ploidy,
+        // Indexed by selected-sample order, which is what `call_site` iterates.
+        per_sample_ploidy: ploidies.map(|p| p.to_vec()),
+        prior_alleles: Some(n_smpl * max_ploidy),
+        groups: groups.map(<[SampleGroup]>::to_vec),
+        constrain: cfg.constrain,
+        families: families.to_vec(),
+        novel_rate: cfg.novel_rate,
+        ..CallerOpts::default()
+    };
+    Caller::new(opts, n_smpl)
+}
+
 fn call_record_mcall(
     rec: &VcfRecord,
     selected: &[usize],
@@ -832,22 +896,27 @@ fn call_record_mcall(
     prepared: Option<super::mcall::CallSite>,
 ) -> Result<Option<(String, bool)>> {
     use crate::call::mcall::{CallResult, CallSite, PL_MISSING, PL_VECTOR_END};
-    use crate::call::{Caller, CallerOpts};
-    use crate::vcf::alleles::{AlleleMap, remap_value, split_info};
+    use crate::vcf::alleles::{AlleleMap, split_info};
     use crate::vcf::header::FieldNumber;
 
     // Every ALT takes part in the likelihoods; a trailing `<*>` is the unseen
     // allele, which bcftools never emits.
-    let raw_alts: Vec<String> = rec
+    let raw_alts: Vec<&str> = rec
         .alt
         .split(',')
         .map(str::trim)
         .filter(|a| !a.is_empty() && *a != ".")
-        .map(String::from)
         .collect();
     let n_als = 1 + raw_alts.len();
     let format_keys: Vec<&str> = rec.format.as_deref().unwrap_or("").split(':').collect();
     let n_smpl = selected.len();
+    ensure!(n_smpl != 0, "call -m requires samples");
+    ensure!(
+        n_als <= u32::BITS as usize,
+        "call -m: {}:{} has too many alleles ({n_als})",
+        rec.chrom,
+        rec.pos
+    );
     let mut site = if let Some(site) = prepared {
         anyhow::ensure!(
             site.n_samples == n_smpl && site.n_alleles == n_als,
@@ -861,46 +930,57 @@ fn call_record_mcall(
             .position(|a| is_unseen_allele(a))
             .map(|i| i + 1);
 
-        let pl_idx = format_keys.iter().position(|k| *k == "PL");
-        if n_smpl == 0 || pl_idx.is_none() {
-            return legacy_out(call_record_legacy(rec, selected, cfg, ploidies));
-        }
-        let pl_idx = pl_idx.unwrap();
-
-        let mut pls: Vec<i32> = vec![0; n_smpl * n_gt];
+        let pl_idx = format_keys
+            .iter()
+            .position(|k| *k == "PL")
+            .with_context(|| format!("call -m requires FORMAT/PL at {}:{}", rec.chrom, rec.pos))?;
+        let mut pls = vec![PL_VECTOR_END; n_smpl * n_gt];
         for (out_i, &si) in selected.iter().enumerate() {
-            let sval = rec.samples.get(si).map(|s| s.as_str()).unwrap_or(".");
-            let parts: Vec<&str> = sval.split(':').collect();
-            let pl_str = parts.get(pl_idx).copied().unwrap_or(".");
             let row = &mut pls[out_i * n_gt..(out_i + 1) * n_gt];
-            if pl_str == "." {
-                for v in row.iter_mut() {
-                    *v = PL_MISSING;
-                }
+            let ploidy = sample_ploidy(cfg, ploidies, out_i);
+            let value = rec
+                .samples
+                .get(si)
+                .and_then(|s| s.split(':').nth(pl_idx))
+                .unwrap_or(".");
+            if value == "." {
+                row.fill(PL_MISSING);
                 continue;
             }
-            let parsed: Vec<i32> = pl_str
+            let parsed: Vec<i32> = value
                 .split(',')
-                .map(|s| s.parse::<i32>().unwrap_or(PL_MISSING))
-                .collect();
-            let ploidy = sample_ploidy(cfg, ploidies, out_i);
-            for v in row.iter_mut() {
-                *v = PL_VECTOR_END;
-            }
-            if ploidy == 1 && parsed.len() == n_als {
-                // Haploid PL (a kira extension; bcftools expects diploid PLs):
-                // one value per allele at the homozygous indices, heterozygotes
-                // as good as absent.
-                for v in row.iter_mut() {
-                    *v = 255;
-                }
-                for (a, v) in parsed.iter().enumerate() {
-                    row[crate::call::math::gt_index(a, a)] = *v;
+                .map(|value| {
+                    if value == "." {
+                        return Ok(PL_MISSING);
+                    }
+                    let pl = value.parse::<i32>().ok().filter(|&pl| pl >= 0);
+                    pl.with_context(|| {
+                        format!(
+                            "call -m: invalid PL value {value:?} at {}:{} (sample {})",
+                            rec.chrom,
+                            rec.pos,
+                            si + 1
+                        )
+                    })
+                })
+                .collect::<Result<_>>()?;
+            if ploidy == 0 && parsed.len() != n_gt {
+                row.fill(PL_MISSING);
+            } else if ploidy == 1 && parsed.len() == n_als {
+                row.fill(255);
+                for (a, v) in parsed.into_iter().enumerate() {
+                    row[crate::call::math::gt_index(a, a)] = v;
                 }
             } else {
-                for (i, v) in parsed.iter().enumerate().take(n_gt) {
-                    row[i] = *v;
-                }
+                ensure!(
+                    parsed.len() == n_gt,
+                    "call -m: invalid PL cardinality at {}:{} (sample {}): expected {n_gt}, found {}",
+                    rec.chrom,
+                    rec.pos,
+                    si + 1,
+                    parsed.len()
+                );
+                row.copy_from_slice(&parsed);
             }
         }
 
@@ -934,31 +1014,14 @@ fn call_record_mcall(
             prior_an_ac,
         }
     };
-    // bcftools sizes the Watterson prior as if every sample had the ploidy
-    // file's maximum ploidy.
-    let max_ploidy = cfg
-        .ploidy_regions
-        .iter()
-        .map(|r| r.ploidy)
-        .fold(cfg.ploidy, u8::max) as usize;
-    let opts = CallerOpts {
-        theta: cfg.theta,
-        indel_theta: cfg.theta,
-        keep_alts: cfg.keep_alts,
-        variants_only: cfg.variants_only,
-        min_ac: 0,
-        ploidy: cfg.ploidy,
-        // Indexed by selected-sample order, which is what `call_site` iterates.
-        per_sample_ploidy: ploidies.map(|p| p.to_vec()),
-        prior_alleles: Some(n_smpl * max_ploidy),
-        groups: site_ctx.groups.map(|g| g.to_vec()),
-        constrain: cfg.constrain,
-        families: site_ctx.families.to_vec(),
-        novel_rate: cfg.novel_rate,
-        ..CallerOpts::default()
+    let caller;
+    let active = if let Some(uniform) = site_ctx.uniform_caller {
+        uniform
+    } else {
+        caller = make_caller(cfg, n_smpl, ploidies, site_ctx.groups, site_ctx.families);
+        &caller
     };
-    let caller = Caller::new(opts, n_smpl);
-    let result = caller.call_site(&mut site);
+    let result = active.call_site(&mut site);
     match result {
         CallResult::Skip => Ok(None),
         CallResult::Called {
@@ -972,7 +1035,7 @@ fn call_record_mcall(
             ac,
             an,
         } => {
-            let out_alts: Vec<String> = alleles_kept
+            let out_alts: Vec<&str> = alleles_kept
                 .iter()
                 .skip(1)
                 .filter_map(|&i| raw_alts.get((i - 1) as usize).cloned())
@@ -988,24 +1051,22 @@ fn call_record_mcall(
                 .collect();
             let map: &AlleleMap = &map_vec;
 
-            // bcftools trims Number=R tags only (`mcall_trim_numberR`); A and
-            // G tags other than PL keep their input values.
-            let info_remapped = if n_new != n_als {
-                remap_info_r(&rec.info, site_ctx.hdr, n_als, n_new, map)
-            } else {
-                rec.info.clone()
-            };
+            let info_remapped = trim_call_info(&rec.info, site_ctx.hdr, n_new, map);
             let info = rebuild_info(&info_remapped, &ac, an);
 
-            // FORMAT: GT first, the input tags subset to the kept alleles (PL
-            // from the caller, dropped at ref-only sites), then GQ/GP.
-            let keep_pl = pls_sub.iter().any(|p| !p.is_empty());
+            let keep_pl = !cfg.hide_pl && pls_sub.iter().any(|p| !p.is_empty());
             let mut fmt_keys: Vec<&str> = vec!["GT"];
-            for k in &format_keys {
-                if *k == "GT" || (*k == "PL" && !keep_pl) {
-                    continue;
+            for &key in &format_keys {
+                let keep = match key {
+                    "GT" | "" | "." => false,
+                    "PL" => keep_pl,
+                    "GQ" => cfg.emit_gq,
+                    "GP" => cfg.emit_gp,
+                    _ => true,
+                };
+                if keep && !fmt_keys.contains(&key) {
+                    fmt_keys.push(key);
                 }
-                fmt_keys.push(k);
             }
             // Appended in mcall's order: GP, then GQ.
             if cfg.emit_gp && !fmt_keys.contains(&"GP") {
@@ -1065,8 +1126,9 @@ fn call_record_mcall(
                             })
                             .collect::<Vec<_>>()
                             .join(","),
-                        "GQ" if cfg.emit_gq && !format_keys.contains(&"GQ") => gqs[i].to_string(),
-                        "GP" if cfg.emit_gp && !format_keys.contains(&"GP") => gps[i]
+                        "GQ" if !gps[i].is_empty() => gqs[i].to_string(),
+                        "GQ" => ".".to_string(),
+                        "GP" => gps[i]
                             .iter()
                             .map(|p| crate::util::fmt_g(*p as f32 as f64))
                             .collect::<Vec<_>>()
@@ -1074,13 +1136,8 @@ fn call_record_mcall(
                         _ => {
                             let idx = format_keys.iter().position(|k| k == key);
                             let raw = idx.and_then(|j| parts.get(j).copied()).unwrap_or(".");
-                            match idx {
-                                Some(j) if n_new != n_als && numbers[j] == FieldNumber::R => {
-                                    remap_value(raw, numbers[j], n_als, n_new, map)
-                                        .unwrap_or_else(|| raw.to_string())
-                                }
-                                _ => raw.to_string(),
-                            }
+                            let number = idx.map_or(FieldNumber::Dot, |j| numbers[j]);
+                            trim_call_sample(raw, number, ploidy, n_new, map)
                         }
                     };
                     fields.push(if v.is_empty() { ".".to_string() } else { v });
@@ -1120,31 +1177,73 @@ fn legacy_out(r: Result<Option<String>>) -> Result<Option<(String, bool)>> {
     }))
 }
 
-/// `remap_info` restricted to Number=R tags.
-fn remap_info_r(
+pub(super) fn trim_call_sample(
+    raw: &str,
+    number: crate::vcf::header::FieldNumber,
+    ploidy: u8,
+    n_new: usize,
+    map: &crate::vcf::alleles::AlleleMap,
+) -> String {
+    use crate::vcf::alleles::{diploid_gt_index, n_diploid_genotypes, remap_value};
+    use crate::vcf::header::FieldNumber;
+
+    if raw == "." || raw.is_empty() {
+        return ".".to_string();
+    }
+    if !number.is_per_allele() {
+        return raw.to_string();
+    }
+    let n_old = map.len();
+    if number == FieldNumber::G {
+        let len = raw.split(',').count();
+        match ploidy {
+            1 if len == n_diploid_genotypes(n_old) && len != n_old => {
+                let values: Vec<&str> = raw.split(',').collect();
+                let mut haploid = vec!["."; n_new];
+                for (old, new) in map.iter().enumerate() {
+                    if let Some(new) = new {
+                        haploid[*new] = values[diploid_gt_index(old, old)];
+                    }
+                }
+                return haploid.join(",");
+            }
+            1 if len == n_old => {}
+            2 if len == n_diploid_genotypes(n_old) => {}
+            _ => return ".".to_string(),
+        }
+    }
+    remap_value(raw, number, n_old, n_new, map)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+pub(super) fn trim_call_info(
     info: &str,
     hdr: &HeaderInfo,
-    n_old: usize,
     n_new: usize,
     map: &crate::vcf::alleles::AlleleMap,
 ) -> String {
     use crate::vcf::alleles::{remap_value, split_info};
     use crate::vcf::header::FieldNumber;
+
     if info == "." || info.is_empty() {
-        return info.to_string();
+        return ".".to_string();
     }
-    let mut parts: Vec<String> = Vec::new();
-    for (k, v) in split_info(info) {
-        match v {
-            Some(v) if hdr.info_number(k) == FieldNumber::R => {
-                match remap_value(v, FieldNumber::R, n_old, n_new, map) {
-                    Some(nv) if nv.is_empty() => {}
-                    Some(nv) => parts.push(format!("{k}={nv}")),
-                    None => parts.push(format!("{k}={v}")),
-                }
+    let mut parts = Vec::new();
+    for (key, value) in split_info(info) {
+        let number = hdr.info_number(key);
+        if number == FieldNumber::A && n_new == 1 {
+            continue;
+        }
+        match value {
+            Some(value) if number.is_per_allele() => {
+                let value = remap_value(value, number, map.len(), n_new, map)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| ".".to_string());
+                parts.push(format!("{key}={value}"));
             }
-            Some(v) => parts.push(format!("{k}={v}")),
-            None => parts.push(k.to_string()),
+            Some(value) => parts.push(format!("{key}={value}")),
+            None => parts.push(key.to_string()),
         }
     }
     if parts.is_empty() {
@@ -1295,429 +1394,6 @@ fn rebuild_info(info: &str, ac: &[u32], an: u32) -> String {
     } else {
         parts.join(";")
     }
-}
-
-fn call_record_legacy(
-    rec: &VcfRecord,
-    selected: &[usize],
-    cfg: &CallConfig,
-    ploidies: Option<&[u8]>,
-) -> Result<Option<String>> {
-    let raw_alts = rec
-        .alt
-        .split(',')
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>();
-
-    let mut kept = Vec::<usize>::new();
-    for (i, a) in raw_alts.iter().enumerate() {
-        if a == "." || a == "*" {
-            continue;
-        }
-        if a.starts_with('<') && a.ends_with('>') {
-            continue;
-        }
-        kept.push(i);
-    }
-    if cfg.mode == CallMode::Consensus && kept.len() > 1 {
-        kept.truncate(1);
-    }
-
-    let out_alts = kept
-        .iter()
-        .filter_map(|&i| raw_alts.get(i).cloned())
-        .collect::<Vec<_>>();
-    let alt_field = if out_alts.is_empty() {
-        ".".to_string()
-    } else {
-        out_alts.join(",")
-    };
-
-    let format_keys = rec
-        .format
-        .as_deref()
-        .unwrap_or("")
-        .split(':')
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
-    let key_pos = format_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k.as_str(), i))
-        .collect::<HashMap<_, _>>();
-
-    let pl_idx = key_pos.get("PL").copied();
-    let ad_idx = key_pos.get("AD").copied();
-    let dp_idx = key_pos.get("DP").copied();
-    let passthrough_keys = format_keys
-        .iter()
-        .filter(|k| k.as_str() != "GT")
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let mut ac = vec![0usize; out_alts.len()];
-    let mut an = 0usize;
-    let mut sample_out = Vec::<String>::new();
-    let mut gq_sum = 0f64;
-    let mut gq_n = 0usize;
-
-    for (out_i, &si) in selected.iter().enumerate() {
-        let ploidy = sample_ploidy(cfg, ploidies, out_i);
-        let sval = rec.samples.get(si).map(|s| s.as_str()).unwrap_or(".");
-        let parts = sval.split(':').collect::<Vec<_>>();
-        let pl = pl_idx
-            .and_then(|i| parts.get(i).copied())
-            .and_then(parse_pl_vec);
-        let ad = ad_idx
-            .and_then(|i| parts.get(i).copied())
-            .map(parse_u32_list)
-            .unwrap_or_default();
-        let dp = dp_idx
-            .and_then(|i| parts.get(i).copied())
-            .and_then(|x| x.parse::<u32>().ok())
-            .unwrap_or_else(|| ad.iter().sum());
-
-        let call = infer_genotype(
-            pl.as_deref(),
-            &ad,
-            dp,
-            raw_alts.len(),
-            &kept,
-            out_alts.is_empty(),
-        );
-
-        // A haploid sample contributes one allele to AC/AN, a ploidy-0 sample none.
-        let called = [call.allele0, call.allele1];
-        for x in called.iter().take(ploidy as usize).flatten() {
-            an += 1;
-            if *x > 0 {
-                let idx = (*x - 1) as usize;
-                if let Some(slot) = ac.get_mut(idx) {
-                    *slot += 1;
-                }
-            }
-        }
-
-        if let Some(v) = call.gq {
-            gq_sum += v as f64;
-            gq_n += 1;
-        }
-
-        let gt = match (call.allele0, call.allele1) {
-            (Some(a), Some(b)) if ploidy != 2 => render_gt(&a.to_string(), &b.to_string(), ploidy),
-            _ if ploidy == 0 => ".".to_string(),
-            _ => call.gt.clone(),
-        };
-        let mut sample_fmt = vec![gt];
-        for k in &passthrough_keys {
-            let v = key_pos
-                .get(k.as_str())
-                .and_then(|idx| parts.get(*idx).copied())
-                .unwrap_or(".");
-            sample_fmt.push(v.to_string());
-        }
-        if cfg.emit_gq && !passthrough_keys.iter().any(|k| k == "GQ") {
-            sample_fmt.push(
-                call.gq
-                    .map(|x| x.to_string())
-                    .unwrap_or_else(|| ".".to_string()),
-            );
-        }
-        if cfg.emit_gp && !passthrough_keys.iter().any(|k| k == "GP") {
-            sample_fmt.push(call.gp.clone().unwrap_or_else(|| ".,.,.".to_string()));
-        }
-        sample_out.push(sample_fmt.join(":"));
-    }
-
-    if cfg.variants_only && ac.iter().all(|&x| x == 0) {
-        return Ok(None);
-    }
-
-    if out_alts.is_empty() && cfg.variants_only {
-        return Ok(None);
-    }
-
-    let mut info_map = parse_info_map(&rec.info);
-    info_map.insert("AN".to_string(), an.to_string());
-    if out_alts.is_empty() {
-        info_map.remove("AC");
-    } else {
-        info_map.insert(
-            "AC".to_string(),
-            ac.iter()
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-
-    let info = render_info_map(&info_map);
-    let qual = if gq_n > 0 {
-        format!("{:.3}", gq_sum / gq_n as f64)
-    } else {
-        rec.qual.clone()
-    };
-
-    if sample_out.is_empty() {
-        return Ok(Some(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            rec.chrom, rec.pos, rec.id, rec.ref_allele, alt_field, qual, rec.filter, info
-        )));
-    }
-
-    let mut fmt_keys = vec!["GT".to_string()];
-    fmt_keys.extend(passthrough_keys.clone());
-    if cfg.emit_gq && !fmt_keys.iter().any(|k| k == "GQ") {
-        fmt_keys.push("GQ".to_string());
-    }
-    if cfg.emit_gp && !fmt_keys.iter().any(|k| k == "GP") {
-        fmt_keys.push("GP".to_string());
-    }
-
-    Ok(Some(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        rec.chrom,
-        rec.pos,
-        rec.id,
-        rec.ref_allele,
-        alt_field,
-        qual,
-        rec.filter,
-        info,
-        fmt_keys.join(":"),
-        sample_out.join("\t")
-    )))
-}
-
-#[derive(Clone)]
-struct GenotypeCall {
-    gt: String,
-    allele0: Option<u8>,
-    allele1: Option<u8>,
-    gq: Option<u32>,
-    gp: Option<String>,
-}
-
-fn infer_genotype(
-    pl: Option<&[u32]>,
-    ad: &[u32],
-    dp: u32,
-    _raw_alt_count: usize,
-    kept_alt_idx: &[usize],
-    no_alt: bool,
-) -> GenotypeCall {
-    let out_alt_count = kept_alt_idx.len();
-    if dp == 0 {
-        return GenotypeCall {
-            gt: "./.".to_string(),
-            allele0: None,
-            allele1: None,
-            gq: None,
-            gp: None,
-        };
-    }
-
-    if no_alt {
-        return GenotypeCall {
-            gt: "0/0".to_string(),
-            allele0: Some(0),
-            allele1: Some(0),
-            gq: Some(99),
-            gp: Some("1".to_string()),
-        };
-    }
-
-    if let Some(pls) = pl {
-        let mut raw_by_out = Vec::<usize>::with_capacity(out_alt_count + 1);
-        raw_by_out.push(0);
-        for &k in kept_alt_idx {
-            raw_by_out.push(k + 1);
-        }
-
-        let pairs = genotype_pairs(out_alt_count + 1);
-        let mut best_pair = (0usize, 0usize);
-        let mut best_idx = 0usize;
-        let mut best_pl = u32::MAX;
-        let mut second = u32::MAX;
-        let mut probs = Vec::<f64>::with_capacity(pairs.len());
-
-        for (i, (a_out, b_out)) in pairs.iter().copied().enumerate() {
-            let a_raw = raw_by_out[a_out];
-            let b_raw = raw_by_out[b_out];
-            let idx = tri_pl_index(a_raw, b_raw);
-            if idx >= pls.len() {
-                probs.push(0.0);
-                continue;
-            }
-            let v = pls[idx];
-            let p = 10f64.powf(-(v as f64) / 10.0);
-            probs.push(p);
-            if v < best_pl {
-                second = best_pl;
-                best_pl = v;
-                best_pair = (a_out, b_out);
-                best_idx = i;
-            } else if v < second {
-                second = v;
-            }
-        }
-
-        if best_pl == u32::MAX {
-            return fallback_ad_call(ad, kept_alt_idx);
-        }
-
-        let sum_p: f64 = probs.iter().sum();
-        let gp = if sum_p > 0.0 {
-            probs
-                .iter()
-                .map(|p| format!("{:.6}", p / sum_p))
-                .collect::<Vec<_>>()
-                .join(",")
-        } else {
-            hard_gp_for_best(out_alt_count + 1, best_idx)
-        };
-
-        let gq = second.saturating_sub(best_pl).min(99);
-        let gt = format!("{}/{}", best_pair.0, best_pair.1);
-
-        return GenotypeCall {
-            gt,
-            allele0: Some(best_pair.0 as u8),
-            allele1: Some(best_pair.1 as u8),
-            gq: Some(gq),
-            gp: Some(gp),
-        };
-    }
-
-    fallback_ad_call(ad, kept_alt_idx)
-}
-
-fn fallback_ad_call(ad: &[u32], kept_alt_idx: &[usize]) -> GenotypeCall {
-    let ref_dp = ad.first().copied().unwrap_or(0);
-    let mut best_alt = 0u32;
-    let mut best_out_idx = 1usize;
-    for (out_i, &k) in kept_alt_idx.iter().enumerate() {
-        if let Some(v) = ad.get(k + 1)
-            && *v > best_alt
-        {
-            best_alt = *v;
-            best_out_idx = out_i + 1;
-        }
-    }
-    let sum = ref_dp + best_alt;
-    if sum == 0 {
-        return GenotypeCall {
-            gt: "./.".to_string(),
-            allele0: None,
-            allele1: None,
-            gq: None,
-            gp: None,
-        };
-    }
-
-    let frac = best_alt as f64 / sum as f64;
-    let (a0, a1) = if frac > 0.8 {
-        (best_out_idx, best_out_idx)
-    } else if frac < 0.2 {
-        (0usize, 0usize)
-    } else {
-        (0usize, best_out_idx)
-    };
-    let gt = format!("{a0}/{a1}");
-    let gp = hard_gp_for_best(
-        kept_alt_idx.len() + 1,
-        genotype_index(kept_alt_idx.len() + 1, a0, a1).unwrap_or(0),
-    );
-
-    GenotypeCall {
-        gt,
-        allele0: Some(a0 as u8),
-        allele1: Some(a1 as u8),
-        gq: Some(60),
-        gp: Some(gp),
-    }
-}
-
-fn tri_pl_index(a: usize, b: usize) -> usize {
-    b * (b + 1) / 2 + a
-}
-
-fn genotype_pairs(n_alleles: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::<(usize, usize)>::new();
-    for a in 0..n_alleles {
-        for b in a..n_alleles {
-            out.push((a, b));
-        }
-    }
-    out
-}
-
-fn genotype_index(n_alleles: usize, a: usize, b: usize) -> Option<usize> {
-    let aa = a.min(b);
-    let bb = a.max(b);
-    let pairs = genotype_pairs(n_alleles);
-    pairs.iter().position(|(x, y)| *x == aa && *y == bb)
-}
-
-fn hard_gp_for_best(n_alleles: usize, best_idx: usize) -> String {
-    let n = n_alleles * (n_alleles + 1) / 2;
-    let mut out = vec!["0".to_string(); n];
-    if let Some(v) = out.get_mut(best_idx) {
-        *v = "1".to_string();
-    }
-    out.join(",")
-}
-
-fn parse_pl_vec(s: &str) -> Option<Vec<u32>> {
-    let vals = s
-        .split(',')
-        .map(|x| x.trim().parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some(vals)
-}
-
-fn parse_u32_list(s: &str) -> Vec<u32> {
-    s.split(',')
-        .map(|x| x.trim().parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-fn parse_info_map(info: &str) -> HashMap<String, String> {
-    let mut out = HashMap::<String, String>::new();
-    if info == "." || info.is_empty() {
-        return out;
-    }
-    for kv in info.split(';') {
-        if kv.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = kv.split_once('=') {
-            out.insert(k.to_string(), v.to_string());
-        } else {
-            out.insert(kv.to_string(), String::new());
-        }
-    }
-    out
-}
-
-fn render_info_map(info: &HashMap<String, String>) -> String {
-    if info.is_empty() {
-        return ".".to_string();
-    }
-    let mut keys = info.keys().cloned().collect::<Vec<_>>();
-    keys.sort();
-    let mut parts = Vec::<String>::with_capacity(keys.len());
-    for k in keys {
-        let v = info.get(&k).map(|x| x.as_str()).unwrap_or("");
-        if v.is_empty() {
-            parts.push(k);
-        } else {
-            parts.push(format!("{k}={v}"));
-        }
-    }
-    parts.join(";")
 }
 
 #[cfg(test)]

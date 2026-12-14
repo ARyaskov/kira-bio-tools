@@ -1232,6 +1232,7 @@ fn run_prepared<W: Write>(
         let mut header = Vec::new();
         tags.fmt_gq = false;
         tags.fmt_pl = true;
+        tags.info_qs = matches!(args.stage, PileupOutput::Evidence(_));
         write_vcf_header(
             &mut header,
             &tags,
@@ -1253,15 +1254,7 @@ fn run_prepared<W: Write>(
             }
             fused = Some(caller);
         } else if write_header {
-            for line in std::str::from_utf8(&header)?.lines() {
-                if line.starts_with("#CHROM") {
-                    writeln!(
-                        out,
-                        "##INFO=<ID=QS,Number=R,Type=Float,Description=\"Normalized allele quality sums\">"
-                    )?;
-                }
-                writeln!(out, "{line}")?;
-            }
+            out.write_all(&header)?;
         }
     } else if write_header {
         if args.bcftools_layout() {
@@ -1439,6 +1432,12 @@ fn write_vcf_header<W: Write>(
         out,
         "##INFO=<ID=INDEL,Number=0,Type=Flag,Description=\"Indicates that the variant is an INDEL.\">"
     )?;
+    if annotate.info_qs {
+        writeln!(
+            out,
+            "##INFO=<ID=QS,Number=R,Type=Float,Description=\"Normalized allele quality sums\">"
+        )?;
+    }
     if annotate.info_ad {
         writeln!(
             out,
@@ -1789,15 +1788,15 @@ fn run_parallel<W: Write>(
         })
     });
 
-    // Reads that start before a chunk but reach into it must be included, so
-    // the left boundary backs up by the longest reference span seen in the data.
-    let max_span: u32 = records_per_sample
-        .iter()
-        .flat_map(|v| v.iter())
-        .map(|lr| lr.ref_end_cached.saturating_sub(lr.ref_start))
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let mut inputs: Vec<_> = records_per_sample
+        .into_iter()
+        .map(|records| {
+            (
+                std::sync::Arc::unwrap_or_clone(records).into_iter(),
+                Vec::<LiveRead>::new(),
+            )
+        })
+        .collect();
 
     use indicatif::{ProgressBar, ProgressStyle};
     let pb = ProgressBar::new(chunks.len() as u64);
@@ -1815,29 +1814,33 @@ fn run_parallel<W: Write>(
     });
 
     for batch in chunks.chunks(rayon::current_num_threads().max(1)) {
-        let buffers: Vec<Vec<u8>> = batch
-            .par_iter()
+        let jobs = batch
+            .iter()
             .map(|chunk| {
-                let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
-                let lo_pos = chunk.start.saturating_sub(max_span);
-                let per_sample: Vec<Vec<LiveRead>> = records_per_sample
-                    .iter()
-                    .map(|all| {
-                        let lo = all.partition_point(|lr| {
-                            (lr.ref_id, lr.ref_start) < (chunk.ref_id, lo_pos)
-                        });
-                        let hi = all.partition_point(|lr| {
+                let per_sample = inputs
+                    .iter_mut()
+                    .map(|(input, carry)| {
+                        let mut reads = std::mem::take(carry);
+                        let count = input.as_slice().partition_point(|lr| {
                             (lr.ref_id, lr.ref_start) < (chunk.ref_id, chunk.end)
                         });
-                        all[lo..hi]
-                            .iter()
-                            .filter(|lr| {
-                                lr.ref_id == chunk.ref_id && lr.ref_end_cached > chunk.start
-                            })
-                            .cloned()
-                            .collect()
+                        reads.extend(input.by_ref().take(count));
+                        carry.extend(
+                            reads
+                                .iter()
+                                .filter(|lr| lr.ref_end_cached > chunk.end)
+                                .cloned(),
+                        );
+                        reads
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                (chunk, per_sample)
+            })
+            .collect::<Vec<_>>();
+        let buffers: Vec<Vec<u8>> = jobs
+            .into_par_iter()
+            .map(|(chunk, per_sample)| {
+                let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
                 let mut result = Ok(());
                 mpileup_engine_from_records_opts(
                     per_sample,
@@ -1902,7 +1905,7 @@ fn compute_chunks(
     for rid in ref_ids {
         let (lo, hi) = per_ref[&rid];
         let span = (hi as u64).saturating_sub(lo as u64).max(1);
-        let share = ((span * n_chunks as u64) / total_span).max(1) as usize;
+        let share = ((span * n_chunks as u64) / total_span).clamp(1, span) as usize;
         let step = (span / share as u64).max(1);
         for i in 0..share {
             let s = lo as u64 + i as u64 * step;
@@ -2151,6 +2154,20 @@ fn dp4_of(counts: &[u32], fwd: &[u32]) -> String {
     format!("{rf},{rr},{af},{ar}")
 }
 
+fn append_quality_sums(info: &mut String, annotate: &AnnotateSpec, site: &CallSite, kept: &[u32]) {
+    if annotate.info_qs
+        && let Some(qs) = &site.qs
+    {
+        info.push_str(";QS=");
+        for (i, &allele) in kept.iter().enumerate() {
+            if i > 0 {
+                info.push(',');
+            }
+            info.push_str(&(qs[allele as usize] as f32).to_string());
+        }
+    }
+}
+
 /// Site-level INFO: depth, mean MAPQ, optional allelic depths by strand and soft-clip count.
 fn site_info(
     total: u32,
@@ -2345,17 +2362,7 @@ fn emit_site(
     let mean_mq = (agg.mq_sum as f64) / (total as f64);
     if direct && args.variants_only && cand.len() == 1 {
         if !ctx.skip_indels {
-            emit_indels(
-                site,
-                &agg,
-                chr,
-                pos1,
-                ref_base,
-                mean_mq,
-                ctx,
-                out,
-                overlapping_reads,
-            )?;
+            emit_indels(site, &agg, chr, pos1, mean_mq, ctx, out, overlapping_reads)?;
         }
         return Ok(());
     }
@@ -2448,17 +2455,7 @@ fn emit_site(
             &quals,
         )?;
         if !ctx.skip_indels {
-            emit_indels(
-                site,
-                &agg,
-                chr,
-                pos1,
-                ref_base,
-                mean_mq,
-                ctx,
-                out,
-                overlapping_reads,
-            )?;
+            emit_indels(site, &agg, chr, pos1, mean_mq, ctx, out, overlapping_reads)?;
         }
         return Ok(());
     }
@@ -2507,7 +2504,8 @@ fn emit_site(
         .iter()
         .map(|&a| agg.fwd_counts[cand[a as usize]])
         .collect();
-    let info = site_info(total, mean_mq, &ad, &adf, agg.n_softclip, annotate, false);
+    let mut info = site_info(total, mean_mq, &ad, &adf, agg.n_softclip, annotate, false);
+    append_quality_sums(&mut info, annotate, &call_site, &alleles_kept);
 
     let snv_emit = any_variant || !args.variants_only;
     if snv_emit && !(args.variants_only && site_qual < args.min_qual as f64) {
@@ -2557,17 +2555,7 @@ fn emit_site(
     }
 
     if !ctx.skip_indels {
-        emit_indels(
-            site,
-            &agg,
-            chr,
-            pos1,
-            ref_base,
-            mean_mq,
-            ctx,
-            out,
-            overlapping_reads,
-        )?;
+        emit_indels(site, &agg, chr, pos1, mean_mq, ctx, out, overlapping_reads)?;
     }
 
     // `--assemble`: at non-reference sites without a CIGAR indel, realign the
@@ -2759,275 +2747,9 @@ fn realign_del_support(
     glocal_support(reads, lo, ext_hi, href, &halt)
 }
 
-/// Emit one VCF record per indel allele (insertion or deletion). Each record
-/// is fully normalized: REF includes the deleted bases (read from FASTA) for
-/// deletions, REF is single-base for insertions.
-#[allow(clippy::too_many_arguments)]
-fn emit_indels(
-    site: &PileupSite,
-    agg: &crate::bam::SampleSiteCounts,
-    chr: &str,
-    pos1: u64,
-    ref_base: u8,
-    mean_mq: f64,
-    ctx: &EmitCtx,
-    out: &mut Vec<u8>,
-    overlapping_reads: &[LiveRead],
-) -> Result<()> {
-    let args = ctx.args;
-    let annotate = ctx.annotate;
-    let (ind_min, ind_af) = if args.variants_only {
-        (
-            args.min_alt_reads.max(ctx.min_ireads),
-            args.min_af.max(ctx.gap_frac),
-        )
-    } else {
-        (ctx.min_ireads, ctx.gap_frac)
-    };
-    let total = agg.indel_depth;
-    let denom = total.max(1) as f64;
-
-    // For each indel allele, emit a biallelic record (REF + this one ALT).
-    for (seq, c, f) in &agg.ins_alleles {
-        let (mn, af) = if ctx.hp_indel {
-            indel_repeat_stringency(ctx.fasta, chr, pos1, seq.as_bytes(), true, ind_min, ind_af)
-        } else {
-            (ind_min, ind_af)
-        };
-        if *c < mn {
-            continue;
-        }
-        let frac = (*c as f64) / denom;
-        if frac < af {
-            continue;
-        }
-        // Re-apply count/fraction thresholds to realignment-confirmed support.
-        if ctx.realign >= 1 {
-            let genuine = realign_ins_support(overlapping_reads, chr, pos1, seq.as_bytes(), ctx);
-            if genuine != u32::MAX && (genuine < mn || (genuine as f64) / denom < af) {
-                continue;
-            }
-        }
-        let ref_str = (ref_base as char).to_string();
-        let alt_str = format!("{}{}", ref_base as char, seq);
-        emit_one_indel(
-            site, agg, chr, pos1, &ref_str, &alt_str, *c, *f, total, mean_mq, ctx, out, annotate,
-        )?;
-    }
-    for (l, c, f) in &agg.del_alleles {
-        // REF = anchor + deleted bases from FASTA; ALT = anchor.
-        let Some(fa) = ctx.fasta else { continue };
-        let Some(deleted) = fa.slice_bytes(chr, pos1 as u32 + 1, *l as usize) else {
-            continue;
-        };
-        if deleted.iter().any(|&b| b == b'N' || b == b'n') {
-            continue;
-        }
-        let (mn, af) = if ctx.hp_indel {
-            indel_repeat_stringency(ctx.fasta, chr, pos1, deleted, false, ind_min, ind_af)
-        } else {
-            (ind_min, ind_af)
-        };
-        if *c < mn {
-            continue;
-        }
-        let frac = (*c as f64) / denom;
-        if frac < af {
-            continue;
-        }
-        if ctx.realign >= 2 {
-            let genuine = realign_del_support(overlapping_reads, chr, pos1, *l, ctx);
-            if genuine != u32::MAX && (genuine < mn || (genuine as f64) / denom < af) {
-                continue;
-            }
-        }
-        let mut ref_str = String::with_capacity(1 + deleted.len());
-        ref_str.push(ref_base as char);
-        for &b in deleted {
-            ref_str.push(b as char);
-        }
-        let alt_str = (ref_base as char).to_string();
-        emit_one_indel(
-            site, agg, chr, pos1, &ref_str, &alt_str, *c, *f, total, mean_mq, ctx, out, annotate,
-        )?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_one_indel(
-    site: &PileupSite,
-    agg: &crate::bam::SampleSiteCounts,
-    chr: &str,
-    pos1: u64,
-    ref_str: &str,
-    alt_str: &str,
-    indel_count: u32,
-    indel_fwd: u32,
-    total: u32,
-    mean_mq: f64,
-    ctx: &EmitCtx,
-    out: &mut Vec<u8>,
-    annotate: &AnnotateSpec,
-) -> Result<()> {
-    let args = ctx.args;
-    // Per sample, a synthetic biallelic pileup: reference reads at quality 30,
-    // indel reads at `indel_qual`, strands from the forward counts; the
-    // dependent-error model then gives PLs and the caller the site.
-    let n_alleles = 2usize;
-    let indel_qual: u8 = if ctx.hp_indel {
-        hp_indel_qual(ctx, chr, pos1, ref_str, alt_str)
-    } else {
-        30
-    };
-    let is_ins = alt_str.len() > ref_str.len();
-    let mut kept_samples: Vec<usize> = Vec::new();
-    let mut per_counts: Vec<(u32, u32, u32, u32)> = Vec::new();
-    let mut pls_all: Vec<i32> = Vec::new();
-    let mut bases: Vec<u16> = Vec::new();
-    let mut qs = [0.0f64; 2];
-    for (si, s) in site.per_sample.iter().enumerate() {
-        if ctx.any_filter && !ctx.sample_keep.get(si).copied().unwrap_or(false) {
-            continue;
-        }
-        kept_samples.push(si);
-        if s.indel_depth == 0 {
-            per_counts.push((0, 0, 0, 0));
-            pls_all.extend([PL_MISSING; 3]);
-            continue;
-        }
-        // Indel count (and forward-strand count) for THIS allele in THIS sample.
-        let (indel_c, indel_f) = if is_ins {
-            let seq = &alt_str[1..];
-            s.ins_alleles
-                .iter()
-                .find(|(k, _, _)| k == seq)
-                .map(|(_, c, f)| (*c, *f))
-                .unwrap_or((0, 0))
-        } else {
-            let dl = (ref_str.len() - 1) as u32;
-            s.del_alleles
-                .iter()
-                .find(|(l, _, _)| *l == dl)
-                .map(|(_, c, f)| (*c, *f))
-                .unwrap_or((0, 0))
-        };
-        let (ref_c, ref_f) = indel_reference_counts(s);
-        bases.clear();
-        bases.extend((0..ref_c).map(|i| pack_base(30, i >= ref_f, 0)));
-        bases.extend((0..indel_c).map(|i| pack_base(indel_qual, i >= indel_f, 1)));
-        let pl = ctx.em.pls(
-            &mut bases,
-            &[0, 1],
-            &mut Drand48::for_site(ctx.seed, site.ref_id, site.pos, si),
-        );
-        pls_all.extend(pl.iter().map(|&v| v as i32));
-        per_counts.push((ref_c, indel_c, ref_f, indel_f));
-        let (qr, qa) = (ref_c as f64 * 30.0, indel_c as f64 * indel_qual as f64);
-        if qr + qa > 0.0 {
-            qs[0] += qr / (qr + qa);
-            qs[1] += qa / (qr + qa);
-        }
-    }
-    let mut call_site = CallSite {
-        n_samples: kept_samples.len(),
-        n_alleles,
-        pls: pls_all,
-        is_indel: true,
-        depths: None,
-        qs: Some(qs.to_vec()),
-        unseen: None,
-        sample_af: None,
-        prior_an_ac: None,
-    };
-    let (ref_total, ref_fwd_total) = indel_reference_counts(agg);
-    if !matches!(args.stage, PileupOutput::Standard) {
-        return emit_candidate(
-            ctx,
-            out,
-            site,
-            call_site,
-            ref_str,
-            alt_str,
-            total,
-            mean_mq,
-            &[ref_total, indel_count],
-            &[ref_fwd_total, indel_fwd],
-            &[ref_total * 30, indel_count * u32::from(indel_qual)],
-        );
-    }
-    let CallResult::Called {
-        alleles_kept,
-        qual: site_qual,
-        gts,
-        gqs,
-        pls: pls_sub,
-        ..
-    } = ctx.caller.call_site(&mut call_site)
-    else {
-        return Ok(());
-    };
-    let site_qual = site_qual.unwrap_or(0.0);
-    let any_variant = alleles_kept.len() > 1;
-    if args.variants_only && (!any_variant || site_qual < args.min_qual as f64) {
-        return Ok(());
-    }
-    let ad = [ref_total, indel_count];
-    let adf = [ref_fwd_total, indel_fwd];
-    let info = site_info(total, mean_mq, &ad, &adf, agg.n_softclip, annotate, true);
-
-    let qual_str = fmt_qual(site_qual);
-    let _ = write!(
-        out,
-        "{}\t{}\t.\t{}\t{}\t{}\t.\t{}\t{}",
-        chr, pos1, ref_str, alt_str, qual_str, info, ctx.fmt_keys
-    );
-    for (k, &si) in kept_samples.iter().enumerate() {
-        out.push(b'\t');
-        let s = &site.per_sample[si];
-        if s.indel_depth == 0 {
-            push_empty_sample_col(out, annotate, n_alleles);
-            continue;
-        }
-        let (ref_c, indel_c, ref_f, indel_f) = per_counts[k];
-        let counts = [ref_c, indel_c];
-        let fwd = [ref_f, indel_f];
-        let quals = [ref_c * 30, indel_c * indel_qual as u32];
-        // An indel candidate called 0/0 prints its ALT, so it keeps the full vector.
-        let raw = &call_site.pls[k * 3..(k + 1) * 3];
-        let pl: &[i32] = if pls_sub[k].is_empty() {
-            raw
-        } else {
-            &pls_sub[k]
-        };
-        push_sample_col(
-            out,
-            annotate,
-            &alleles_kept,
-            gts[k],
-            s.indel_depth,
-            &counts,
-            &fwd,
-            &quals,
-            s.n_softclip,
-            pl,
-            gqs[k],
-        );
-    }
-    out.push(b'\n');
-    Ok(())
-}
-
-fn indel_reference_counts(s: &crate::bam::SampleSiteCounts) -> (u32, u32) {
-    let events = s
-        .ins_alleles
-        .iter()
-        .map(|&(_, c, f)| (c, f))
-        .chain(s.del_alleles.iter().map(|&(_, c, f)| (c, f)));
-    events.fold((s.indel_depth, s.indel_fwd), |(n, f), (alt, forward)| {
-        (n - alt, f - forward)
-    })
-}
+#[path = "mpileup_indels.rs"]
+mod indels;
+use indels::emit_indels;
 
 /// The repeat context of an indel anchored at `pos1`: `seq` is the inserted
 /// or deleted sequence, taken with up to 64 reference bases on each side.
@@ -3043,20 +2765,6 @@ fn str_context_at(
     let left = fa.slice_bytes(chr, left_start, (pos1 as u32 - left_start + 1) as usize)?;
     let right = fa.slice_bytes(chr, pos1 as u32 + 1, 64).unwrap_or(&[]);
     Some(crate::bam::str_model::str_context(seq, left, right, is_ins))
-}
-
-/// `--hp-indel`: the quality of an indel observation from the STR error
-/// model (unit length and copy number of the tract), 30 without a reference.
-fn hp_indel_qual(ctx: &EmitCtx, chr: &str, pos1: u64, ref_str: &str, alt_str: &str) -> u8 {
-    let is_ins = alt_str.len() > ref_str.len();
-    let seq: &[u8] = if is_ins {
-        &alt_str.as_bytes()[1..]
-    } else {
-        &ref_str.as_bytes()[1..]
-    };
-    str_context_at(ctx.fasta, chr, pos1, seq, is_ins)
-        .map(|c| crate::bam::str_model::indel_quality(&c))
-        .unwrap_or(30)
 }
 
 struct AsmCfg {
@@ -3184,6 +2892,7 @@ fn emit_assembled(
     let ref_c = call.total.saturating_sub(call.support);
     let alt_c = call.support;
     let mut info = format!("DP={};INDEL;ASSEMBLED", call.total);
+    append_quality_sums(&mut info, annotate, &call_site, &alleles_kept);
     if annotate.info_ad {
         info.push_str(&format!(";AD={},{}", ref_c, alt_c));
     }

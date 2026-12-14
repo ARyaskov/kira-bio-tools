@@ -38,6 +38,7 @@ pub struct SampleSiteCounts {
     /// Reads with a base at this position before any quality filter
     /// (bcftools' raw depth, INFO/DP).
     pub raw_depth: u32,
+    pub indel_sources: Vec<usize>,
     pub indel_depth: u32,
     pub indel_fwd: u32,
     /// Insertions after this position: (sequence, count, forward count).
@@ -63,6 +64,7 @@ impl SampleSiteCounts {
         self.obs.clear();
         self.obs_src.clear();
         self.raw_depth = 0;
+        self.indel_sources.clear();
         self.indel_depth = 0;
         self.indel_fwd = 0;
         self.ins_alleles.clear();
@@ -389,7 +391,7 @@ impl LiveRead {
     /// The indel that follows `ref_pos` when it is the last aligned base
     /// before an insertion/deletion op (after [`seek`]).
     #[inline]
-    fn indel_after_cursor(&self, ref_pos: u32) -> Option<IndelEvent<'_>> {
+    pub(crate) fn indel_after_cursor(&self, ref_pos: u32) -> Option<IndelEvent<'_>> {
         let &(kind, len) = self.cigar_pairs.get(self.cur_op as usize)?;
         if !is_aligned(kind) || ref_pos + 1 != self.cur_r + len {
             return None;
@@ -409,7 +411,7 @@ impl LiveRead {
     /// Query index range `[s, e)` of the bases spanning reference window
     /// `[w_lo, w_hi)`, including bases the read inserts inside it. `None`
     /// unless the read fully covers the window.
-    fn query_span(&self, w_lo: u32, w_hi: u32) -> Option<(usize, usize)> {
+    pub(crate) fn query_span(&self, w_lo: u32, w_hi: u32) -> Option<(usize, usize)> {
         if self.ref_start > w_lo || self.ref_end() < w_hi {
             return None;
         }
@@ -807,6 +809,7 @@ impl PartialEq for IndelAllele<'_> {
 }
 
 struct IndelObservation<'a> {
+    index: usize,
     allele: IndelAllele<'a>,
     anchor_quality: u8,
     usable: bool,
@@ -814,6 +817,7 @@ struct IndelObservation<'a> {
 }
 
 fn indel_observation<'a>(
+    index: usize,
     lr: &'a LiveRead,
     pos: u32,
     opts: &EngineOpts,
@@ -851,6 +855,7 @@ fn indel_observation<'a>(
         }
     };
     Some(IndelObservation {
+        index,
         allele,
         anchor_quality,
         usable: usable && anchor_quality >= opts.min_bq,
@@ -877,6 +882,7 @@ fn merge_indel_observations<'a>(
 
 fn count_indel_observation(s: &mut SampleSiteCounts, observation: IndelObservation<'_>) {
     let f = u32::from(observation.forward);
+    s.indel_sources.push(observation.index);
     s.indel_depth += 1;
     s.indel_fwd += f;
     match observation.allele {
@@ -926,12 +932,12 @@ fn collect_indel_support(
     for (i, read) in reads.iter().enumerate() {
         let mate = match mates.get(&read.fragment_id) {
             Some(&(first, _)) if first != i => continue,
-            Some(&(_, second)) => second.map(|index| &reads[index]),
+            Some(&(_, second)) => second,
             None => None,
         };
         let observation = merge_indel_observations(
-            indel_observation(read, site.pos, opts),
-            mate.and_then(|mate| indel_observation(mate, site.pos, opts)),
+            indel_observation(i, read, site.pos, opts),
+            mate.and_then(|j| indel_observation(j, &reads[j], site.pos, opts)),
         );
         if let Some(observation) = observation.filter(|observation| observation.usable) {
             count_indel_observation(&mut site.per_sample[read.sample_idx], observation);
@@ -1383,11 +1389,11 @@ pub fn build_live_from_cram_with(
     use noodles_sam::alignment::record::cigar::Op;
     use noodles_sam::alignment::record::data::field::Tag;
     use noodles_sam::alignment::record_buf::data::field::Value;
-    let rg: Option<Vec<u8>> = match rb.data().get(&Tag::READ_GROUP) {
-        Some(Value::String(s)) => Some(s.to_vec()),
+    let rg: Option<&[u8]> = match rb.data().get(&Tag::READ_GROUP) {
+        Some(Value::String(s)) => Some(s.as_ref()),
         _ => None,
     };
-    let sample_idx = resolve(rg.as_deref())?;
+    let sample_idx = resolve(rg)?;
     let nm = rb
         .data()
         .get(&Tag::EDIT_DISTANCE)

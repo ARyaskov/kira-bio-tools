@@ -528,7 +528,7 @@ impl Caller {
                     .map(|v| if v.is_finite() { (v - max).exp() } else { 0.0 })
                     .collect()
             };
-            let (gq, gp) = gq_gp(&weights);
+            let (gq, gp) = gq_gp(&weights, Some(gi));
             gqs[si] = gq;
             gps[si] = gp;
         }
@@ -767,18 +767,17 @@ fn call_genotype(
             }
         }
     }
-    let (gq, gp) = gq_gp(&w);
+    let (gq, gp) = gq_gp(&w, None);
     (Some(best), gq, gp)
 }
 
-/// GQ = phred(1 − w_best/Σw) truncated and capped at 127; GP = w/Σw.
-fn gq_gp(w: &[f64]) -> (u32, Vec<f64>) {
+fn gq_gp(w: &[f64], called: Option<usize>) -> (u32, Vec<f64>) {
     let sum: f64 = w.iter().sum();
     if sum <= 0.0 {
-        return (0, vec![0.0; w.len()]);
+        return (0, Vec::new());
     }
-    let max = w.iter().copied().fold(0.0, f64::max);
-    let p = max / sum;
+    let weight = called.map_or_else(|| w.iter().copied().fold(0.0, f64::max), |i| w[i]);
+    let p = weight / sum;
     let gq = if p >= 1.0 {
         GQ_MAX
     } else {

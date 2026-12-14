@@ -194,3 +194,155 @@ fn solid_nm_weighting_uses_one_length_estimate_across_windows() {
     );
     assert_eq!(whole, windowed);
 }
+
+fn native_indels(bq: u8, mq: u8, deletion: bool, threads: &str) -> anyhow::Result<String> {
+    let dir = tempfile::tempdir()?;
+    let fasta = dir.path().join("ref.fa");
+    let reference = b"GACATCGGATACTAGACGATCGACGTACGGATCAGGTCATCCGTTTAGCATATCTAACTG";
+    std::fs::write(
+        &fasta,
+        format!(">chr1\n{}\n", std::str::from_utf8(reference)?),
+    )?;
+    let args = MpileupArgs::try_parse_from([
+        "mpileup",
+        "--native-layout",
+        "-B",
+        "-v",
+        "-a",
+        "AD,DP,PL,ADF,ADR,INFO/QS",
+        "--threads",
+        threads,
+        "--fasta-ref",
+        fasta.to_str().unwrap(),
+        "<memory>",
+    ])?;
+    let mut reads = Vec::new();
+    for i in 0..10 {
+        let mut seq = reference.to_vec();
+        let gap = if i >= 6 && deletion {
+            seq.remove(30);
+            Kind::Deletion
+        } else {
+            seq.insert(30, if i < 6 { b'C' } else { b'T' });
+            Kind::Insertion
+        };
+        reads.push(LiveRead::new(
+            &seq,
+            &vec![bq; seq.len()],
+            [
+                (Kind::Match, 30),
+                (gap, 1),
+                (
+                    Kind::Match,
+                    (reference.len() - 30 - usize::from(gap == Kind::Deletion)) as u32,
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            0,
+            0,
+            mq,
+            0,
+            0,
+        ));
+    }
+    let header =
+        noodles_sam::io::Reader::new(format!("@SQ\tSN:chr1\tLN:{}\n", reference.len()).as_bytes())
+            .read_header()?;
+    let bam = BamReader::from_parts(reads, header, vec!["sample".into()], vec!["chr1".into()]);
+    let mut out = Vec::new();
+    run_mpileup_from_bams(vec![bam], &args, &mut out)?;
+    Ok(String::from_utf8(out)?)
+}
+
+#[test]
+fn native_indel_likelihoods_compete_and_respond_to_read_quality() -> anyhow::Result<()> {
+    let mut likelihoods = Vec::new();
+    for (bq, mq, del) in [
+        (35, 60, false),
+        (16, 60, false),
+        (35, 19, false),
+        (35, 60, true),
+    ] {
+        let out = native_indels(bq, mq, del, "1")?;
+        let records = out
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "{out}");
+        let fields = records[0].split('\t').collect::<Vec<_>>();
+        assert_eq!(fields[1], "30");
+        assert_eq!(
+            (fields[3], fields[4]),
+            if del { ("GA", "GCA,G") } else { ("G", "GC,GT") },
+            "{bq} {mq} {del} {records:?}"
+        );
+        let sample = fields[8]
+            .split(':')
+            .zip(fields[9].split(':'))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(sample["GT"], "1/2", "{out}");
+        assert_eq!(sample["AD"], "0,6,4");
+        assert_eq!(sample["DP"], "10");
+        let pls = sample["PL"]
+            .split(',')
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(pls.len(), 6);
+        assert_eq!(pls[4], 0);
+        likelihoods.push(pls);
+        let parallel = native_indels(bq, mq, del, "3")?;
+        assert_eq!(
+            records,
+            parallel
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_ne!(likelihoods[0], likelihoods[1]);
+    assert_ne!(likelihoods[0], likelihoods[2]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn bcftools_recalls_competing_native_indels_from_their_likelihoods() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("native.vcf");
+    for deletion in [false, true] {
+        let input = native_indels(35, 60, deletion, "1")?;
+        std::fs::write(&path, &input)?;
+        let output = std::process::Command::new(
+            std::env::var_os("BCFTOOLS").unwrap_or_else(|| "bcftools".into()),
+        )
+        .args(["call", "-m", "-v", "-Ov"])
+        .arg(&path)
+        .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fields = |text: &str| {
+            let line = text.lines().find(|l| !l.starts_with('#')).unwrap();
+            let parts = line.split('\t').collect::<Vec<_>>();
+            let sample = parts[8]
+                .split(':')
+                .zip(parts[9].split(':'))
+                .collect::<std::collections::HashMap<_, _>>();
+            [
+                parts[0],
+                parts[1],
+                parts[3],
+                parts[4],
+                sample["GT"],
+                sample["PL"],
+                sample["AD"],
+            ]
+            .map(str::to_owned)
+        };
+        assert_eq!(fields(&input), fields(std::str::from_utf8(&output.stdout)?));
+    }
+    Ok(())
+}

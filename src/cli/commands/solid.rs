@@ -73,10 +73,15 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
     let dump_bam = std::env::var("KIRA_SOLID_DUMP_BAM").ok();
     let measure_lengths = nm_weight_enabled(&args);
+    let compact = !args.bam_markdup && dump_bam.is_none();
+    let mut lengths = ReadLengths::default();
+    let mut live: Vec<LiveRead> = Vec::new();
+    let mut aligned = 0usize;
     let mut records: Vec<RecordBuf> = Vec::new();
     let model = aligner
         .align_streaming_with_model(index, &reads, |batch| {
             validate_lengths(&batch, has_long)?;
+            let start = records.len();
             super::solid_records::append_batch_with_tags(
                 batch,
                 MAX_ALIGNMENTS,
@@ -84,28 +89,44 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
                 Some(&header),
                 dump_bam.is_some(),
                 &mut records,
-            )
+            )?;
+            aligned += records.len() - start;
+            if measure_lengths {
+                lengths.observe(&records[start..]);
+            }
+            if compact {
+                live.extend(
+                    records
+                        .drain(..)
+                        .filter_map(|rb| build_live_from_cram(&rb, 0)),
+                );
+            }
+            Ok(())
         })
         .context("alignment")?;
     finish_report(report, model)?;
-    let mut lengths = ReadLengths::default();
-    if measure_lengths {
-        lengths.observe(&records);
+    if compact {
+        records.shrink_to_fit();
     }
     eprintln!(
         "[KIRA_SOLID] aligned {} records in {:.1}s (no SAM text)",
-        records.len(),
+        aligned,
         t.elapsed().as_secs_f64()
     );
 
     // ── 4. Coordinate sort (+markdup) in RAM ────────────────────────────────
     let t = std::time::Instant::now();
-    let sorted =
-        super::solid_sort::sort_and_markdup(records, args.bam_markdup).context("sort/markdup")?;
+    let sorted = if compact {
+        use rayon::prelude::*;
+        live.par_sort_by_key(|r| (r.ref_id, r.ref_start, r.is_reverse()));
+        Vec::new()
+    } else {
+        super::solid_sort::sort_and_markdup(records, args.bam_markdup).context("sort/markdup")?
+    };
     eprintln!(
         "[KIRA_SOLID] sorted{} {} records in {:.1}s",
         if args.bam_markdup { "+markdup" } else { "" },
-        sorted.len(),
+        sorted.len() + live.len(),
         t.elapsed().as_secs_f64()
     );
 
@@ -132,15 +153,11 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         eprintln!("[KIRA_SOLID] dumped post-markdup BAM -> {}", dump);
     }
 
-    // ── 5. RecordBuf → LiveRead (mpileup's record form) ─────────────────────
-    // Consume `sorted` as we go: each `RecordBuf` is dropped right after its
-    // `LiveRead` is built, so the two representations never both exist in full.
-    // Iterating by reference instead keeps a complete second copy of every
-    // alignment resident for the rest of the run.
-    let live: Vec<LiveRead> = sorted
-        .into_iter()
-        .filter_map(|rb| build_live_from_cram(&rb, 0))
-        .collect();
+    live.extend(
+        sorted
+            .into_iter()
+            .filter_map(|rb| build_live_from_cram(&rb, 0)),
+    );
 
     // ── 6. In-memory BamReader ──────────────────────────────────────────────
     let ref_names: Vec<String> = header
@@ -387,8 +404,8 @@ pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> 
     if !args.call {
         return Ok(None);
     }
-    let mut emit_gq =
-        !args.legacy_call && crate::bam::AnnotateSpec::parse(Some(&args.mpileup_annotate))?.fmt_gq;
+    let tags = crate::bam::AnnotateSpec::parse(Some(&args.mpileup_annotate))?;
+    let mut emit_gq = tags.fmt_gq;
     let mut emit_gp = false;
     if let Some(spec) = &args.call_annotate {
         for t in spec.split(',').map(str::trim) {
@@ -415,6 +432,7 @@ pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> 
         variants_only: args.mpileup_variants_only,
         emit_gq,
         emit_gp,
+        hide_pl: !tags.fmt_pl,
         theta: args.call_prior,
         ploidy: args.call_ploidy,
         ploidy_regions,
@@ -472,6 +490,9 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
 
 fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<MpileupArgs> {
     let mut mp = build_mpileup_args(args)?;
+    if args.call && args.legacy_call {
+        mp.annotate.push("PL".to_string());
+    }
     if args.call && !args.legacy_call {
         mp.min_alt_reads = 1;
         mp.min_af = 0.0;
@@ -480,7 +501,7 @@ fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<Mp
         mp.gap_frac = 0.0;
         mp.stage = match config {
             Some(cfg) => PileupOutput::Call(Box::new(cfg.clone())),
-            None => PileupOutput::Evidence,
+            None => PileupOutput::Evidence(args.call_ploidy),
         };
     }
     Ok(mp)

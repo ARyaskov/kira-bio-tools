@@ -5,7 +5,7 @@ use std::path::PathBuf;
 pub(crate) enum PileupOutput {
     #[default]
     Standard,
-    Evidence,
+    Evidence(u8),
     Call(Box<crate::call::CallConfig>),
 }
 

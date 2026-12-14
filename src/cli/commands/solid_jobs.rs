@@ -540,7 +540,7 @@ fn coordinate_jobs(
 ) -> Result<Vec<ContigJob>> {
     let ref_id = Some(group[0].id.0);
     let width = group[0].window_len() as u64;
-    let mut jobs = Vec::with_capacity(group.len());
+    let mut ranges: Vec<PileupRange> = Vec::with_capacity(group.len());
     let mut restart = 1;
     let mut furthest_end = 0u64;
     for (index, window) in group.iter().enumerate() {
@@ -565,12 +565,31 @@ fn coordinate_jobs(
             }
         }
         let right = hi.max(furthest_end).min(length);
-        let first = files.partition_point(|w| (u64::from(w.index) + 1) * width < left);
-        let last = files.partition_point(|w| u64::from(w.index) * width < right);
+        if let Some(previous) = ranges.last_mut()
+            && (left.saturating_add(width) < lo || previous.starts.1 > hi)
+        {
+            previous.emit.1 = hi;
+            previous.starts.1 = right;
+        } else {
+            ranges.push(PileupRange {
+                emit: (lo, hi),
+                starts: (left, right),
+            });
+        }
+    }
+    let mut jobs = Vec::with_capacity(ranges.len());
+    let (mut first, mut last) = (0, 0);
+    for range in ranges {
+        while first < files.len() && (u64::from(files[first].index) + 1) * width < range.starts.0 {
+            first += 1;
+        }
+        while last < files.len() && u64::from(files[last].index) * width < range.starts.1 {
+            last += 1;
+        }
         jobs.push(ContigJob {
             ref_id,
-            range: Some((lo, hi)),
-            read_starts: Some((left, right)),
+            range: Some(range.emit),
+            read_starts: Some(range.starts),
             windows: files[first..last].to_vec(),
         });
     }
@@ -730,16 +749,13 @@ fn validate_context_windows(jobs: &[ContigJob], width: u64) -> Result<()> {
     let mut owners = Vec::with_capacity(jobs.len());
     for job in jobs {
         let (lo, hi) = job.range.context("missing solid job range")?;
-        let mut owned = job
-            .windows
-            .iter()
-            .filter(|w| (lo..=hi).contains(&(u64::from(w.index) * width + 1)));
-        let owner = owned.next().context("missing owned solid BAM window")?;
-        ensure!(
-            owned.next().is_none(),
-            "multiple owned BAM windows in solid job"
+        let before = owners.len();
+        owners.extend(
+            job.windows
+                .iter()
+                .filter(|w| (lo..=hi).contains(&(u64::from(w.index) * width + 1))),
         );
-        owners.push(owner);
+        ensure!(owners.len() > before, "missing owned solid BAM window");
     }
     for job in jobs {
         let (left, right) = job.read_starts.context("missing solid job read context")?;
@@ -858,6 +874,7 @@ struct BrowserCallOptions {
     variants_only: bool,
     emit_gq: bool,
     emit_gp: bool,
+    hide_pl: bool,
     theta: f64,
     ploidy: u8,
 }
@@ -924,6 +941,7 @@ pub(super) fn prepare_browser_window(
         variants_only: cfg.variants_only,
         emit_gq: cfg.emit_gq,
         emit_gp: cfg.emit_gp,
+        hide_pl: cfg.hide_pl,
         theta: cfg.theta,
         ploidy: cfg.ploidy,
     })?;
@@ -1100,6 +1118,108 @@ mod range_tests {
                 .map(|&index| WindowFile { index, records: 5 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn continuous_depth_context_is_streamed_once_per_group() -> Result<()> {
+        use super::super::solid_windows::WindowSpiller;
+        use sam::alignment::{
+            RecordBuf,
+            record::{
+                Flags,
+                cigar::{Op, op::Kind},
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let header = super::super::solid::parse_header(b"@SQ\tSN:chr1\tLN:12800\n")?;
+        let mut spill = WindowSpiller::with_start_positions(dir.path().to_owned(), 100);
+        let mut state = 42u64;
+        let reference: String = (0..12800)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                char::from(b"ACGT"[(state >> 62) as usize])
+            })
+            .collect();
+        for i in 0..128 {
+            let mut seq = reference.as_bytes()[100 * i..100 * i + 100].to_vec();
+            seq[50] = if seq[50] == b'C' { b'G' } else { b'C' };
+            let record = RecordBuf::builder()
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_mapping_quality(sam::alignment::record::MappingQuality::new(60).unwrap())
+                .set_alignment_start(noodles_core::Position::new(100 * i + 1).unwrap())
+                .set_cigar(vec![Op::new(Kind::Match, 100)].into())
+                .set_sequence(seq.into())
+                .set_quality_scores(vec![30; 100].into())
+                .build();
+            for _ in 0..4 {
+                spill.push(&header, &record)?;
+            }
+        }
+        let windows = spill.finish_covered()?;
+        let files = windows
+            .iter()
+            .map(|w| WindowFile {
+                index: w.id.1,
+                records: w.records,
+            })
+            .collect::<Vec<_>>();
+        let jobs = coordinate_jobs(&windows, &files, 12800)?;
+        validate_context_windows(&jobs, 100)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].range, Some((1, 100)));
+        assert_eq!(jobs[1].range, Some((101, 12800)));
+        assert_eq!(jobs[1].read_starts, Some((1, 12800)));
+        assert_eq!(jobs.iter().map(|j| j.windows.len()).sum::<usize>(), 129);
+        use clap::Parser;
+        let fasta = dir.path().join("ref.fa");
+        fs::write(&fasta, format!(">chr1\n{reference}\n"))?;
+        let args = SolidArgs::try_parse_from([
+            "solid",
+            "--aligner-ref",
+            fasta.to_str().unwrap(),
+            "--aligner-r1",
+            "r1.fq",
+            "--mpileup-max-depth",
+            "3",
+            "--window-mb",
+            "1",
+            "--threads",
+            "1",
+            "--call",
+            "--output",
+            "out.vcf",
+        ])?;
+        let run = |subset: &[SpilledWindow], range| -> Result<Vec<String>> {
+            let mut out = Vec::new();
+            run_exported_contig(&args, &header, "sample", subset, None, range, &mut out)?;
+            Ok(String::from_utf8(out)?
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect())
+        };
+        let mut grouped = Vec::new();
+        for job in jobs {
+            let inputs = job
+                .windows
+                .iter()
+                .map(|file| {
+                    let w = &windows[file.index as usize];
+                    SpilledWindow::from_export(w.id, w.path.clone(), w.records, 100)
+                })
+                .collect::<Vec<_>>();
+            grouped.extend(run(
+                &inputs,
+                Some(PileupRange {
+                    emit: job.range.unwrap(),
+                    starts: job.read_starts.unwrap(),
+                }),
+            )?);
+        }
+        assert_eq!(grouped.len(), 128);
+        assert_eq!(grouped, run(&windows, None)?);
+        Ok(())
     }
 
     #[test]

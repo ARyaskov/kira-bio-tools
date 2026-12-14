@@ -132,6 +132,17 @@ fn unclipped_end<E>(
 }
 
 fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32) {
+    let ((reference, coordinate, _), _) = duplicate_key(rec, ref_id, start);
+    (reference, coordinate)
+}
+
+type ReadEnd = (usize, i32, bool);
+
+pub(super) fn duplicate_key(
+    rec: &RecordBuf,
+    ref_id: usize,
+    start: usize,
+) -> (ReadEnd, Option<ReadEnd>) {
     let flags = rec.flags();
     let own_end = unclipped_end(
         (start + 1) as i32,
@@ -143,7 +154,7 @@ fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32
             .map(Ok::<_, std::convert::Infallible>),
     )
     .unwrap();
-    let own = (ref_id, own_end);
+    let own = (ref_id, own_end, flags.is_reverse_complemented());
     if flags.is_segmented()
         && !flags.is_mate_unmapped()
         && let (Some(mate_ref_id), Some(mate_start)) =
@@ -159,9 +170,10 @@ fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32
             .unwrap_or(mate_start),
             _ => mate_start,
         };
-        own.min((mate_ref_id, mate_end))
+        let mate = (mate_ref_id, mate_end, flags.is_mate_reverse_complemented());
+        (own.min(mate), Some(own.max(mate)))
     } else {
-        own
+        (own, None)
     }
 }
 
