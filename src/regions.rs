@@ -10,18 +10,14 @@ use anyhow::{Context, Result, bail};
 use memchr::memchr;
 
 use crate::util::Region;
+use crate::vcf::{
+    VcfRecord,
+    span::{self, SpanKind},
+};
 
 /// Overlap mode of bcftools `--regions-overlap`: 0 = POS inside a region,
 /// 1 = the REF span overlaps, 2 = the REF or ALT span overlaps.
 pub type OverlapMode = u8;
-
-pub(crate) fn record_end(pos: u32, ref_len: usize, info: &str) -> u32 {
-    let ref_end = pos.saturating_add(ref_len.max(1) as u32 - 1);
-    info.split(';')
-        .find_map(|field| field.strip_prefix("END=")?.parse::<u32>().ok())
-        .unwrap_or(ref_end)
-        .max(ref_end)
-}
 
 #[derive(Clone, Default, Debug)]
 pub struct RegionSet {
@@ -236,7 +232,42 @@ impl RegionSet {
         if mode == 0 {
             return self.contains(chrom, pos);
         }
-        let end = record_end(pos, refa.len(), info);
+        let end = span::end0(
+            SpanKind::Record,
+            i64::from(pos) - 1,
+            refa,
+            alt,
+            info,
+            "",
+            std::iter::empty(),
+        )
+        .min(u64::from(u32::MAX)) as u32;
+        self.record_passes_span(chrom, pos, end, refa, alt, mode)
+    }
+
+    pub(crate) fn record_passes_vcf(&self, record: &VcfRecord, mode: OverlapMode) -> bool {
+        if mode == 0 {
+            return self.contains(&record.chrom, record.pos);
+        }
+        self.record_passes_span(
+            &record.chrom,
+            record.pos,
+            span::record_end(record),
+            &record.ref_allele,
+            &record.alt,
+            mode,
+        )
+    }
+
+    fn record_passes_span(
+        &self,
+        chrom: &str,
+        pos: u32,
+        end: u32,
+        refa: &str,
+        alt: &str,
+        mode: OverlapMode,
+    ) -> bool {
         let start = if mode == 2 {
             let shared_prefix = alt
                 .split(',')
@@ -282,7 +313,18 @@ impl RegionSet {
             return self.contains(chr, pos);
         };
         let info = cols.nth(2).unwrap_or("");
-        self.record_passes_with_info(chr, pos, refa, alt, info, mode)
+        let format = cols.next().unwrap_or("");
+        let end = span::end0(
+            SpanKind::Record,
+            i64::from(pos) - 1,
+            refa,
+            alt,
+            info,
+            format,
+            cols,
+        )
+        .min(u64::from(u32::MAX)) as u32;
+        self.record_passes_span(chr, pos, end, refa, alt, mode)
     }
 
     /// Stream records overlapping the set through `cb`, reading only the
@@ -318,7 +360,7 @@ impl RegionSet {
         if mode == 0 {
             return self.contains(chrom, pos);
         }
-        self.overlaps_range(chrom, pos, pos + rlen.max(1) - 1)
+        self.overlaps_range(chrom, pos, pos.saturating_add(rlen.max(1) - 1))
     }
 
     /// [`Self::stream_with_index`] for BCF inputs, handing over encoded records

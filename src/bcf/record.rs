@@ -1,5 +1,6 @@
 use super::header::BcfHeaderDict;
 use super::typed::*;
+use crate::vcf::span::{self, SpanKind};
 use anyhow::{Context, Result, bail};
 use std::io::{Cursor, Read, Write};
 
@@ -195,27 +196,16 @@ pub fn encode_record_opts<W: Write>(
     let info_str = cols[7];
 
     let mut info_entries: Vec<(u32, &str, Option<&str>)> = Vec::new();
-    let mut info_end: Option<i64> = None;
     if info_str != "." && !info_str.is_empty() {
         for kv in info_str.split(';') {
             let (k, v) = match kv.split_once('=') {
                 Some((k, v)) => (k, Some(v)),
                 None => (kv, None),
             };
-            if k == "END" {
-                info_end = v.and_then(|v| v.parse::<i64>().ok());
-            }
             match dict.info_idx.get(k) {
                 Some(&idx) => info_entries.push((idx, k, v)),
                 None => undefined_tag(undefined, "INFO", k, chrom, pos1)?,
             }
-        }
-    }
-    let mut rlen = ref_a.len() as i32;
-    if let Some(end) = info_end {
-        let span = end - (pos as i64 + 1) + 1;
-        if span > rlen as i64 {
-            rlen = span.min(i32::MAX as i64) as i32;
         }
     }
     let n_allele = (alts.len() + 1) as u32;
@@ -237,6 +227,43 @@ pub fn encode_record_opts<W: Write>(
         .filter(|k| dict.format_idx.contains_key(**k))
         .count() as u32;
     let n_sample = samples.len() as u32;
+
+    let integer_info = |key| {
+        info_entries
+            .iter()
+            .find(|&&(id, name, _)| {
+                name == key
+                    && dict
+                        .info_field(id)
+                        .is_some_and(|field| field.typ == "Integer")
+            })
+            .and_then(|&(_, _, value)| value)
+    };
+    let block_len = if dict
+        .format_idx
+        .get("LEN")
+        .and_then(|&index| dict.format_field(index))
+        .is_some_and(|field| field.typ == "Integer")
+    {
+        span::block_length(
+            SpanKind::Record,
+            alt_str,
+            format_str,
+            samples.iter().copied(),
+        )
+    } else {
+        0
+    };
+    let end = span::end0_from_fields(
+        SpanKind::Record,
+        i64::from(pos),
+        ref_a.len(),
+        alt_str,
+        integer_info("END").and_then(|value| value.parse().ok()),
+        integer_info("SVLEN"),
+        block_len,
+    );
+    let rlen = (i128::from(end) - i128::from(pos)).min(i128::from(i32::MAX)) as i32;
 
     let mut shared: Vec<u8> = Vec::with_capacity(128);
     shared.extend_from_slice(&rid.to_le_bytes());

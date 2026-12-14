@@ -63,14 +63,7 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
 
     let mut handle = |rec: &crate::vcf::VcfRecord| -> Result<()> {
         if let Some(tf) = &target_filter
-            && !tf.record_passes_with_info(
-                &rec.chrom,
-                rec.pos,
-                &rec.ref_allele,
-                &rec.alt,
-                &rec.info,
-                cfg.targets_overlap,
-            )
+            && !tf.record_passes_vcf(rec, cfg.targets_overlap)
         {
             return Ok(());
         }
@@ -112,14 +105,7 @@ pub fn cmd_query(args: QueryCompatArgs) -> Result<()> {
     } else {
         while let Some(rec) = reader.next_record()? {
             if let Some(rf) = &region_filter
-                && !rf.record_passes_with_info(
-                    &rec.chrom,
-                    rec.pos,
-                    &rec.ref_allele,
-                    &rec.alt,
-                    &rec.info,
-                    cfg.regions_overlap,
-                )
+                && !rf.record_passes_vcf(&rec, cfg.regions_overlap)
             {
                 continue;
             }

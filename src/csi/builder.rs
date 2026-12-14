@@ -16,6 +16,7 @@ use crate::bcf::record::{record_end0, record_meta};
 use crate::bcf::{BCF_MAGIC, BcfReader};
 use crate::bgzf::is_bgzf;
 use crate::vcf::header::HeaderInfo;
+use crate::vcf::span::{self, SpanKind};
 
 /// Bins whose chunks span less than this many compressed bytes are folded
 /// into their parent (`HTS_MIN_MARKER_DIST`).
@@ -260,30 +261,25 @@ impl IndexBuilder {
     }
 }
 
-/// `(beg0, end0)` of a VCF text record for indexing: `[POS-1, POS-1+len(REF))`,
-/// or `[POS-1, INFO/END)` when END is present (`tbx_parse1`, VCF preset).
 pub fn vcf_line_interval(line: &str) -> Option<(&str, u64, u64)> {
-    let mut it = line.split('\t');
-    let chrom = it.next()?;
-    let pos: u64 = it.next()?.parse().ok()?;
-    let _id = it.next()?;
-    let ref_len = it.next()?.len() as u64;
-    let _alt = it.next();
-    let _qual = it.next();
-    let _filter = it.next();
-    let beg0 = pos.saturating_sub(1);
-    let mut end0 = beg0 + ref_len.max(1);
-    if let Some(info) = it.next() {
-        for kv in info.split(';') {
-            if let Some(v) = kv.strip_prefix("END=") {
-                if let Ok(e) = v.parse::<u64>() {
-                    end0 = end0.max(e);
-                }
-                break;
-            }
-        }
-    }
-    Some((chrom, beg0, end0))
+    let mut fields = line.split('\t');
+    let chrom = fields.next()?;
+    let pos = fields.next()?.parse::<i64>().ok()?;
+    let reference = fields.nth(1)?;
+    let alternate = fields.next().unwrap_or("");
+    let info = fields.nth(2).unwrap_or("");
+    let format = fields.next().unwrap_or("");
+    let start = pos.saturating_sub(1).max(0);
+    let end = span::end0(
+        SpanKind::Tabix,
+        start,
+        reference,
+        alternate,
+        info,
+        format,
+        fields,
+    );
+    Some((chrom, start as u64, end))
 }
 
 pub const TBX_GENERIC: i32 = 0;
@@ -424,6 +420,9 @@ fn leading_i64(s: &str) -> Option<i64> {
 
 /// `tbx_parse1`: `(name, beg0, end0)` of a text line under `conf`.
 pub fn tabix_line_interval<'a>(conf: &TabixConf, line: &'a str) -> Option<(&'a str, u64, u64)> {
+    if conf.is_vcf() && conf.preset & TBX_UCSC == 0 {
+        return vcf_line_interval(line);
+    }
     let mut name: Option<&str> = None;
     let (mut beg, mut end): (i64, i64) = (-1, -1);
     for (i, field) in line.split('\t').enumerate() {
@@ -451,54 +450,48 @@ pub fn tabix_line_interval<'a>(conf: &TabixConf, line: &'a str) -> Option<(&'a s
             }
         } else {
             match conf.preset & 0xffff {
-                TBX_GENERIC => {
-                    if id == conf.ec {
-                        end = leading_i64(field)?;
-                    }
-                }
-                TBX_SAM => {
-                    if id == 6 {
-                        // Reference span of the CIGAR: M, D and N consume reference.
-                        let mut l: i64 = 0;
-                        let mut num: i64 = 0;
-                        for c in field.bytes() {
-                            if c.is_ascii_digit() {
-                                num = num * 10 + (c - b'0') as i64;
-                            } else {
-                                if matches!(c.to_ascii_uppercase(), b'M' | b'D' | b'N') {
-                                    l += num;
-                                }
-                                num = 0;
+                TBX_GENERIC if id == conf.ec => end = leading_i64(field)?,
+                TBX_SAM if id == 6 => {
+                    // Reference span of the CIGAR: M, D and N consume reference.
+                    let mut l: i64 = 0;
+                    let mut num: i64 = 0;
+                    for c in field.bytes() {
+                        if c.is_ascii_digit() {
+                            num = num * 10 + (c - b'0') as i64;
+                        } else {
+                            if matches!(c.to_ascii_uppercase(), b'M' | b'D' | b'N') {
+                                l += num;
                             }
-                        }
-                        if l == 0 {
-                            l = 1;
-                        }
-                        end = beg + l;
-                    }
-                }
-                TBX_VCF => {
-                    if id == 4 {
-                        if !field.is_empty() {
-                            end = beg + field.len() as i64;
-                        }
-                    } else if id == 8 {
-                        let v = field
-                            .strip_prefix("END=")
-                            .or_else(|| field.find(";END=").map(|k| &field[k + 5..]));
-                        if let Some(v) = v.filter(|v| !v.starts_with('.'))
-                            && let Some(e) = leading_i64(v)
-                            && e > beg
-                        {
-                            end = e;
+                            num = 0;
                         }
                     }
+                    if l == 0 {
+                        l = 1;
+                    }
+                    end = beg + l;
                 }
                 _ => {}
             }
         }
     }
     let name = name?;
+    if conf.preset & 0xffff == TBX_VCF && beg >= 0 {
+        let mut fields = line.split('\t').skip(3);
+        let reference = fields.next().unwrap_or("");
+        let alternate = fields.next().unwrap_or("");
+        let info = fields.nth(2).unwrap_or("");
+        let format = fields.next().unwrap_or("");
+        let vcf_end = span::end0(
+            SpanKind::Tabix,
+            beg,
+            reference,
+            alternate,
+            info,
+            format,
+            fields,
+        );
+        return Some((name, beg as u64, vcf_end));
+    }
     if beg < 0 || end < 0 {
         return None;
     }
@@ -596,11 +589,7 @@ pub fn build_tabix_index(
             IndexBuilder::new(kind, min_shift, depth)
         });
         let l = line.trim_end_matches(['\r', '\n']);
-        let interval = if conf.is_vcf() {
-            vcf_line_interval(l)
-        } else {
-            tabix_line_interval(conf, l)
-        };
+        let interval = tabix_line_interval(conf, l);
         let Some((chrom, beg0, end0)) = interval else {
             // htslib skips lines it cannot parse.
             eprintln!(

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::binning::BinIndex;
-use super::builder::{TabixConf, find_index_for, tabix_line_interval, vcf_line_interval};
+use super::builder::{TabixConf, find_index_for, tabix_line_interval};
 use crate::bcf::record::{record_end0, record_meta};
 use crate::bcf::{BCF_MAGIC, BcfReader};
 
@@ -235,11 +235,7 @@ impl IndexedVcfReader {
                         if l.is_empty() || l.as_bytes()[0] == conf.meta {
                             continue;
                         }
-                        let interval = if conf.is_vcf() {
-                            vcf_line_interval(l)
-                        } else {
-                            tabix_line_interval(&conf, l)
-                        };
+                        let interval = tabix_line_interval(&conf, l);
                         let Some((c, rb, re)) = interval else {
                             continue;
                         };

@@ -49,7 +49,7 @@ impl KbiBuilder {
     #[inline]
     pub fn add_record(&mut self, record: &VcfRecord) {
         self.add(record.key(), record.offset);
-        let end = crate::regions::record_end(record.pos, record.ref_allele.len(), &record.info);
+        let end = crate::vcf::span::record_end(record);
         if end > record.pos {
             let span = self.lookback.entry(record.chr_id).or_default();
             *span = (*span).max(end - record.pos);

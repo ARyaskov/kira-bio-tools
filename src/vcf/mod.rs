@@ -7,6 +7,7 @@ mod parser;
 mod reader;
 pub mod simd;
 pub mod sink;
+pub(crate) mod span;
 pub mod structs;
 mod text;
 mod unified_reader;
