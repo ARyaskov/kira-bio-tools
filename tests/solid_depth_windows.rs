@@ -95,6 +95,10 @@ impl Fixture {
     }
 
     fn command(&self, windows: &str, cap: &str) -> Command {
+        self.command_threads(windows, cap, "1")
+    }
+
+    fn command_threads(&self, windows: &str, cap: &str, threads: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
         command
             .args(["solid", "--aligner-ref"])
@@ -103,7 +107,7 @@ impl Fixture {
             .arg(&self.reads)
             .args([
                 "--threads",
-                "1",
+                threads,
                 "--window-mb",
                 windows,
                 "--mpileup-max-depth",
@@ -323,4 +327,44 @@ fn cross_window_depth_and_allele_depth_match_bcftools() {
     let expected = depth_and_ad(&oracle.stdout);
     assert_eq!(expected.len(), SNVS.len());
     assert_eq!(depth_and_ad(&windowed), expected);
+}
+
+#[test]
+fn called_vcf_is_invariant_to_windows_batch_size_and_threads() {
+    let fixture = Fixture::with_boundary_deletion();
+    for markdup in [false, true] {
+        for cap in ["0", "12"] {
+            let mut baseline = None;
+            for (window, batch, threads) in
+                [("0", "1000000", "1"), ("1", "300", "2"), ("2", "1500", "1")]
+            {
+                let path = fixture
+                    .directory
+                    .path()
+                    .join(format!("calls-{markdup}-{cap}-{window}.vcf"));
+                let mut adjusted = fixture.command_threads(window, cap, threads);
+                adjusted
+                    .args(["--call", "--aligner-batch", batch, "-o"])
+                    .arg(&path);
+                if markdup {
+                    adjusted.arg("--bam-markdup");
+                }
+                require_success(adjusted.output().unwrap());
+                let vcf = fs::read_to_string(path).unwrap();
+                assert!(
+                    vcf.lines()
+                        .any(|line| !line.starts_with('#') && line.contains("GT")),
+                    "{vcf}"
+                );
+                if let Some(expected) = &baseline {
+                    assert_eq!(
+                        expected, &vcf,
+                        "window={window} markdup={markdup} cap={cap}"
+                    );
+                } else {
+                    baseline = Some(vcf);
+                }
+            }
+        }
+    }
 }
