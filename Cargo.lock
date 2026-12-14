@@ -1160,13 +1160,14 @@ dependencies = [
 
 [[package]]
 name = "kira-bam"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32c698fc717e1e9453691496c43010dc5917ccef30fb7d9eb0c99bb1e1b84a5a"
+checksum = "d6625582a7ae790a9087e8bbe81bfab2721a04b77cc205cb55a7411f8d096747"
 dependencies = [
  "anyhow",
  "bstr",
  "clap",
+ "flate2",
  "memmap2",
  "noodles-bam 0.98.0",
  "noodles-bgzf 0.52.0",

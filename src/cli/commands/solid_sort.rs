@@ -97,39 +97,23 @@ pub(super) fn sort_and_markdup(
 ) -> Result<Vec<RecordBuf>> {
     sort_coordinate(&mut records);
     if markdup {
-        mark_duplicates(&mut records);
+        mark_duplicates(&mut records)?;
     }
     Ok(records)
 }
 
-fn mark_duplicates(records: &mut [RecordBuf]) {
+fn mark_duplicates(records: &mut [RecordBuf]) -> Result<()> {
     use crate::fx::FxHashMap;
-    use noodles_sam::alignment::record::{Flags, data::field::Tag};
+    use noodles_sam::alignment::record::Flags;
     let mut winners = FxHashMap::default();
     let name = |i: usize| -> &[u8] { records[i].name().map_or(&[], |n| n.as_ref()) };
     let mut slots = Vec::with_capacity(records.len());
     let mut templates = Vec::new();
     for (i, record) in records.iter().enumerate() {
-        let flags = record.flags();
-        if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
-            continue;
-        }
-        let (Some(id), Some(pos)) = (record.reference_sequence_id(), record.alignment_start())
-        else {
+        let Some(candidate) = super::solid_windows::duplicate_candidate(record)? else {
             continue;
         };
-        let key = super::solid_windows::duplicate_key(record, id, usize::from(pos) - 1);
-        let mate_score = if key.1.is_some() {
-            record
-                .data()
-                .get(&Tag::new(b'm', b's'))
-                .and_then(|v| v.as_int())
-                .unwrap_or(0)
-                .max(0) as u64
-        } else {
-            0
-        };
-        let score = mate_score
+        let score = u64::from(candidate.mate_score)
             + record
                 .quality_scores()
                 .as_ref()
@@ -137,13 +121,13 @@ fn mark_duplicates(records: &mut [RecordBuf]) {
                 .filter(|&&q| q >= 15)
                 .map(|&q| u64::from(q))
                 .sum::<u64>();
-        let slot = *winners.entry(key).or_insert_with(|| {
+        let slot = *winners.entry(candidate.key).or_insert_with(|| {
             templates.push((i, score));
             templates.len() - 1
         });
         slots.push((i, slot));
         let (winner, best) = templates[slot];
-        if name(i) != name(winner) && (score > best || (score == best && name(i) < name(winner))) {
+        if score > best || (score == best && name(i) < name(winner)) {
             templates[slot] = (i, score);
         }
     }
@@ -154,6 +138,7 @@ fn mark_duplicates(records: &mut [RecordBuf]) {
             *records[i].flags_mut() |= Flags::DUPLICATE;
         }
     }
+    Ok(())
 }
 
 fn sort_coordinate(records: &mut [RecordBuf]) {
@@ -301,6 +286,86 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(got.iter().filter(|r| !r.flags().is_duplicate()).count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_selection_matches_kira_bam_for_qc_and_repeated_names() -> anyhow::Result<()> {
+        let mut failed = record("failed", 1, 50);
+        *failed.flags_mut() = Flags::QC_FAIL;
+        let records = vec![
+            failed,
+            record("loser", 1, 20),
+            record("winner", 1, 30),
+            record("same", 10, 20),
+            record("same", 10, 40),
+            record("other", 10, 30),
+        ];
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(
+            records
+                .clone()
+                .into_iter()
+                .map(super::to_sort_record)
+                .collect(),
+            true,
+        )?;
+        let actual = sort_and_markdup(records, true)?;
+        let flags = |records: &[RecordBuf]| {
+            records
+                .iter()
+                .map(|r| r.flags().is_duplicate())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&actual), [false, true, false, false, false, true]);
+        assert_eq!(
+            actual,
+            expected
+                .into_iter()
+                .map(super::from_sort_record)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_pairs_require_valid_mate_metadata() -> anyhow::Result<()> {
+        let mut pair = record("pair", 1, 30);
+        *pair.flags_mut() =
+            Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED;
+        *pair.mate_reference_sequence_id_mut() = Some(0);
+        *pair.mate_alignment_start_mut() = Position::new(80);
+        for (mc, ms) in [
+            (None, Some(120)),
+            (Some("4M"), None),
+            (Some("4M"), Some(-1)),
+            (Some("1M1S2M"), Some(120)),
+            (Some("4M"), Some(120)),
+        ] {
+            let mut rec = pair.clone();
+            if let Some(cigar) = mc {
+                rec.data_mut()
+                    .insert(Tag::MATE_CIGAR, Value::String(cigar.into()));
+            }
+            if let Some(score) = ms {
+                rec.data_mut()
+                    .insert(Tag::new(b'm', b's'), Value::Int32(score));
+            }
+            let expected = kira_bam::markdup::mark_duplicates_in_memory_strict(
+                &mut [super::to_sort_record(rec.clone())],
+                &Default::default(),
+            );
+            let actual = sort_and_markdup(vec![rec.clone()], true);
+            assert_eq!(actual.is_ok(), expected.is_ok(), "MC={mc:?}, ms={ms:?}");
+            assert_eq!(
+                super::super::solid_windows::partition_id(&rec, 100, true).is_ok(),
+                expected.is_ok()
+            );
+            assert_eq!(
+                super::super::solid_windows::partition_id(&rec, 100, false)?,
+                (0, 0)
+            );
+            assert_eq!(sort_and_markdup(vec![rec.clone()], false)?, [rec]);
+        }
         Ok(())
     }
 

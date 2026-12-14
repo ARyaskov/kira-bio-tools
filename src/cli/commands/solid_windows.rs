@@ -13,14 +13,6 @@
 //!   coordinate range — so the extra copies add coverage without double-counting
 //!   sites.
 //!
-//! * **Duplicate marking.** `mark_duplicates_in_memory` picks one winning
-//!   template per position key and flags the rest. Without an `ms` tag the score
-//!   is the read's own base-quality sum, which differs between R1 and R2, so if
-//!   the two mates of a template landed in different windows each would pick its
-//!   winner from a different score population and could disagree. Templates are
-//!   therefore also written to the window of their *leftmost* mate, keeping a
-//!   template's records together for the dedup pass.
-
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom};
@@ -98,54 +90,74 @@ fn finish_writer(writer: BamFileWriter) -> Result<()> {
 }
 
 fn unclipped_end<E>(
-    start: i32,
+    start: usize,
     reverse: bool,
     cigar: impl Iterator<Item = std::result::Result<Op, E>>,
-) -> std::result::Result<i32, E> {
-    let mut reference_span = 0_i32;
-    let mut trailing = 0_i32;
-    let mut leading = 0_i32;
+) -> Option<i64> {
+    let mut reference_span = 0_i64;
+    let mut trailing = 0_i64;
+    let mut leading = 0_i64;
     let mut leading_clips = true;
+    let mut last = None;
     for op in cigar {
-        let op = op?;
-        let len = op.len() as i32;
+        let op = op.ok()?;
+        let len = op.len() as i64;
+        if !(1..1 << 28).contains(&len) {
+            return None;
+        }
         if matches!(op.kind(), Kind::SoftClip | Kind::HardClip) {
             if leading_clips {
-                leading = leading.saturating_add(len);
+                if last == Some(Kind::SoftClip) && op.kind() == Kind::HardClip {
+                    return None;
+                }
+                leading = leading.checked_add(len)?;
+            } else {
+                if last == Some(Kind::HardClip) && op.kind() == Kind::SoftClip {
+                    return None;
+                }
+                trailing = trailing.checked_add(len)?;
             }
-            trailing = trailing.saturating_add(len);
         } else {
+            if trailing != 0 {
+                return None;
+            }
             leading_clips = false;
-            trailing = 0;
             if op.kind().consumes_reference() {
-                reference_span = reference_span.saturating_add(len);
+                reference_span = reference_span.checked_add(len)?;
             }
         }
+        last = Some(op.kind());
     }
-    Ok(if reverse {
-        start
-            .saturating_add(reference_span.saturating_sub(1))
-            .saturating_add(trailing)
+    if reference_span == 0 {
+        return None;
+    }
+    let start = i64::try_from(start).ok()?;
+    if reverse {
+        start.checked_add(reference_span - 1)?.checked_add(trailing)
     } else {
-        start.saturating_sub(leading)
-    })
+        start.checked_sub(leading)
+    }
 }
 
-fn duplicate_anchor(rec: &RecordBuf, ref_id: usize, start: usize) -> (usize, i32) {
-    let ((reference, coordinate, _), _) = duplicate_key(rec, ref_id, start);
-    (reference, coordinate)
+type ReadEnd = (usize, i64, bool);
+
+pub(super) struct DuplicateCandidate {
+    pub key: (ReadEnd, Option<ReadEnd>),
+    pub mate_score: u32,
 }
 
-type ReadEnd = (usize, i32, bool);
-
-pub(super) fn duplicate_key(
-    rec: &RecordBuf,
-    ref_id: usize,
-    start: usize,
-) -> (ReadEnd, Option<ReadEnd>) {
+pub(super) fn duplicate_candidate(rec: &RecordBuf) -> Result<Option<DuplicateCandidate>> {
     let flags = rec.flags();
+    if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() || flags.is_qc_fail()
+    {
+        return Ok(None);
+    }
+    let id = rec
+        .reference_sequence_id()
+        .context("markdup: missing reference")?;
+    let start = rec.alignment_start().context("markdup: missing position")?;
     let own_end = unclipped_end(
-        (start + 1) as i32,
+        start.get(),
         flags.is_reverse_complemented(),
         rec.cigar()
             .as_ref()
@@ -153,40 +165,58 @@ pub(super) fn duplicate_key(
             .copied()
             .map(Ok::<_, std::convert::Infallible>),
     )
-    .unwrap();
-    let own = (ref_id, own_end, flags.is_reverse_complemented());
-    if flags.is_segmented()
-        && !flags.is_mate_unmapped()
-        && let (Some(mate_ref_id), Some(mate_start)) =
-            (rec.mate_reference_sequence_id(), rec.mate_alignment_start())
-    {
-        let mate_start = usize::from(mate_start) as i32;
-        let mate_end = match rec.data().get(&Tag::MATE_CIGAR) {
-            Some(Value::String(mc)) if !mc.is_empty() => unclipped_end(
-                mate_start,
-                flags.is_mate_reverse_complemented(),
-                sam::record::Cigar::new(mc.as_ref()).iter(),
-            )
-            .unwrap_or(mate_start),
-            _ => mate_start,
-        };
-        let mate = (mate_ref_id, mate_end, flags.is_mate_reverse_complemented());
-        (own.min(mate), Some(own.max(mate)))
-    } else {
-        (own, None)
+    .context("markdup: invalid read CIGAR")?;
+    let own = (id, own_end, flags.is_reverse_complemented());
+    if !flags.is_segmented() || flags.is_mate_unmapped() {
+        return Ok(Some(DuplicateCandidate {
+            key: (own, None),
+            mate_score: 0,
+        }));
     }
+    let name = rec
+        .name()
+        .filter(|n| !n.is_empty())
+        .context("markdup: a mapped pair requires a read name")?;
+    let mate_id = rec
+        .mate_reference_sequence_id()
+        .with_context(|| format!("markdup: missing mate reference for {name}"))?;
+    let mate_start = rec
+        .mate_alignment_start()
+        .with_context(|| format!("markdup: missing mate position for {name}"))?;
+    let mate_end = match rec.data().get(&Tag::MATE_CIGAR) {
+        Some(Value::String(mc)) => unclipped_end(
+            mate_start.get(),
+            flags.is_mate_reverse_complemented(),
+            sam::record::Cigar::new(mc.as_ref()).iter(),
+        ),
+        _ => None,
+    }
+    .with_context(|| format!("markdup: missing or invalid MC tag for {name}"))?;
+    let mate_score = rec
+        .data()
+        .get(&Tag::new(b'm', b's'))
+        .and_then(Value::as_int)
+        .and_then(|score| u32::try_from(score).ok())
+        .with_context(|| format!("markdup: missing or invalid ms tag for {name}"))?;
+    let mate = (mate_id, mate_end, flags.is_mate_reverse_complemented());
+    Ok(Some(DuplicateCandidate {
+        key: (own.min(mate), Some(own.max(mate))),
+        mate_score,
+    }))
 }
 
-pub(super) fn partition_id(rec: &RecordBuf, window_len: u32, markdup: bool) -> Option<WindowId> {
-    let ref_id = rec.reference_sequence_id()?;
-    let start = usize::from(rec.alignment_start()?) - 1;
-    let (reference, pos) = if markdup {
-        let (reference, pos) = duplicate_anchor(rec, ref_id, start);
+pub(super) fn partition_id(rec: &RecordBuf, window_len: u32, markdup: bool) -> Result<WindowId> {
+    let (reference, pos) = if markdup && let Some(candidate) = duplicate_candidate(rec)? {
+        let (reference, pos, _) = candidate.key.0;
         (reference, pos.saturating_sub(1).max(0) as usize)
     } else {
-        (ref_id, start)
+        let reference = rec
+            .reference_sequence_id()
+            .context("missing window reference")?;
+        let start = rec.alignment_start().context("missing window position")?;
+        (reference, start.get() - 1)
     };
-    Some((reference, (pos / window_len as usize) as u32))
+    Ok((reference, (pos / window_len as usize) as u32))
 }
 
 impl WindowSpiller {
@@ -254,7 +284,7 @@ impl WindowSpiller {
             SpillMode::Coverage { keep_mate_context } => keep_mate_context,
             SpillMode::DuplicateAnchors | SpillMode::StartPositions => {
                 let markdup = matches!(self.mode, SpillMode::DuplicateAnchors);
-                let id = partition_id(rec, self.window_len, markdup).unwrap();
+                let id = partition_id(rec, self.window_len, markdup)?;
                 return self.write_to_window(header, rec, id, true);
             }
         };
@@ -737,8 +767,10 @@ mod tests {
     fn duplicate_anchors_group_differently_clipped_reads() {
         let dir = tempfile::tempdir().unwrap();
         let mut spiller = WindowSpiller::with_duplicate_anchors(dir.path().to_path_buf(), 100);
-        let unclipped = rec(95, 30, None);
+        let mut unclipped = rec(95, 30, None);
         let mut clipped = rec(105, 20, None);
+        *unclipped.flags_mut() = sam::alignment::record::Flags::empty();
+        *clipped.flags_mut() = sam::alignment::record::Flags::empty();
         *clipped.cigar_mut() =
             Cigar::from(vec![Op::new(Kind::SoftClip, 10), Op::new(Kind::Match, 20)]);
         spiller.push(&header(), &unclipped).unwrap();
@@ -768,8 +800,17 @@ mod tests {
             Op::new(Kind::HardClip, 2),
         ]);
 
-        assert_eq!(duplicate_anchor(&forward, 1, 400), (0, 108));
-        assert_eq!(duplicate_anchor(&reverse, 0, 75), (0, 108));
+        reverse
+            .data_mut()
+            .insert(Tag::MATE_CIGAR, Value::String("36M".into()));
+        for rec in [&mut forward, &mut reverse] {
+            rec.data_mut()
+                .insert(Tag::new(b'm', b's'), Value::from(120));
+            assert_eq!(
+                duplicate_candidate(rec).unwrap().unwrap().key.0,
+                (0, 108, true)
+            );
+        }
     }
 
     #[test]

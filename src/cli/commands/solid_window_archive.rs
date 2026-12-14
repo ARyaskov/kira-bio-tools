@@ -338,7 +338,7 @@ pub(super) fn validate(
                 );
             }
             ensure!(
-                partition_id(&record, window_len, markdup) == Some(fragment.id),
+                partition_id(&record, window_len, markdup)? == fragment.id,
                 "alignment record is in the wrong window"
             );
             if markdup {
