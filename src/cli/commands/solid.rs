@@ -68,12 +68,14 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
 
     // ── 2. Align → records, batch by batch, no SAM text ─────────────────────
     let t = std::time::Instant::now();
+    let has_long = index.has_long_table();
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
     let dump_bam = std::env::var("KIRA_SOLID_DUMP_BAM").ok();
     let measure_lengths = nm_weight_enabled(&args);
     let mut records: Vec<RecordBuf> = Vec::new();
     aligner
         .align_streaming(index, &reads, |batch| {
+            validate_lengths(&batch, has_long)?;
             super::solid_records::append_batch_with_tags(
                 batch,
                 MAX_ALIGNMENTS,
@@ -229,10 +231,26 @@ pub(super) fn load_index(args: &SolidArgs, path: Option<&std::path::Path>) -> Re
                 args.aligner_ref.display()
             );
             let reference = read_reference(&args.aligner_ref).context("load reference")?;
-            Index::build(reference, IndexConfig::default())
+            let config = if args.aligner_mixed_lengths {
+                IndexConfig::default()
+            } else {
+                IndexConfig::short_reads()
+            };
+            Index::try_build(reference, config).context("build alignment index")?
         }
     };
     Ok(index)
+}
+
+pub(super) fn validate_lengths(
+    batch: &kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch,
+    has_long: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        has_long || batch.reads.iter().all(|r| r.seq.len() < 500),
+        "reads of 500 bases or longer require --aligner-mixed-lengths or an index with a long-read table"
+    );
+    Ok(())
 }
 
 /// Run the pileup, piping each site through the caller when one is configured.
@@ -417,6 +435,7 @@ fn run_windowed(
 
     // ── Phase 1: align and spill ────────────────────────────────────────────
     let t = std::time::Instant::now();
+    let has_long = index.has_long_table();
     let header_bytes = aligner.sam_header_bytes(&index).context("SAM header")?;
     let header = parse_header(&header_bytes)?;
     let mark_before_pileup = args.bam_markdup && args.mpileup_max_depth > 0;
@@ -441,6 +460,7 @@ fn run_windowed(
             .align_streaming(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
+                validate_lengths(&batch, has_long)?;
                 super::solid_records::append_batch_with_tags(
                     batch,
                     MAX_ALIGNMENTS,

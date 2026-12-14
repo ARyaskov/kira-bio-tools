@@ -10,6 +10,13 @@ use clap::Parser;
 /// and the optional caller uses `--call-*`.
 #[derive(Parser, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolidArgs {
+    #[arg(
+        long,
+        help = "Build both minimizer tables for reads of 500 bases or longer"
+    )]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aligner_mixed_lengths: bool,
+
     #[arg(long, value_name = "TSV", value_parser = read_profile, help = "Empirical MAPQ profile from aligner eval")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aligner_mapq_calibration: Option<String>,

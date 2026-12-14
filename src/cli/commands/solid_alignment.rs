@@ -97,7 +97,9 @@ impl BatchAligner {
                 .unwrap_or(8_000_000);
             let mmap = index.mmap.as_deref().map(|bytes| &bytes[..]);
             index.short.build_hot_cache(mmap, hot_n, max_occs);
-            index.long.build_hot_cache(mmap, hot_n / 4, max_occs / 4);
+            if index.has_long_table() {
+                index.long.build_hot_cache(mmap, hot_n / 4, max_occs / 4);
+            }
         }
         let pool = DualPool::new(DualPoolConfig {
             p_threads: cfg.num_p_threads,
@@ -150,6 +152,7 @@ impl BatchAligner {
         let (scored, _) = self
             .pipeline
             .process_batch_scored(stage0_input::run(reads), &self.index)?;
+        super::solid::validate_lengths(&scored, self.index.has_long_table())?;
         Ok(scored)
     }
 
