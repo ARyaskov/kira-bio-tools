@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use super::field_metadata::is_missing_value;
 use super::merge_info_helpers::*;
 use crate::annotate::structs::annotate_mode::AnnotateMode;
-use crate::annotate::structs::bundle::{
-    AnnotationBundle, FieldNumber, FieldType, StructuredInfoField,
-};
+use crate::annotate::structs::bundle::{AnnotationBundle, FieldNumber, StructuredInfoField};
 
 /// Threshold (in #fields per bundle) at which we flip from a linear scan over
 /// `bundle.info` to a hashmap.
@@ -220,19 +218,11 @@ pub fn merge_info_fields(
         let field_number = field_meta.get(src_key).copied().unwrap_or(FieldNumber::One);
         let vcf_has_field = info_map.contains_key(dst_key);
         let existing_val = info_map.get(dst_key).map(|s| s.as_str()).unwrap_or("");
-        let mut existing_parts: Vec<&str> = if !existing_val.is_empty() && existing_val != "." {
+        let existing_parts: Vec<&str> = if !existing_val.is_empty() && existing_val != "." {
             existing_val.split(',').collect()
         } else {
             Vec::new()
         };
-        let is_integer = bundle_lookups
-            .iter()
-            .find_map(|lookup| lookup.by_key.get(lookup.bundle, src_key))
-            .is_some_and(|field| field.ty == FieldType::Integer);
-        if is_integer && let Some(idx) = existing_parts.iter().position(|v| is_missing_value(v)) {
-            existing_parts.truncate(idx + 1);
-        }
-
         if field_number == FieldNumber::Zero {
             let has_flag = bundle_lookups
                 .iter()

@@ -1,7 +1,8 @@
 use super::*;
+use crate::annotate::structs::bundle::FieldType;
 
 #[test]
-fn integer_vectors_use_declared_type_when_replacing_missing_values() {
+fn integer_vectors_keep_nonmissing_alleles_after_missing_values() {
     let bundles = ["T", "G"]
         .into_iter()
         .enumerate()
@@ -37,7 +38,7 @@ fn integer_vectors_use_declared_type_when_replacing_missing_values() {
         &metadata,
         &[(key.to_string(), mode)],
     );
-    assert_eq!(merged.map["COUNTS"], "1,2");
+    assert_eq!(merged.map["COUNTS"], "1,99");
 }
 
 fn parse_to_pairs(info: &str) -> Vec<(String, String)> {

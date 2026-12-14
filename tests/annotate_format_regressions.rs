@@ -99,3 +99,47 @@ fn annotate_opens_fresh_ktile_once_and_falls_back_on_invalid_offsets() {
     assert!(stderr.contains(".ktile freshness check failed"));
     assert_eq!(stderr.matches("[ktile] compressed pool:").count(), 0);
 }
+
+#[test]
+fn annotate_fills_only_missing_integer_slots_in_allele_arrays() {
+    for (case, args, files) in [
+        (
+            "test4",
+            &[
+                "-a",
+                "annots4.tab",
+                "-c",
+                "CHROM,POS,REF,ALT,+FA,+FR,+IA,+IR,+SA,+SR",
+                "annotate4.vcf",
+            ],
+            &["annots4.tab", "annotate4.vcf"][..],
+        ),
+        (
+            "test5",
+            &["-a", "db.vcf.gz", "-c", "+INFO", "in.vcf.gz"],
+            &["db.vcf.gz", "db.vcf.gz.tbi", "in.vcf.gz", "in.vcf.gz.tbi"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/annotate")
+            .join(case);
+        for name in files {
+            std::fs::copy(fixture.join(name), dir.path().join(name)).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+            .current_dir(dir.path())
+            .arg("annotate")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let site = text.lines().find(|l| l.starts_with("1\t2\t")).unwrap();
+        assert!(site.contains("IA=1,99;IR=1,99,3;"), "{case}: {site}");
+    }
+}
