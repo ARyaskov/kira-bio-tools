@@ -7,11 +7,91 @@ use kira_ls_aligner::aligner_core::Aligner;
 use kira_ls_aligner::exec::{DualPool, pool::DualPoolConfig};
 use kira_ls_aligner::index::Index;
 use kira_ls_aligner::io::{IngestMode, ReadStream};
+use kira_ls_aligner::mapq::{MapqConfig, assign_mapq_preserving_primary};
 use kira_ls_aligner::pipeline::insert_estimate::InsertEstimator;
 use kira_ls_aligner::pipeline::{Pipeline, stage0_input, stage5_scoring::ScoredBatch};
-use kira_ls_aligner::types::ReadRecord;
+use kira_ls_aligner::types::{Alignment, AlignmentKind, CigarKind, ReadRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+fn paired_mapq(
+    placements: &[Alignment],
+    mates: &[Alignment],
+    read: &ReadRecord,
+    config: &MapqConfig,
+    bonus: i32,
+) -> Option<u8> {
+    let ([primary, competitor], [mate]) = (placements, mates) else {
+        return None;
+    };
+    const CAP: u8 = 20;
+    if primary.mapq >= CAP
+        || !(CAP..=60).contains(&mate.mapq)
+        || !primary.mate.is_proper_pair
+        || !mate.mate.is_proper_pair
+        || primary.ref_id != mate.ref_id
+        || primary.is_rev == mate.is_rev
+        || primary.mate.mate_pos != mate.ref_start
+        || mate.mate.mate_pos != primary.ref_start
+        || !competitor.is_secondary
+        || competitor.is_supplementary
+        || primary.xs_score != Some(competitor.score)
+        || competitor.score == primary.score
+        || config.is_alt(competitor.ref_id)
+        || config.is_alt(primary.ref_id)
+        || [primary, mate].iter().any(|a| {
+            a.kind == AlignmentKind::Rescued
+                || a.is_secondary
+                || a.is_supplementary
+                || a.cigar.len() != 1
+                || a.cigar[0].op != CigarKind::Match
+                || a.cigar[0].len as usize >= config.short_read_len
+                || a.nm.saturating_mul(20) > a.cigar[0].len
+        })
+    {
+        return None;
+    }
+    if competitor.ref_id == mate.ref_id
+        && competitor.is_rev != mate.is_rev
+        && (competitor.ref_start <= mate.ref_start) != competitor.is_rev
+    {
+        return None;
+    }
+    let mut pair = [primary.clone(), competitor.clone()];
+    pair[1].score = competitor.score.saturating_sub(bonus);
+    if pair[1].score >= primary.score {
+        return None;
+    }
+    assign_mapq_preserving_primary(
+        &mut pair,
+        read.seq.len(),
+        read.qual.as_deref(),
+        config.clone(),
+        None,
+        read.repeat_min_occ,
+    );
+    let adjusted = pair[0].mapq.min(CAP).min(mate.mapq);
+    (adjusted > primary.mapq).then_some(adjusted)
+}
+
+pub(super) fn resolve_pair_mapq(batch: &mut ScoredBatch, config: &MapqConfig) {
+    let bonus = kira_ls_aligner::knobs::value("KIRA_PAIR_BONUS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    if bonus <= 0 {
+        return;
+    }
+    let (pairs, _) = batch.alignments.as_chunks_mut::<2>();
+    let (reads, _) = batch.reads.as_chunks::<2>();
+    for ([left, right], reads) in pairs.iter_mut().zip(reads) {
+        if let Some(q) = paired_mapq(left, right, &reads[0], config, bonus) {
+            left[0].mapq = q;
+        } else if let Some(q) = paired_mapq(right, left, &reads[1], config, bonus) {
+            right[0].mapq = q;
+        }
+    }
+}
 
 pub(super) fn tuning_fingerprint() -> Result<String> {
     let mut tuning = Vec::new();
@@ -162,10 +242,17 @@ impl BatchAligner {
     }
 
     pub(super) fn align_reads(&mut self, reads: Vec<ReadRecord>) -> Result<ScoredBatch> {
-        let (scored, _) = self
+        let (mut scored, _) = self
             .pipeline
             .process_batch_scored(stage0_input::run(reads), &self.index)?;
-        super::solid::validate_lengths(&scored, self.index.has_long_table())?;
+        super::solid::prepare_batch(
+            &mut scored,
+            self.index.has_long_table(),
+            self.pipeline
+                .calibration
+                .is_none()
+                .then_some(&self.pipeline.config.mapq),
+        )?;
         Ok(scored)
     }
 

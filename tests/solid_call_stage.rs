@@ -442,6 +442,117 @@ fn sample_field<'a>(line: &'a str, key: &str) -> &'a str {
     sample_col(line).split(':').nth(index).unwrap()
 }
 
+#[test]
+fn solid_resolves_an_inverted_copy_and_a_deletion_in_a_long_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let first = dir.path().join("r1.fq");
+    let second = dir.path().join("r2.fq");
+    let mut reference = dna(2400, 37);
+    reference[500] = b'T';
+    reference[1400] = b'T';
+    reference[1401..1433].copy_from_slice(&b"AAAC".repeat(8));
+    reference[1433..1437].copy_from_slice(b"AATG");
+    let reverse = |bases: &[u8]| {
+        bases
+            .iter()
+            .rev()
+            .copied()
+            .map(complement)
+            .collect::<Vec<_>>()
+    };
+    let mut copy = reverse(&reference[400..601]);
+    copy[100] = complement(b'G');
+    reference[2000..2201].copy_from_slice(&copy);
+    std::fs::write(&fasta, [b">chrT\n".as_slice(), &reference, b"\n"].concat()).unwrap();
+    let calibration = dir.path().join("identity.tsv");
+    let mut profile = String::from("# kira-mapq-calibration v1\n");
+    for q in 0..255 {
+        profile.push_str(&format!("{q}\t{q}\n"));
+    }
+    std::fs::write(&calibration, profile).unwrap();
+    for variant in [false, true] {
+        let mut reads = [Vec::new(), Vec::new()];
+        for i in 0..42 {
+            let mut donor = reference.clone();
+            if variant {
+                if i % 3 == 1 {
+                    donor[500] = b'G';
+                }
+                donor.drain(1401..1405);
+            }
+            for locus in [500, 1400] {
+                let start = locus - 10 - i * 19 % 82 - (i % 2) * 220;
+                let mate = reverse(&donor[start + 220..start + 321]);
+                for (out, seq) in reads.iter_mut().zip([&donor[start..start + 101], &mate]) {
+                    writeln!(
+                        out,
+                        "@pair{locus}_{i}\n{}\n+\n{}",
+                        std::str::from_utf8(seq).unwrap(),
+                        "I".repeat(101)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        std::fs::write(&first, &reads[0]).unwrap();
+        std::fs::write(&second, &reads[1]).unwrap();
+        if variant {
+            let path = dir.path().join("calibrated.vcf");
+            run_solid(
+                &fasta,
+                &first,
+                &second,
+                &path,
+                &[
+                    "--call",
+                    "--aligner-mapq-calibration",
+                    calibration.to_str().unwrap(),
+                ],
+            );
+            let vcf = std::fs::read_to_string(path).unwrap();
+            let records = data_lines(&vcf);
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert!(records[0].starts_with("chrT\t1401\t.\tTAAAC\tT\t"));
+        }
+        for (label, options) in [
+            ("default", &[][..]),
+            ("call", &["--call"][..]),
+            (
+                "window",
+                &[
+                    "--call",
+                    "--window-mb",
+                    "1",
+                    "--mpileup-indel-realign",
+                    "all",
+                ][..],
+            ),
+        ] {
+            let path = dir.path().join(format!("{label}-{variant}.vcf"));
+            run_solid(&fasta, &first, &second, &path, options);
+            let vcf = std::fs::read_to_string(path).unwrap();
+            let records = data_lines(&vcf);
+            if !variant {
+                assert!(records.is_empty(), "{label}: {records:?}");
+                continue;
+            }
+            let calls: Vec<_> = records
+                .iter()
+                .map(|row| {
+                    let cols: Vec<_> = row.split('\t').collect();
+                    (cols[1], cols[3], cols[4], sample_field(row, "GT"))
+                })
+                .collect();
+            assert_eq!(
+                calls,
+                [("501", "T", "G", "0/1"), ("1401", "TAAAC", "T", "1/1")],
+                "{label}: {records:?}"
+            );
+        }
+    }
+}
+
 fn mixed_depth_fixture(dir: &Path) {
     let reference = dna(2500, 0x77ef7c);
     std::fs::write(

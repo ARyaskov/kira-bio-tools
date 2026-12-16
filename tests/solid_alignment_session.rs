@@ -118,7 +118,7 @@ fn alignment_jobs_require_the_linked_aligner_version() -> Result<()> {
     assert_eq!(
         manifest["algorithm"],
         format!(
-            "kira-bt/{}/kira-ls-aligner/{}/2",
+            "kira-bt/{}/kira-ls-aligner/{}/3",
             env!("CARGO_PKG_VERSION"),
             kira_ls_aligner::VERSION
         )
@@ -128,22 +128,22 @@ fn alignment_jobs_require_the_linked_aligner_version() -> Result<()> {
     let spec = previous.as_object_mut().unwrap();
     spec.remove("kira_bt_version");
     spec.remove("parameters_sha256");
-    spec.insert(
-        "algorithm".into(),
-        format!(
-            "kira-bt/{}/kira-ls-aligner/0.9.0/2",
+    for version in [kira_ls_aligner::VERSION, "0.9.0"] {
+        previous["algorithm"] = format!(
+            "kira-bt/{}/kira-ls-aligner/{version}/2",
             env!("CARGO_PKG_VERSION")
         )
-        .into(),
-    );
-    fs::write(manifest_path, serde_json::to_vec(&previous)?)?;
-    let rejected = align(dir.path(), "align").args(["--job", "0"]).output()?;
-    assert!(!rejected.status.success());
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr)
-            .contains("incompatible distributed alignment version")
-    );
-    assert!(!jobs.join("aligned/00000000.bam").exists());
+        .into();
+        fs::write(&manifest_path, serde_json::to_vec(&previous)?)?;
+        let rejected = align(dir.path(), "align").args(["--job", "0"]).output()?;
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("incompatible distributed alignment version"),
+            "{stderr}"
+        );
+        assert!(!jobs.join("aligned/00000000.bam").exists());
+    }
 
     Ok(())
 }

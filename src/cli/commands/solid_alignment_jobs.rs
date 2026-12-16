@@ -62,7 +62,7 @@ const ALIGNMENT_REQUEST_LIMIT: u64 = u64::MAX.ilog10() as u64 + 3;
 
 fn alignment_algorithm() -> String {
     format!(
-        "kira-bt/{}/kira-ls-aligner/{}/2",
+        "kira-bt/{}/kira-ls-aligner/{}/3",
         env!("CARGO_PKG_VERSION"),
         kira_ls_aligner::VERSION
     )

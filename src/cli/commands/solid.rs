@@ -73,6 +73,10 @@ pub fn cmd_solid(mut args: SolidArgs) -> Result<()> {
     let t = std::time::Instant::now();
     let report = alignment_report(&args, &aligner, &index)?;
     let has_long = index.has_long_table();
+    let mapq = args
+        .aligner_mapq_calibration
+        .is_none()
+        .then(|| aligner.config().pipeline.mapq.clone());
     let header = parse_header(&aligner.sam_header_bytes(&index).context("SAM header")?)?;
     let dump_bam = std::env::var("KIRA_SOLID_DUMP_BAM").ok();
     let measure_lengths = nm_weight_enabled(&args);
@@ -82,8 +86,8 @@ pub fn cmd_solid(mut args: SolidArgs) -> Result<()> {
     let mut aligned = 0usize;
     let mut records: Vec<RecordBuf> = Vec::new();
     let model = aligner
-        .align_streaming_with_model(index, &reads, |batch| {
-            validate_lengths(&batch, has_long)?;
+        .align_streaming_with_model(index, &reads, |mut batch| {
+            prepare_batch(&mut batch, has_long, mapq.as_ref())?;
             let start = records.len();
             super::solid_records::append_batch_with_tags(
                 batch,
@@ -394,14 +398,18 @@ pub(super) fn load_index(args: &SolidArgs, path: Option<&std::path::Path>) -> Re
     Ok(index)
 }
 
-pub(super) fn validate_lengths(
-    batch: &kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch,
+pub(super) fn prepare_batch(
+    batch: &mut kira_ls_aligner::pipeline::stage5_scoring::ScoredBatch,
     has_long: bool,
+    mapq: Option<&kira_ls_aligner::mapq::MapqConfig>,
 ) -> Result<()> {
     anyhow::ensure!(
         has_long || batch.reads.iter().all(|r| r.seq.len() < 500),
         "reads of 500 bases or longer require --aligner-mixed-lengths or an index with a long-read table"
     );
+    if let Some(config) = mapq {
+        super::solid_alignment::resolve_pair_mapq(batch, config);
+    }
     Ok(())
 }
 
@@ -642,6 +650,10 @@ fn run_windowed(
     let t = std::time::Instant::now();
     let report = alignment_report(args, &aligner, &index)?;
     let has_long = index.has_long_table();
+    let mapq = args
+        .aligner_mapq_calibration
+        .is_none()
+        .then(|| aligner.config().pipeline.mapq.clone());
     let header_bytes = aligner.sam_header_bytes(&index).context("SAM header")?;
     let header = parse_header(&header_bytes)?;
     let measure_lengths = nm_weight_enabled(args);
@@ -662,10 +674,10 @@ fn run_windowed(
         let total_ref = &mut total;
         let lengths_ref = &mut lengths;
         aligner
-            .align_streaming_with_model(index, reads, move |batch| {
+            .align_streaming_with_model(index, reads, move |mut batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
-                validate_lengths(&batch, has_long)?;
+                prepare_batch(&mut batch, has_long, mapq.as_ref())?;
                 super::solid_records::append_batch_with_tags(
                     batch,
                     MAX_ALIGNMENTS,

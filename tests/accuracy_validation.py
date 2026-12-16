@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -133,6 +135,45 @@ class ValidationTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
             self.assertFalse((self.root / "wrong.json").exists())
+
+    @unittest.skipUnless(os.environ.get("ACCURACY_KIRA_BT") and os.environ.get("NA12878_TESTDATA"),
+                         "set ACCURACY_KIRA_BT and NA12878_TESTDATA to DeepVariant r1.10 testdata/input")
+    def test_na12878_paired_chr20_nist_confidence_regions(self):
+        inputs = Path(os.environ["NA12878_TESTDATA"]).resolve()
+        bam = inputs / "NA12878_S1.chr20.10_10p1mb.bam"
+        fasta = inputs / "ucsc.hg19.chr20.unittest.fasta.gz"
+        self.truth = inputs / "test_nist.b37_chr20_100kbp_at_10mb.vcf.gz"
+        self.bed = inputs / "test_nist.b37_chr20_100kbp_at_10mb.bed"
+        for path, digest in [
+            (bam, "0b82858821bd8817df03b35f90cdfcb2bae53af5ab46e61b8bcff1ad9ba49643"),
+            (fasta, "ec79703b6819d323c1f2da6a15c259384bb3b678914ab34176ea5d11af60988d"),
+            (self.truth, "50cf21fa136216c6aa92d71120d275965cbc0507d82ec1e98800713d92ef3044"),
+            (self.bed, "7105c5d3a7b0efb726562f9ec22b1a3ca31e0ef1c568e1d6f1f703e0407a9553"),
+        ]:
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest, path.name)
+        with gzip.open(fasta) as src:
+            self.reference.write_bytes(src.read())
+        samtools = os.environ.get("SAMTOOLS", "samtools")
+        subprocess.run([samtools, "faidx", self.reference], check=True)
+        pairs = self.root / "pairs.bam"
+        subprocess.run([samtools, "collate", "-u", "-o", pairs, bam], cwd=self.root, check=True)
+        r1, r2 = self.root / "r1.fq", self.root / "r2.fq"
+        subprocess.run([samtools, "fastq", "-n", "-1", r1, "-2", r2,
+                        "-0", os.devnull, "-s", os.devnull, pairs], check=True)
+        work = self.root / "solid"
+        report = self.run_driver(["--r1", str(r1), "--r2", str(r2), "--ploidy", "2",
+                                  "--kira-bt", os.environ["ACCURACY_KIRA_BT"], "--work-dir", str(work)])
+        self.assertEqual(report["metadata"]["confidence_bases"], 8999)
+        metrics = report["classes"]["ALL"]
+        self.assertEqual((metrics["tp_truth"], metrics["fn"], metrics["fp"], metrics["gt_concordance"]),
+                         (49, 0, 0, 1.0))
+        calls = set()
+        for line in (work / "solid.vcf").read_text().splitlines():
+            if not line.startswith("#"):
+                chrom, pos, _, ref, alt, _, _, _, keys, sample = line.split("\t")
+                calls.add((chrom, pos, ref, alt, dict(zip(keys.split(":"), sample.split(":")))["GT"]))
+        self.assertIn(("chr20", "10001019", "T", "G", "0/1"), calls)
+        self.assertIn(("chr20", "10006819", "AAAAC", "A", "1/1"), calls)
 
     @unittest.skipUnless(os.environ.get("ACCURACY_KIRA_BT"), "set ACCURACY_KIRA_BT to a built kira-bt")
     def test_fastq_and_fixed_alignments_recover_known_haploid_variant(self):

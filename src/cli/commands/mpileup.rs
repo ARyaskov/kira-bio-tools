@@ -2782,24 +2782,20 @@ fn realign_del_support(
         return u32::MAX;
     };
     let lo = anchor0.saturating_sub(w);
-    let ext_hi = anchor0 + 1 + w + del_len; // extend right by del_len for post-deletion context
-    let wlen = (ext_hi - lo) as usize;
-    let Some(refbytes) = fa.slice_bytes(chr, lo + 1, wlen) else {
+    let Some(reference) = fa.contig(chr) else {
         return u32::MAX;
     };
-    if refbytes.len() < wlen {
+    let start = anchor0 as usize + 1;
+    let end = start + del_len as usize;
+    if end > reference.len() {
         return u32::MAX;
     }
-    let anchor_off = (anchor0 + 1 - lo) as usize;
-    let dl = del_len as usize;
-    if anchor_off + dl > wlen {
-        return u32::MAX;
-    }
-    let href: &[u8] = &refbytes[..wlen];
-    // Halt = ref with `del_len` bases removed after the anchor (length wlen - dl).
-    let mut halt: Vec<u8> = Vec::with_capacity(wlen - dl);
-    halt.extend_from_slice(&refbytes[..anchor_off]);
-    halt.extend_from_slice(&refbytes[anchor_off + dl..wlen]);
+    let shift = indels::deletion_shift(reference, start, del_len as usize);
+    let ext_hi = (end + shift + w as usize).min(reference.len()) as u32;
+    let href = &reference[lo as usize..ext_hi as usize];
+    let mut halt = Vec::with_capacity(href.len() - del_len as usize);
+    halt.extend_from_slice(&reference[lo as usize..start]);
+    halt.extend_from_slice(&reference[end..ext_hi as usize]);
     glocal_support(reads, lo, ext_hi, href, &halt)
 }
 

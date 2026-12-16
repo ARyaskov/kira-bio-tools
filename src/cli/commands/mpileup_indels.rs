@@ -100,6 +100,21 @@ fn adjacent_substitution(
     alternate.filter(|_| support >= 2)
 }
 
+pub(super) fn deletion_shift(reference: &[u8], start: usize, len: usize) -> usize {
+    const MAX_SHIFT: usize = 256;
+    let shift = reference[start..]
+        .iter()
+        .zip(&reference[start + len..])
+        .take(MAX_SHIFT + 1)
+        .take_while(|(a, b)| a == b && **a != b'N')
+        .count();
+    if (REALIGN_WINDOW as usize..=MAX_SHIFT).contains(&shift) {
+        shift
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_indels(
     site: &PileupSite,
@@ -217,7 +232,12 @@ pub(super) fn emit_indels(
     };
     let n = candidates.len() + 1 + usize::from(compound.is_some());
     let end = next + usize::from(compound.is_some());
-    let hi = (end + REALIGN_WINDOW as usize).min(reference.len());
+    let shift = if deletion > 0 && candidates.len() == 1 && compound.is_none() {
+        deletion_shift(reference, anchor + 1, deletion)
+    } else {
+        0
+    };
+    let hi = (end + shift + REALIGN_WINDOW as usize).min(reference.len());
     let window = &reference[lo..hi];
     let ref_str = std::str::from_utf8(&reference[anchor..end])?;
     let mut haps = vec![window.to_vec()];
@@ -267,6 +287,9 @@ pub(super) fn emit_indels(
         likelihoods.fill(0.);
         for &index in &site.per_sample[si].indel_sources {
             let read = &overlapping_reads[index];
+            if shift > 0 && read.ref_end() as usize <= end + shift {
+                continue;
+            }
             let allele = match read.indel_after_cursor(site.pos) {
                 None => 0,
                 Some(event) => {
