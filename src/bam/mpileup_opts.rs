@@ -142,6 +142,15 @@ impl AnnotateSpec {
     /// bcftools syntax: comma list of tags, `FORMAT/`/`FMT/`/`INFO/` prefixes,
     /// a leading `-` removes a tag; unknown tags are reported and ignored.
     pub fn parse(spec: Option<&str>) -> Result<Self> {
+        Self::parse_with_policy(spec, false)
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn parse_strict(spec: &str) -> Result<Self> {
+        Self::parse_with_policy(Some(spec), true)
+    }
+
+    fn parse_with_policy(spec: Option<&str>, strict: bool) -> Result<Self> {
         let mut s = Self {
             fmt_ad: true,
             fmt_dp: true,
@@ -182,9 +191,10 @@ impl AnnotateSpec {
                 "INFO/DP4" => Some(&mut s.info_dp4),
                 "" => None,
                 other => {
-                    if other.starts_with("INFO/")
-                        || other.starts_with("FORMAT/")
-                        || other.starts_with("FMT/")
+                    if !strict
+                        && (other.starts_with("INFO/")
+                            || other.starts_with("FORMAT/")
+                            || other.starts_with("FMT/"))
                     {
                         eprintln!(
                             "[mpileup] warning: annotation {t:?} is not supported and is ignored"

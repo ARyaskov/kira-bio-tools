@@ -240,7 +240,17 @@ pub(super) fn emit_indels(
     let mut row = Vec::with_capacity(n);
     let ng = n_genotypes(n);
     let haploid = match &args.stage {
-        PileupOutput::Evidence(ploidy) => *ploidy == 1,
+        PileupOutput::Evidence(cfg) => {
+            cfg.ploidy_regions
+                .iter()
+                .find(|region| {
+                    (region.chrom == "*" || region.chrom == chr)
+                        && u64::from(region.beg) <= pos1
+                        && pos1 <= u64::from(region.end)
+                })
+                .map_or(cfg.ploidy, |region| region.ploidy)
+                == 1
+        }
         PileupOutput::Call(_) => ctx
             .fused
             .is_some_and(|caller| caller.first_ploidy_at(chr, pos1 as u32) == 1),

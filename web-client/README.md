@@ -23,7 +23,7 @@ Export windows with `kira-bt solid --export-jobs` using `--call --window-mb 1 --
 kira-bt solid-jobs serve --jobs $jobs --output $vcf --workers 2 --web-root $site --web-window 0 --web-reference $reference
 ```
 
-`--web-window` selects a zero-based entry in the exported manifest's `jobs` array. The coordinator prepares the pileup and sends genotype likelihoods and calling parameters. The browser runs the same Rust caller as ordinary SOLID and returns a fragment for the combined VCF. The limits are 1 Mb per window, 100,000 alignment records in context, 1 MiB of input pileup, and 4 MiB of output VCF. The window requires a positive `--mpileup-max-depth` and uniform ploidy. Use a trusted participant for the reserved window, since the coordinator accepts the result without an independent call.
+`--web-window` selects a zero-based entry in the exported manifest's `jobs` array. The coordinator prepares the pileup and sends genotype likelihoods and calling parameters. The browser runs the same Rust caller as ordinary SOLID and returns a fragment for the combined VCF. The limits are 1 Mb per window, 100,000 alignment records in context, 1 MiB of input pileup, and 4 MiB of output VCF. The window requires a positive `--mpileup-max-depth`. Rebuild the WebAssembly client for regional ploidy. The coordinator resolves the sample label and sends only intervals overlapping the public window. Use a trusted participant for the reserved window, since the coordinator accepts the result without an independent call.
 
 Open the root of the coordinator's HTTPS URL and click **Start processing**. Loopback HTTP works for local testing. Compare the combined VCF against ordinary SOLID with the same inputs and options.
 

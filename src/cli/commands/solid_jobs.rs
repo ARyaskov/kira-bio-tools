@@ -929,10 +929,8 @@ pub(super) fn prepare_browser_window(
 
     let (manifest, header, _) = load_jobs(root)?;
     ensure!(
-        manifest.settings.call
-            && manifest.settings.mpileup_max_depth > 0
-            && !manifest.has_ploidy_file,
-        "browser windows require --call, positive --mpileup-max-depth and uniform ploidy"
+        manifest.settings.call && manifest.settings.mpileup_max_depth > 0,
+        "browser windows require --call and positive --mpileup-max-depth"
     );
     let job = manifest
         .jobs
@@ -959,6 +957,7 @@ pub(super) fn prepare_browser_window(
     let mut args = manifest.settings;
     args.aligner_ref = reference.to_path_buf();
     args.output = result_path(root, task);
+    args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
     let cfg = build_call_config(&args)?.context("browser windows require --call")?;
     let options = serde_json::to_value(BrowserCallOptions {
         consensus: cfg.mode == CallMode::Consensus,
@@ -970,8 +969,25 @@ pub(super) fn prepare_browser_window(
         ploidy: cfg.ploidy,
     })?;
     let mut pileup = BrowserPileup(Vec::new());
+    if !cfg.ploidy_regions.is_empty() {
+        let id = job.ref_id.context("missing browser window contig")?;
+        let (contig, _) = header
+            .reference_sequences()
+            .get_index(id)
+            .context("unknown browser window contig")?;
+        for region in &cfg.ploidy_regions {
+            if region.chrom != "*" && region.chrom.as_bytes() != contig.as_slice() {
+                continue;
+            }
+            let beg = emit.0.max(u64::from(region.beg));
+            let end = emit.1.min(u64::from(region.end));
+            if beg <= end {
+                writeln!(pileup, "KIRA_PLOIDY\t{beg}\t{end}\t{}", region.ploidy)?;
+            }
+        }
+    }
     write_exported_pileup(
-        &args,
+        (&args, &cfg),
         &header,
         &manifest.sample,
         &exported_windows(root, &args, job)?,

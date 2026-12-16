@@ -31,7 +31,7 @@ impl IndelRealignment {
 pub(crate) enum PileupOutput {
     #[default]
     Standard,
-    Evidence(u8),
+    Evidence(Box<crate::call::CallConfig>),
     Call(Box<crate::call::CallConfig>),
 }
 

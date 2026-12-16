@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import subprocess
@@ -190,6 +191,61 @@ def check_protocol(cli, gui, node, folder, jobs, public_file, web_root, env, tok
     print("Native auth and combined presence verified. Served WebAssembly matched the independent SHA-256 oracle.")
 
 
+def check_regional_ploidy(cli, node, folder, web_root, env):
+    reference, reads, ploidy = (folder / f"ploidy.{suffix}" for suffix in ("fa", "fq", "txt"))
+    rng = random.Random(72)
+    sequence = "".join(rng.choices("ACGT", k=1600))
+    reference.write_text(f">chrX\n{sequence}\n")
+    ploidy.write_text("chrX 401 401 M 1\nchrX 801 801 F 0\nchrX 1201 1201 M 0\n* * * * 2\n")
+    with reads.open("w") as out:
+        for pos in [400, 800, 1200]:
+            for offset in range(60, 76):
+                read = list(sequence[pos-offset:pos-offset+150])
+                read[offset] = "C" if read[offset] == "A" else "A"
+                out.write(f"@r{pos}_{offset}\n{''.join(read)}\n+\n{'I' * 150}\n")
+    jobs, merged = folder / "regional-jobs", folder / "regional.vcf"
+    settings = [cli, "solid", "--aligner-ref", reference, "--aligner-r1", reads,
+                "--threads", "1", "--call", "--call-ploidy-file", ploidy, "--call-sex", "M",
+                "--call-annotate", "GP", "--mpileup-max-depth", "100"]
+    native = subprocess.run(settings, env=env, check=True, capture_output=True, timeout=60).stdout
+    assert [row.split(b"\t")[9].split(b":")[0] for row in native.splitlines()
+            if not row.startswith(b"#")] == [b"1", b"1/1"]
+    subprocess.run(settings + ["--window-mb", "1", "--export-jobs", jobs],
+                   env=env, check=True, capture_output=True, timeout=60)
+    with ExitStack() as stack:
+        log = folder / "regional.log"
+        child = start(stack, [cli, "solid-jobs", "serve", "--jobs", jobs, "--output", merged,
+                              "--listen", "127.0.0.1:0", "--workers", "2", "--web-root", web_root,
+                              "--web-window", "0", "--web-reference", reference], env, log)
+        address = wait_for("regional coordinator", lambda: re.search(
+            r"listening on (127\.0\.0\.1:\d+)", text(log)), [(child, log)]).group(1)
+        base = f"http://{address}"
+        headers = identity("regional-test")
+        task = json.loads(request(base, "/v1/web/task", headers=headers)[1])
+        headers["X-Kira-Solid-Lease"] = task["lease"]
+        path = f"/v1/web/chunk/{task['job']}/{task['chunk']}"
+        payload = request(base, path, headers=headers)[1]
+        script = """
+            const fs = require("node:fs");
+            const { exports: api } = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])));
+            const call = JSON.parse(process.argv[2]);
+            const flags = +call.consensus | call.variants_only << 1 | call.emit_gq << 2 |
+                          call.emit_gp << 3 | call.hide_pl << 4;
+            const input = fs.readFileSync(0);
+            new Uint8Array(api.memory.buffer, api.input_ptr(), input.length).set(input);
+            const ptr = api.call_window(input.length, flags, call.theta, call.ploidy);
+            if (!ptr) throw Error("WebAssembly rejected regional pileup");
+            process.stdout.write(Buffer.from(api.memory.buffer, ptr, api.call_output_len()));
+        """
+        called = subprocess.run([node, "-e", script, web_root / "kira_bt_web_client.wasm",
+                                 json.dumps(task["call"])], input=payload, stdout=subprocess.PIPE,
+                                timeout=20, check=True).stdout
+        request(base, path, headers=headers, method="PUT", data=called)
+        wait_for("regional output", merged.is_file, [(child, log)])
+        assert merged.read_bytes() == native
+    print("Regional ploidy matched native SOLID byte for byte through the WebAssembly worker.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check native and browser worker coordination.")
     parser.add_argument("--cli", type=Path, required=True)
@@ -216,6 +272,7 @@ def main():
                        env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     gui = args.gui.resolve(strict=True) if args.gui else None
     check_protocol(cli, gui, args.node, folder, jobs, reference, web_root, env, token)
+    check_regional_ploidy(cli, args.node, folder, web_root, env)
 
 
 if __name__ == "__main__":

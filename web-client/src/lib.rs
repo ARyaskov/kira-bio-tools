@@ -77,7 +77,7 @@ fn call_vcf(
         flags & !0x1f == 0 && theta.is_finite(),
         "invalid SOLID call options"
     );
-    let cfg = CallConfig {
+    let mut cfg = CallConfig {
         mode: if flags & 1 == 0 {
             CallMode::Multiallelic
         } else {
@@ -91,6 +91,33 @@ fn call_vcf(
         ploidy,
         ..CallConfig::default()
     };
+    let mut input = input;
+    while let Some(rest) = input.strip_prefix(b"KIRA_PLOIDY\t") {
+        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+            anyhow::bail!("truncated SOLID ploidy interval");
+        };
+        let mut fields = std::str::from_utf8(&rest[..end])?.split('\t');
+        let mut next = || {
+            fields
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing ploidy field"))
+        };
+        let beg = next()?.parse()?;
+        let end_pos = next()?.parse()?;
+        let value = next()?.parse()?;
+        anyhow::ensure!(
+            beg > 0 && beg <= end_pos && value <= 2 && fields.next().is_none(),
+            "invalid SOLID ploidy interval"
+        );
+        cfg.ploidy_regions.push(call::pedigree::PloidyRegion {
+            chrom: "*".into(),
+            beg,
+            end: end_pos,
+            sex: "*".into(),
+            ploidy: value,
+        });
+        input = &rest[end + 1..];
+    }
     let mut sink = CallSink::new(Cursor::new(output), cfg)?;
     sink.write_all(input)?;
     Ok(sink.finish()?.position() as usize)
@@ -146,6 +173,15 @@ mod tests {
             hidden.lines().last().unwrap().ends_with("GT:GQ\t1/1:127"),
             "{hidden}"
         );
+        let regional = format!("KIRA_PLOIDY\t100\t100\t1\nKIRA_PLOIDY\t1\t1000\t2\n{input}");
+        let size = call_vcf(regional.as_bytes(), &mut output, 2, 0.0011, 2).unwrap();
+        let result = std::str::from_utf8(&output[..size]).unwrap();
+        assert!(!result.contains("KIRA_PLOIDY"));
+        assert!(
+            result.lines().last().unwrap().ends_with("GT:PL\t1:255,0"),
+            "{result}"
+        );
+        assert!(call_vcf(b"KIRA_PLOIDY\t200\t100\t2\n", &mut output, 2, 0.0011, 2).is_err());
         assert!(call_vcf(input.as_bytes(), &mut output, 32, 0.0011, 2).is_err());
         assert!(call_vcf(input.as_bytes(), &mut output, 0, f64::NAN, 2).is_err());
     }

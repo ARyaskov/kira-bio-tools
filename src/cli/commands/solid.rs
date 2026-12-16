@@ -266,7 +266,8 @@ fn alignment_report(
             "max_depth":args.mpileup_max_depth,"nm_weight":args.mpileup_nm_weight,
             "indel_realign":args.mpileup_indel_realign,"annotate":args.mpileup_annotate},
         "caller":{"enabled":args.call,"legacy":args.legacy_call,"consensus":args.call_consensus,
-            "prior":args.call_prior,"ploidy":args.call_ploidy,"annotate":args.call_annotate},
+            "prior":args.call_prior,"ploidy":args.call_ploidy,"sex":args.call_sex,
+            "annotate":args.call_annotate},
         "output":{"format":args.output_type.as_deref().unwrap_or("v"),"index":args.write_index,"gvcf":args.gvcf},
         "window_mb":args.window_mb,
         "contigs":contigs, "alt_contigs":alt,
@@ -466,28 +467,59 @@ impl ReadLengths {
 
 /// Assemble the call-stage config, or `None` when `--call` is off.
 pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> {
+    args.validate()?;
+    let tags = crate::bam::AnnotateSpec::parse_strict(&args.mpileup_annotate)
+        .context("--mpileup-annotate")?;
     if !args.call {
         return Ok(None);
     }
-    let tags = crate::bam::AnnotateSpec::parse(Some(&args.mpileup_annotate))?;
     let mut emit_gq = tags.fmt_gq;
     let mut emit_gp = false;
     if let Some(spec) = &args.call_annotate {
-        for t in spec.split(',').map(str::trim) {
-            if t.eq_ignore_ascii_case("GQ") {
-                emit_gq = true;
-            }
-            if t.eq_ignore_ascii_case("GP") {
-                emit_gp = true;
+        for tag in spec.split(',').map(str::trim) {
+            match tag.to_ascii_uppercase().as_str() {
+                "GQ" | "FORMAT/GQ" | "FMT/GQ" => emit_gq = true,
+                "GP" | "FORMAT/GP" | "FMT/GP" => emit_gp = true,
+                _ => anyhow::bail!("unsupported --call-annotate tag {tag:?}; expected GQ or GP"),
             }
         }
     }
-    let ploidy_regions = match &args.call_ploidy_file {
+    let mut ploidy_regions = match &args.call_ploidy_file {
         Some(p) => {
             parse_ploidy_file(p).with_context(|| format!("--call-ploidy-file {}", p.display()))?
         }
         None => Vec::new(),
     };
+    for region in &ploidy_regions {
+        anyhow::ensure!(
+            region.beg <= region.end && region.ploidy <= 2,
+            "invalid --call-ploidy-file interval or ploidy for {}:{}-{}",
+            region.chrom,
+            region.beg,
+            region.end
+        );
+    }
+    if let Some(sex) = &args.call_sex {
+        anyhow::ensure!(
+            sex != "*" && ploidy_regions.iter().any(|region| region.sex == *sex),
+            "--call-sex label {sex:?} has no matching rows in --call-ploidy-file"
+        );
+        ploidy_regions.reverse();
+        ploidy_regions.sort_by_key(|region| {
+            (
+                region.chrom == "*",
+                region.sex == "*",
+                std::cmp::Reverse(region.beg),
+                region.end,
+            )
+        });
+    }
+    ploidy_regions.retain(|region| {
+        region.sex == "*" || args.call_sex.as_deref() == Some(region.sex.as_str())
+    });
+    for region in &mut ploidy_regions {
+        "*".clone_into(&mut region.sex);
+    }
     let cfg = CallConfig {
         mode: if args.call_consensus {
             CallMode::Consensus
@@ -571,10 +603,9 @@ fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<Mp
         mp.min_qual = 0;
         mp.min_ireads = 1;
         mp.gap_frac = 0.0;
-        mp.stage = match config {
-            Some(cfg) => PileupOutput::Call(Box::new(cfg.clone())),
-            None => PileupOutput::Evidence(args.call_ploidy),
-        };
+        mp.stage = PileupOutput::Call(Box::new(
+            config.context("missing SOLID caller settings")?.clone(),
+        ));
     }
     Ok(mp)
 }
@@ -793,7 +824,7 @@ fn write_windowed_vcf<W: Write>(
 }
 
 pub(super) fn write_exported_pileup<W: Write>(
-    args: &SolidArgs,
+    (args, cfg): (&SolidArgs, &CallConfig),
     header: &sam::Header,
     sample: &str,
     windows: &[SpilledWindow],
@@ -801,7 +832,10 @@ pub(super) fn write_exported_pileup<W: Write>(
     range: PileupRange,
     out: &mut W,
 ) -> Result<()> {
-    let mp_args = configured_pileup(args, None)?;
+    let mut mp_args = configured_pileup(args, Some(cfg))?;
+    if let PileupOutput::Call(cfg) = mp_args.stage {
+        mp_args.stage = PileupOutput::Evidence(cfg);
+    }
     run_windowed_pileup(
         args,
         &mp_args,

@@ -91,7 +91,7 @@ pub struct SolidArgs {
 
     /// Minimum base quality for the mpileup stage. 6 is the validated chr20 optimum
     /// (with NM-aware weighting) for SNP recall; 13 is the samtools default.
-    #[arg(long = "mpileup-min-bq", default_value_t = 13)]
+    #[arg(long = "mpileup-min-bq", default_value_t = 13, value_parser = clap::value_parser!(u32).range(0..=255))]
     pub mpileup_min_bq: u32,
 
     /// NM-aware quality weighting for the mpileup stage: `off`, `auto`, or
@@ -128,26 +128,33 @@ pub struct SolidArgs {
     pub legacy_call: bool,
 
     /// Ploidy for the call stage: 1 (haploid), 2 (diploid) or 0 (no call).
-    /// Ignored unless `--call` is set.
-    #[arg(long = "call-ploidy", value_name = "N", default_value_t = 2)]
+    #[arg(long = "call-ploidy", value_name = "N", default_value_t = 2, requires = "call", value_parser = clap::value_parser!(u8).range(0..=2))]
     pub call_ploidy: u8,
 
     /// Region-dependent ploidy for the call stage: `chrom beg end sex ploidy`,
-    /// as in `bcftools call --ploidy-file`. The fused pipeline has one sample
-    /// and no sex table, so only `*` sex rows apply here.
-    #[arg(long = "call-ploidy-file", value_name = "FILE")]
+    /// as in `bcftools call --ploidy-file`. Supply `--call-sex` to select sex-specific rows.
+    #[arg(long = "call-ploidy-file", value_name = "FILE", requires = "call")]
     pub call_ploidy_file: Option<PathBuf>,
 
+    #[arg(long, value_name = "LABEL", requires_all = ["call", "call_ploidy_file"], help = "Sex label of the sample in the ploidy file")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_sex: Option<String>,
+
     /// Use the consensus caller (`call -c`) instead of the multiallelic one.
-    #[arg(long = "call-consensus", default_value_t = false)]
+    #[arg(long = "call-consensus", default_value_t = false, requires = "call")]
     pub call_consensus: bool,
 
     /// Extra FORMAT tags from the call stage, e.g. `GQ` or `GQ,GP`.
-    #[arg(long = "call-annotate", value_name = "TAGS")]
+    #[arg(long = "call-annotate", value_name = "TAGS", requires = "call")]
     pub call_annotate: Option<String>,
 
     /// Mutation rate prior for the call stage (`bcftools call -P`).
-    #[arg(long = "call-prior", value_name = "FLOAT", default_value_t = 1.1e-3)]
+    #[arg(
+        long = "call-prior",
+        value_name = "FLOAT",
+        default_value_t = 1.1e-3,
+        requires = "call"
+    )]
     pub call_prior: f64,
 
     /// Number of threads.
@@ -216,6 +223,32 @@ impl SolidArgs {
                     format!("read --aligner-mapq-calibration {}", path.display())
                 })?);
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.mpileup_min_bq <= 255,
+            "--mpileup-min-bq must be between 0 and 255"
+        );
+        anyhow::ensure!(
+            self.mpileup_min_mq <= 255,
+            "--mpileup-min-mq must be between 0 and 255"
+        );
+        anyhow::ensure!(
+            self.call
+                || !(self.call_annotate.is_some()
+                    || self.call_consensus
+                    || self.call_ploidy_file.is_some()
+                    || self.call_sex.is_some()
+                    || self.call_ploidy != 2
+                    || self.call_prior != 1.1e-3),
+            "--call-* options require --call"
+        );
+        anyhow::ensure!(
+            self.call_sex.is_none() || self.call_ploidy_file.is_some(),
+            "--call-sex requires --call-ploidy-file"
+        );
         Ok(())
     }
 }
