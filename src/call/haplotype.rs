@@ -209,7 +209,11 @@ pub fn assemble_indel(
     if total == 0 || votes.is_empty() {
         return None;
     }
-    let (ind, support) = votes.into_iter().max_by_key(|(_, c)| *c)?;
+    let (ind, support) = votes.into_iter().max_by(|(a, n), (b, m)| {
+        n.cmp(m).then_with(|| {
+            (b.ref_off, b.is_ins, b.len, &b.bases).cmp(&(a.ref_off, a.is_ins, a.len, &a.bases))
+        })
+    })?;
     if support < min_support {
         return None;
     }

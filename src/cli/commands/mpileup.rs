@@ -23,6 +23,10 @@ use noodles_sam::alignment::record::cigar::op::Kind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[path = "mpileup_assembly_order.rs"]
+mod assembly_order;
+use assembly_order::AssemblyOrder;
+
 /// Reference contigs are loaded on demand through the `.fai` index.
 pub(crate) type Fasta = crate::fasta::IndexedFasta;
 
@@ -887,6 +891,7 @@ fn run_streaming<W: Write>(
             &samples,
             &sample_keep,
             any_filter,
+            args.assemble,
         )?;
     }
 
@@ -945,13 +950,22 @@ fn run_streaming<W: Write>(
             )),
             _ => None,
         };
+    let mut ordering = ctx.assemble.then(|| AssemblyOrder::new(ctx.ref_names));
     crate::bam::mpileup_engine_streaming_opts(
         streams,
         &eo,
         hook.as_deref_mut(),
         &mut |site, reads| {
             if err.is_none()
-                && let Err(e) = write_site(site, reads, &ctx, &mut gvcf_blocker, &mut buf, out)
+                && let Err(e) = write_ordered_site(
+                    site,
+                    reads,
+                    &ctx,
+                    &mut gvcf_blocker,
+                    &mut buf,
+                    &mut ordering,
+                    out,
+                )
             {
                 err = Some(e);
             }
@@ -960,9 +974,7 @@ fn run_streaming<W: Write>(
     if let Some(e) = err {
         return Err(e);
     }
-    if let Some(mut g) = gvcf_blocker {
-        g.flush(out)?;
-    }
+    finish_ordered_sites(gvcf_blocker.as_mut(), ordering, out)?;
     Ok(())
 }
 
@@ -989,6 +1001,39 @@ fn write_site<W: Write>(
         emit_site(site, reads, ctx, buf)?;
     }
     out.write_all(buf).context("write mpileup output")
+}
+
+fn write_ordered_site<W: Write>(
+    site: &PileupSite,
+    reads: &[LiveRead],
+    ctx: &EmitCtx,
+    gvcf: &mut Option<GvcfBlocker>,
+    buf: &mut Vec<u8>,
+    ordering: &mut Option<AssemblyOrder<'_>>,
+    out: &mut W,
+) -> Result<()> {
+    if let Some(ordering) = ordering {
+        write_site(site, reads, ctx, gvcf, buf, &mut ordering.output)?;
+        ordering.advance(site.ref_id, site.pos.saturating_add(1), gvcf.as_ref(), out)
+    } else {
+        write_site(site, reads, ctx, gvcf, buf, out)
+    }
+}
+
+fn finish_ordered_sites(
+    gvcf: Option<&mut GvcfBlocker>,
+    ordering: Option<AssemblyOrder<'_>>,
+    out: &mut impl Write,
+) -> Result<()> {
+    if let Some(mut ordering) = ordering {
+        if let Some(blocker) = gvcf {
+            blocker.flush(&mut ordering.output)?;
+        }
+        ordering.finish(out)?;
+    } else if let Some(blocker) = gvcf {
+        blocker.flush(out)?;
+    }
+    Ok(())
 }
 
 /// Run mpileup over already-built [`BamReader`]s (records in memory) and write
@@ -1241,6 +1286,7 @@ fn run_prepared<W: Write>(
             &samples,
             &sample_keep,
             any_filter,
+            args.assemble,
         )?;
         if let PileupOutput::Call(cfg) = &args.stage {
             let mut caller = CallStream::new(Vec::new(), cfg.as_ref().clone())?;
@@ -1278,6 +1324,7 @@ fn run_prepared<W: Write>(
                 &samples,
                 &sample_keep,
                 any_filter,
+                args.assemble,
             )?;
         }
     }
@@ -1390,9 +1437,6 @@ fn run_prepared<W: Write>(
             &mut gvcf_blocker,
             out,
         )?;
-        if let Some(mut g) = gvcf_blocker {
-            g.flush(out)?;
-        }
     }
     if timing {
         let (calls, hits) = crate::bam::reader::baq_cache_stats();
@@ -1408,6 +1452,7 @@ fn run_prepared<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_vcf_header<W: Write>(
     out: &mut W,
     annotate: &AnnotateSpec,
@@ -1416,6 +1461,7 @@ fn write_vcf_header<W: Write>(
     samples: &[String],
     sample_keep: &[bool],
     any_filter: bool,
+    assemble: bool,
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.2")?;
     writeln!(out, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
@@ -1432,6 +1478,12 @@ fn write_vcf_header<W: Write>(
         out,
         "##INFO=<ID=INDEL,Number=0,Type=Flag,Description=\"Indicates that the variant is an INDEL.\">"
     )?;
+    if assemble {
+        writeln!(
+            out,
+            "##INFO=<ID=ASSEMBLED,Number=0,Type=Flag,Description=\"Indel recovered by local assembly\">"
+        )?;
+    }
     if annotate.info_qs {
         writeln!(
             out,
@@ -1712,9 +1764,18 @@ fn run_sequential<W: Write>(
     let mut err: Option<anyhow::Error> = None;
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let eo = engine_opts(ctx.args, min_mq, min_bq, skip_indels);
+    let mut ordering = ctx.assemble.then(|| AssemblyOrder::new(ctx.ref_names));
     let mut emit = |site: &PileupSite, overlapping: &[LiveRead]| {
         if err.is_none()
-            && let Err(e) = write_site(site, overlapping, ctx, gvcf_blocker, &mut buf, out)
+            && let Err(e) = write_ordered_site(
+                site,
+                overlapping,
+                ctx,
+                gvcf_blocker,
+                &mut buf,
+                &mut ordering,
+                out,
+            )
         {
             err = Some(e);
         }
@@ -1727,7 +1788,7 @@ fn run_sequential<W: Write>(
     }
     match err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => finish_ordered_sites(gvcf_blocker.as_mut(), ordering, out),
     }
 }
 
@@ -1813,6 +1874,7 @@ fn run_parallel<W: Write>(
         indicatif::ProgressDrawTarget::stderr_with_hz(2)
     });
 
+    let mut ordering = ctx.assemble.then(|| AssemblyOrder::new(ctx.ref_names));
     for batch in chunks.chunks(rayon::current_num_threads().max(1)) {
         let jobs = batch
             .iter()
@@ -1864,10 +1926,16 @@ fn run_parallel<W: Write>(
                 Ok(buf)
             })
             .collect::<Result<Vec<_>>>()?;
-        for buf in buffers {
-            out.write_all(&buf)?;
+        for (chunk, buf) in batch.iter().zip(buffers) {
+            if let Some(ordering) = ordering.as_mut() {
+                ordering.output = buf;
+                ordering.advance(chunk.ref_id, chunk.end, None, out)?;
+            } else {
+                out.write_all(&buf)?;
+            }
         }
     }
+    finish_ordered_sites(None, ordering, out)?;
     pb.finish_with_message("ENGINE done");
     Ok(())
 }
@@ -2558,9 +2626,6 @@ fn emit_site(
         emit_indels(site, &agg, chr, pos1, mean_mq, ctx, out, overlapping_reads)?;
     }
 
-    // `--assemble`: at non-reference sites without a CIGAR indel, realign the
-    // reads to find indels the aligner modelled as mismatches. Records may
-    // land out of position order; sort downstream.
     if ctx.assemble && !ctx.skip_indels && !have_indel {
         let cfg = asm_cfg();
         let nonref = total.saturating_sub(agg.base_counts[ref_idx]);
@@ -2812,11 +2877,6 @@ fn asm_cfg() -> &'static AsmCfg {
     })
 }
 
-thread_local! {
-    static ASM_EMITTED: std::cell::RefCell<std::collections::HashSet<(u64, String, String)>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
 /// Emit an assembled indel: per-sample PLs come from the call's read-vs-
 /// haplotype pair-HMM likelihoods, the site from the multiallelic caller.
 fn emit_assembled(
@@ -2828,6 +2888,9 @@ fn emit_assembled(
     annotate: &AnnotateSpec,
 ) {
     let args = ctx.args;
+    if !ctx.in_regions(chr, call.pos1) {
+        return;
+    }
     let hs = haplotype_pls(site.per_sample.len(), &call);
     let mut kept_samples: Vec<usize> = Vec::new();
     let mut pls_all: Vec<i32> = Vec::new();
@@ -2872,21 +2935,6 @@ fn emit_assembled(
     let qual = qual.unwrap_or(0.0);
     // Assembly only reports variant calls.
     if alleles_kept.len() < 2 || (args.variants_only && qual < args.min_qual as f64) {
-        return;
-    }
-    let key = (call.pos1, call.ref_str.clone(), call.alt_str.clone());
-    let dup = ASM_EMITTED.with(|e| {
-        let mut s = e.borrow_mut();
-        if s.contains(&key) {
-            return true;
-        }
-        if s.len() > 200_000 {
-            s.clear();
-        }
-        s.insert(key);
-        false
-    });
-    if dup {
         return;
     }
     let ref_c = call.total.saturating_sub(call.support);

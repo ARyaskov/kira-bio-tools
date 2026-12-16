@@ -263,6 +263,12 @@ impl GvcfBlocker {
         Ok(())
     }
 
+    pub fn open_ref_start(&self) -> Option<(&str, u64)> {
+        self.cur
+            .as_ref()
+            .map(|block| (block.chrom.as_str(), block.start))
+    }
+
     /// Force flush of current block (called on chromosome change or end-of-stream).
     pub fn flush<W: Write>(&mut self, out: &mut W) -> Result<()> {
         self.flush_likelihoods(out)?;
