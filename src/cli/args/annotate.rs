@@ -31,6 +31,13 @@ pub struct AnnotateArgs {
     )]
     pub annotations: Option<PathBuf>,
 
+    #[arg(
+        long = "sorted-annotations",
+        requires = "annotations",
+        help = "Stream TAB/BED INFO annotations once. Both inputs must be sorted by VCF header contig order (undeclared contigs last in lexical order), then by position"
+    )]
+    pub sorted_annotations: bool,
+
     #[arg(long = "ani", help = "Annotation index (.ani), no auto-build")]
     pub ani: Option<PathBuf>,
 

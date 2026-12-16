@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::io::BufRead;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::csi::{IndexedVcfReader, TBX_GENERIC, TBX_UCSC, find_index_for};
@@ -14,7 +14,7 @@ use crate::annotate::structs::annotate_mode::AnnotateMode;
 use crate::annotate::structs::tab::TabSchema;
 use crate::cli::args::AnnotateArgs;
 use crate::vcf::alleles::split_info;
-use crate::vcf::{FieldType, HeaderInfo, RecordCanon, UnifiedVcfReader, VcfSink};
+use crate::vcf::{ContigDict, FieldType, HeaderInfo, RecordCanon, UnifiedVcfReader, VcfSink};
 
 type ColumnsFile = (Vec<String>, Vec<Option<String>>);
 
@@ -164,11 +164,27 @@ impl SourceParser<'_> {
         Ok(matches.then_some(index))
     }
 
+    fn reader(&self) -> Result<Box<dyn BufRead>> {
+        let mut file = std::fs::File::open(self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        let mut prefix = Vec::with_capacity(2);
+        (&mut file).take(2).read_to_end(&mut prefix)?;
+        let gzip = prefix == [0x1f, 0x8b];
+        let input = io::Cursor::new(prefix).chain(file);
+        if gzip {
+            Ok(Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(
+                input,
+            ))))
+        } else {
+            Ok(Box::new(BufReader::new(input)))
+        }
+    }
+
     fn visit<F>(&self, mut f: F) -> Result<()>
     where
         F: FnMut(Row<'_>) -> bool,
     {
-        let mut input = crate::util::open_text_maybe_gz(self.path)?;
+        let mut input = self.reader()?;
         let mut line = String::new();
         let mut line_no = 0;
         while input.read_line(&mut line)? != 0 {
@@ -188,6 +204,29 @@ impl SourceParser<'_> {
 }
 
 type ContigRanks = HashMap<Box<str>, usize>;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ContigKey {
+    Rank(usize),
+    Name(Box<str>),
+}
+
+enum ContigOrder {
+    Discovered(ContigRanks),
+    Declared(Box<ContigDict>),
+}
+
+impl ContigOrder {
+    fn key(&self, chrom: &str) -> Option<ContigKey> {
+        match self {
+            Self::Discovered(ranks) => ranks.get(chrom).copied().map(ContigKey::Rank),
+            Self::Declared(contigs) => Some(contigs.id(chrom).map_or_else(
+                || ContigKey::Name(chrom.into()),
+                |rank| ContigKey::Rank(rank as usize),
+            )),
+        }
+    }
+}
 
 struct Located {
     start: u32,
@@ -210,14 +249,15 @@ impl Located {
 }
 
 struct Sweep {
-    ranks: ContigRanks,
+    order: ContigOrder,
     reader: Box<dyn BufRead>,
     line: String,
     line_no: usize,
     finished: bool,
-    pending: Option<(usize, Located)>,
+    pending: Option<(ContigKey, Located)>,
     active: Vec<Located>,
-    last: Option<(usize, u32)>,
+    last: Option<(ContigKey, u32)>,
+    last_source: Option<(ContigKey, u32)>,
 }
 
 impl Sweep {
@@ -242,19 +282,24 @@ impl Sweep {
         if !sorted {
             return Ok(None);
         }
-        Ok(Some(Self {
-            ranks,
-            reader: crate::util::open_text_maybe_gz(parser.path)?,
+        Self::with_order(parser, ContigOrder::Discovered(ranks)).map(Some)
+    }
+
+    fn with_order(parser: &SourceParser<'_>, order: ContigOrder) -> Result<Self> {
+        Ok(Self {
+            order,
+            reader: parser.reader()?,
             line: String::new(),
             line_no: 0,
             finished: false,
             pending: None,
             active: Vec::new(),
             last: None,
-        }))
+            last_source: None,
+        })
     }
 
-    fn advance(&mut self, parser: &SourceParser<'_>) -> Result<bool> {
+    fn advance(&mut self, parser: &SourceParser<'_>, retain: bool) -> Result<bool> {
         if self.finished {
             return Ok(false);
         }
@@ -265,13 +310,31 @@ impl Sweep {
                 .parse(&self.line)
                 .with_context(|| format!("{} line {}", parser.path.display(), self.line_no))?
             {
-                let rank = self
-                    .ranks
-                    .get(row.chrom)
-                    .copied()
+                let key = self
+                    .order
+                    .key(row.chrom)
                     .context("annotation source changed while reading sorted intervals")?;
-                self.pending = Some((rank, Located::new(parser, &row)));
-                return Ok(true);
+                if matches!(self.order, ContigOrder::Declared(_)) {
+                    let position = (key.clone(), row.start);
+                    if self
+                        .last_source
+                        .as_ref()
+                        .is_some_and(|last| *last > position)
+                    {
+                        bail!(
+                            "unsorted annotation source {} line {} at {}:{}",
+                            parser.path.display(),
+                            self.line_no,
+                            row.chrom,
+                            row.start
+                        );
+                    }
+                    self.last_source = Some(position);
+                }
+                if retain {
+                    self.pending = Some((key, Located::new(parser, &row)));
+                    return Ok(true);
+                }
             }
             self.line.clear();
         }
@@ -282,31 +345,28 @@ impl Sweep {
     fn search(
         &mut self,
         parser: &SourceParser<'_>,
-        chrom: &str,
+        key: ContigKey,
         start: u32,
         end: u32,
     ) -> Result<()> {
-        let Some(&rank) = self.ranks.get(chrom) else {
-            return Ok(());
-        };
-        if self.last.is_some_and(|(last, _)| last != rank) {
+        if self.last.as_ref().is_some_and(|(last, _)| *last != key) {
             self.active.clear();
         }
-        self.last = Some((rank, start));
+        self.last = Some((key.clone(), start));
         self.active.retain(|row| row.end >= start);
         let previous = self.active.len();
         loop {
-            if self.pending.is_none() && !self.advance(parser)? {
+            if self.pending.is_none() && !self.advance(parser, true)? {
                 break;
             }
             let Some((row_rank, row)) = &self.pending else {
                 break;
             };
-            if *row_rank > rank || (*row_rank == rank && row.start > end) {
+            if *row_rank > key || (*row_rank == key && row.start > end) {
                 break;
             }
             let (row_rank, row) = self.pending.take().unwrap();
-            if row_rank == rank && row.end >= start {
+            if row_rank == key && row.end >= start {
                 self.active.push(row);
             }
         }
@@ -332,7 +392,13 @@ enum Lookup {
 }
 
 impl Lookup {
-    fn open(parser: &SourceParser<'_>) -> Result<Self> {
+    fn open(parser: &SourceParser<'_>, declared: Option<ContigDict>) -> Result<Self> {
+        if let Some(contigs) = declared {
+            return Ok(Self::Sweep(Sweep::with_order(
+                parser,
+                ContigOrder::Declared(Box::new(contigs)),
+            )?));
+        }
         if let Some(reader) = parser.indexed()? {
             return Ok(Self::Indexed {
                 reader: Box::new(reader),
@@ -382,12 +448,24 @@ impl Lookup {
         end: u32,
         indices: &mut Vec<usize>,
     ) -> Result<Vec<&'a SourceRecord>> {
-        if let Self::Sweep(sweep) = &*self
-            && let Some(&rank) = sweep.ranks.get(chrom)
-            && sweep.last.is_some_and(|last| (rank, start) < last)
-        {
-            *self = Self::load(parser)?;
-        }
+        let key = if let Self::Sweep(sweep) = &*self {
+            let Some(key) = sweep.order.key(chrom) else {
+                return Ok(Vec::new());
+            };
+            if sweep
+                .last
+                .as_ref()
+                .is_some_and(|(last, pos)| (&key, start) < (last, *pos))
+            {
+                if matches!(sweep.order, ContigOrder::Declared(_)) {
+                    bail!("unsorted input VCF at {chrom}:{start}");
+                }
+                *self = Self::load(parser)?;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let rows = match self {
             Self::Indexed {
                 reader,
@@ -427,10 +505,7 @@ impl Lookup {
                 return Ok(indices.iter().map(|&index| &rows[index].record).collect());
             }
             Self::Sweep(sweep) => {
-                sweep.search(parser, chrom, start, end)?;
-                if !sweep.ranks.contains_key(chrom) {
-                    return Ok(Vec::new());
-                }
+                sweep.search(parser, key.unwrap(), start, end)?;
                 &sweep.active
             }
             Self::Loaded { positions, records } => {
@@ -446,6 +521,16 @@ impl Lookup {
             .filter(|row| row.end >= start)
             .map(|row| &row.record)
             .collect())
+    }
+
+    fn finish(&mut self, parser: &SourceParser<'_>) -> Result<()> {
+        if let Self::Sweep(sweep) = self
+            && matches!(sweep.order, ContigOrder::Declared(_))
+        {
+            sweep.pending = None;
+            sweep.advance(parser, false)?;
+        }
+        Ok(())
     }
 }
 
@@ -641,13 +726,18 @@ pub(super) fn annotate_intervals(
     mut postproc: PostProcessor,
     file_columns: Option<ColumnsFile>,
 ) -> Result<()> {
+    let option = if args.sorted_annotations {
+        "--sorted-annotations"
+    } else {
+        "--merge-logic"
+    };
     if args.gpu || args.mmap_output || args.ram_output {
-        bail!("--merge-logic requires streaming CPU output");
+        bail!("{option} requires streaming CPU output");
     }
     let source = args
         .annotations
         .as_deref()
-        .ok_or_else(|| anyhow!("--merge-logic requires a TAB or BED source via --annotations"))?;
+        .ok_or_else(|| anyhow!("{option} requires a TAB or BED source via --annotations"))?;
     let lower = source.to_string_lossy().to_ascii_lowercase();
     let is_bed = [".bed", ".bed.gz", ".bed.bgz"]
         .iter()
@@ -657,7 +747,7 @@ pub(super) fn annotate_intervals(
         .any(|suffix| lower.ends_with(suffix))
         && !is_bed
     {
-        bail!("--merge-logic requires a TAB or BED source");
+        bail!("{option} requires a TAB or BED source");
     }
     let mut specs = args.columns.as_deref().map_or_else(Vec::new, |columns| {
         columns.split(',').map(str::to_owned).collect()
@@ -677,12 +767,10 @@ pub(super) fn annotate_intervals(
     let schema = TabSchema::parse(source, Some(&spec))?;
     let allele_columns = schema.ref_idx.zip(schema.alt_idx);
     if allele_columns.is_some_and(|_| schema.to_idx.is_some() || is_bed) {
-        bail!(
-            "REF,ALT matching with --merge-logic requires a TAB source with POS and no TO column"
-        );
+        bail!("REF,ALT matching with {option} requires a TAB source with POS and no TO column");
     }
     if schema.to_idx.is_none() && allele_columns.is_none() {
-        bail!("--merge-logic requires FROM,TO interval columns or POS,REF,ALT columns");
+        bail!("{option} requires FROM,TO interval columns or POS,REF,ALT columns");
     }
     if schema.ref_idx.is_some() != schema.alt_idx.is_some()
         || schema.info_start.is_some()
@@ -694,7 +782,7 @@ pub(super) fn annotate_intervals(
             tag.starts_with("FORMAT/") || tag.starts_with("FMT/") || spec.starts_with('~')
         })
     {
-        bail!("--merge-logic supports named INFO annotation columns");
+        bail!("{option} supports named INFO annotation columns");
     }
 
     let mut reader = UnifiedVcfReader::open(input)?;
@@ -763,7 +851,10 @@ pub(super) fn annotate_intervals(
         schema: &schema,
         value_columns: columns.iter().map(|column| column.index).collect(),
     };
-    let mut lookup = Lookup::open(&parser)?;
+    let mut lookup = Lookup::open(
+        &parser,
+        args.sorted_annotations.then_some(definitions.contigs),
+    )?;
     for (index, column) in columns.iter_mut().enumerate() {
         column.index = index;
     }
@@ -773,7 +864,24 @@ pub(super) fn annotate_intervals(
         .map(|column| column.destination.clone())
         .collect();
     let headers = super::prepare_postproc_headers(headers, args, &mut postproc)?;
-    let mut output_sink = VcfSink::open(Some(output), output_kind, &headers)?;
+    let staged = if args.sorted_annotations {
+        Some(if output == Path::new("-") {
+            tempfile::NamedTempFile::new()?
+        } else {
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            tempfile::NamedTempFile::new_in(parent)?
+        })
+    } else {
+        None
+    };
+    let mut output_sink = VcfSink::open(
+        Some(staged.as_ref().map_or(output, |file| file.path())),
+        output_kind,
+        &headers,
+    )?;
     output_sink.write_header(&headers)?;
     let mut canon = RecordCanon::from_headers(&headers);
     let mut indices = Vec::new();
@@ -814,7 +922,15 @@ pub(super) fn annotate_intervals(
             &mut canon,
         )?;
     }
+    lookup.finish(&parser)?;
     output_sink.finish()?;
+    if let Some(staged) = staged {
+        if output == Path::new("-") {
+            io::copy(&mut staged.reopen()?, &mut io::stdout().lock())?;
+        } else {
+            staged.persist(output)?;
+        }
+    }
     if let Some(format) = args.write_index.as_deref() {
         crate::vcf::sink::write_output_index(Some(output), format)?;
     }

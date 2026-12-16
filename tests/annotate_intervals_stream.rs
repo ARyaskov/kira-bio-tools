@@ -177,3 +177,157 @@ fn indexed_annotations_skip_unqueried_records() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("missing column 4"));
 }
+
+#[test]
+fn declared_sorted_annotations_stream_tab_and_bed_in_header_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("query.vcf");
+    std::fs::write(
+        &input,
+        format!("{HEADER}chr2\t15\t.\tA\tC\t.\tPASS\t.\nchr1\t15\t.\tA\tC\t.\tPASS\t.\nabsent\t1\t.\tA\tC\t.\tPASS\t.\n"),
+    )
+    .unwrap();
+    for (ext, start) in [("tab", 1), ("bed.gz", 0)] {
+        let annotations = dir.path().join(format!("data.{ext}"));
+        let rows = format!("chr2\t{start}\t100\t1\nchr2\t{start}\t100\t2\nchr1\t{start}\t100\t3\n");
+        if ext.ends_with(".gz") {
+            bgzf(&annotations, &rows);
+        } else {
+            std::fs::write(&annotations, rows).unwrap();
+        }
+        let annotate = |merge: bool| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
+            command
+                .args(["annotate", "--sorted-annotations", "-a"])
+                .arg(&annotations)
+                .args(["-c", "CHROM,FROM,TO,V"]);
+            if merge {
+                command.args(["-l", "V:append"]);
+            }
+            run(command.arg(&input))
+        };
+        let merged = annotate(true);
+        assert_eq!(
+            merged,
+            [
+                "chr2\t15\t.\tA\tC\t.\tPASS\tV=1,2",
+                "chr1\t15\t.\tA\tC\t.\tPASS\tV=3",
+                "absent\t1\t.\tA\tC\t.\tPASS\t.",
+            ]
+        );
+        assert_eq!(annotate(false)[0], "chr2\t15\t.\tA\tC\t.\tPASS\tV=1");
+    }
+}
+
+#[test]
+fn declared_sorted_annotations_reject_disorder_before_publishing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("query.vcf");
+    let annotations = dir.path().join("data.bed");
+    let output = dir.path().join("annotated.vcf.gz");
+    let index = dir.path().join("annotated.vcf.gz.csi");
+    std::fs::write(&output, "previous output").unwrap();
+    std::fs::write(&index, "previous index").unwrap();
+    for (source, query, diagnostic) in [
+        (
+            "chr2\t0\t50\t1\nchr1\t10\t50\t2\nchr1\t5\t50\t3\n",
+            "chr2\t15\t.\tA\tC\t.\tPASS\t.\n",
+            "unsorted annotation source",
+        ),
+        (
+            "chr2\t0\t50\t1\nchr1\t10\t50\t2\nchr2\t50\t70\t3\n",
+            "chr2\t15\t.\tA\tC\t.\tPASS\t.\n",
+            "unsorted annotation source",
+        ),
+        (
+            "chr2\t0\t50\t1\nchr1\t10\t50\t2\n",
+            "chr1\t15\t.\tA\tC\t.\tPASS\t.\nchr2\t15\t.\tA\tC\t.\tPASS\t.\n",
+            "unsorted input VCF",
+        ),
+        (
+            "chr2\t0\t50\t1\nchr1\t10\t50\t2\n",
+            "chr2\t15\t.\tA\tC\t.\tPASS\t.\nchr2\t14\t.\tA\tC\t.\tPASS\t.\n",
+            "unsorted input VCF",
+        ),
+    ] {
+        std::fs::write(&annotations, source).unwrap();
+        std::fs::write(&input, format!("{HEADER}{query}")).unwrap();
+        for destination in [None, Some(&output)] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
+            command
+                .args(["annotate", "--sorted-annotations", "-a"])
+                .arg(&annotations)
+                .args(["-c", "CHROM,FROM,TO,V", "-l", "V:append"]);
+            if let Some(path) = destination {
+                command.args(["-Oz", "--write-index=csi", "-o"]).arg(path);
+            }
+            let result = command.arg(&input).output().unwrap();
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(diagnostic), "{stderr}");
+            assert!(result.stdout.is_empty());
+            assert_eq!(std::fs::read_to_string(&output).unwrap(), "previous output");
+            assert_eq!(std::fs::read_to_string(&index).unwrap(), "previous index");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn declared_sorted_annotations_accept_a_source_opened_once() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("query.vcf");
+    let fifo = dir.path().join("stream.bed");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(&input, format!("{HEADER}chr2\t15\t.\tA\tC\t.\tPASS\t.\n")).unwrap();
+    let mut annotate = Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+        .args(["annotate", "--sorted-annotations", "-a"])
+        .arg(&fifo)
+        .args(["-c", "CHROM,FROM,TO,V"])
+        .arg(&input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut feed = Command::new("sh")
+        .args(["-c", "printf 'chr2\\t0\\t20\\t9\\n' > \"$1\"", "feed"])
+        .arg(&fifo)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while annotate.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = feed.kill();
+            let _ = annotate.kill();
+            let _ = feed.wait();
+            let _ = annotate.wait();
+            panic!("sorted annotation did not complete after one source open");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = annotate.wait_with_output().unwrap();
+    if !output.status.success() {
+        let _ = feed.kill();
+    }
+    let producer = feed.wait().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(producer.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .ends_with("chr2\t15\t.\tA\tC\t.\tPASS\tV=9\n")
+    );
+}

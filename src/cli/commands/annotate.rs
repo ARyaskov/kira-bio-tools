@@ -57,7 +57,8 @@ pub fn cmd_annotate(args: AnnotateArgs) -> Result<()> {
         .as_deref()
         .map(annotate::postproc::read_columns_file)
         .transpose()?;
-    if !args.merge_logic.is_empty()
+    if args.sorted_annotations
+        || !args.merge_logic.is_empty()
         || file_columns
             .as_ref()
             .is_some_and(|(_, methods)| methods.iter().any(Option::is_some))
