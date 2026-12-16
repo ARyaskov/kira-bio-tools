@@ -1051,7 +1051,7 @@ fn call_record_mcall(
                 .collect();
             let map: &AlleleMap = &map_vec;
 
-            let info_remapped = trim_call_info(&rec.info, site_ctx.hdr, n_new, map);
+            let info_remapped = trim_call_info(&rec.info, site_ctx.hdr, n_new, map, cfg);
             let info = rebuild_info(&info_remapped, &ac, an);
 
             let keep_pl = !cfg.hide_pl && pls_sub.iter().any(|p| !p.is_empty());
@@ -1222,6 +1222,7 @@ pub(super) fn trim_call_info(
     hdr: &HeaderInfo,
     n_new: usize,
     map: &crate::vcf::alleles::AlleleMap,
+    cfg: &CallConfig,
 ) -> String {
     use crate::vcf::alleles::{remap_value, split_info};
     use crate::vcf::header::FieldNumber;
@@ -1232,8 +1233,18 @@ pub(super) fn trim_call_info(
     let mut parts = Vec::new();
     for (key, value) in split_info(info) {
         let number = hdr.info_number(key);
-        if number == FieldNumber::A && n_new == 1 {
-            continue;
+        if number == FieldNumber::A {
+            if cfg.mode == CallMode::Multiallelic
+                && (key == "AC_POP"
+                    || matches!(&cfg.prior_freqs, Some(PriorFreqsSpec::AnAc { ac, .. }) if ac == key))
+                && let Some(counts) = value
+            {
+                parts.push(format!("{key}={counts}"));
+                continue;
+            }
+            if n_new == 1 {
+                continue;
+            }
         }
         match value {
             Some(value) if number.is_per_allele() => {

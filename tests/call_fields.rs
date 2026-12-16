@@ -107,6 +107,84 @@ fn call_replaces_stale_confidence_and_trims_allele_and_genotype_fields() {
     }
 }
 
+fn records(text: &str) -> Vec<&str> {
+    text.lines().filter(|line| !line.starts_with('#')).collect()
+}
+
+fn check_population_counts(fixture: &str, options: &[&str]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/call")
+        .join(fixture);
+    let expected = std::fs::read_to_string(dir.join("out.bcf.ref.vcf")).unwrap();
+    let actual = text(
+        kira()
+            .current_dir(dir)
+            .args(["call", "-mv"])
+            .args(options)
+            .arg("in.vcf")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(row(&actual)[7], row(&expected)[7]);
+    assert_eq!(records(&actual), records(&expected));
+}
+
+#[test]
+fn call_preserves_population_counts_when_trimming_a_real_alt() {
+    check_population_counts("test15", &[]);
+}
+
+#[test]
+fn call_preserves_population_priors_when_trimming_the_unseen_alt() {
+    check_population_counts("test17", &["-F", "AN_POP,AC_POP"]);
+}
+
+#[test]
+fn call_keeps_custom_panel_counts_but_remaps_other_allele_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = HEADER.replace(
+        "##INFO=<ID=QS",
+        concat!(
+            "##INFO=<ID=N_PANEL,Number=1,Type=Integer,Description=\"Panel size\">\n",
+            "##INFO=<ID=K_PANEL,Number=A,Type=Integer,Description=\"Panel counts\">\n",
+            "##INFO=<ID=QS"
+        ),
+    );
+    let site = SITE.replace("QS=", "N_PANEL=100;K_PANEL=1,80,3;QS=");
+    let path = dir.path().join("input.vcf");
+    std::fs::write(&path, format!("{input}{site}")).unwrap();
+    let called = text(
+        kira()
+            .args(["call", "-mv", "-F", "N_PANEL,K_PANEL"])
+            .arg(path)
+            .output()
+            .unwrap(),
+    );
+    let fields = row(&called);
+    assert_eq!(fields[4], "G");
+    assert_eq!(
+        fields[7],
+        "N_PANEL=100;K_PANEL=1,80,3;XA=22;XR=10,22;XG=0,3,5;AC=2;AN=2"
+    );
+    assert_eq!(sample(&fields)["XA"], "22");
+}
+
+#[test]
+fn reference_call_preserves_panel_counts_without_emitting_called_ac() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = HEADER.replace("##INFO=<ID=XA,", "##INFO=<ID=AC_POP,");
+    let site = SITE.replace("XA=11,22,33", "AC_POP=1,80,3").replace(
+        "120,150,170,30,100,0,140,160,100,170",
+        "0,100,200,100,200,200,120,210,220,230",
+    );
+    let path = dir.path().join("ref.vcf");
+    std::fs::write(&path, format!("{input}{site}")).unwrap();
+    let called = text(kira().args(["call", "-m"]).arg(path).output().unwrap());
+    let fields = row(&called);
+    assert_eq!(fields[4], ".");
+    assert_eq!(fields[7], "AC_POP=1,80,3;XR=10;XG=0;AN=2");
+}
+
 #[test]
 fn consensus_trims_allele_fields_and_recomputes_requested_gq() {
     let dir = tempfile::tempdir().unwrap();
@@ -315,9 +393,6 @@ fn zero_ploidy_likelihoods_do_not_change_site_quality() {
             .unwrap(),
     );
     let actual = text(kira().current_dir(&dir).args(params).output().unwrap());
-    fn records(text: &str) -> Vec<&str> {
-        text.lines().filter(|line| !line.starts_with('#')).collect()
-    }
     assert_eq!(records(&expected).len(), 3);
     assert_eq!(records(&actual), records(&expected));
     assert_eq!(row(&actual)[9], ".");

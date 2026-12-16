@@ -691,7 +691,7 @@ pub(super) fn call_record(
         })
         .collect::<Vec<_>>()
         .join(";");
-    let info = trim_call_info(&info, hdr, kept, &allele_map);
+    let info = trim_call_info(&info, hdr, kept, &allele_map, cfg);
     Ok(Some(format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         rec.chrom,

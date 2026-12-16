@@ -676,6 +676,11 @@ Current readers accept KBI v4 through v7 and KTILE v1 and v2. KBI v7 keeps all r
   `-S/--samples-file`, `-V/--skip-variants`, selectors, `--threads`,
   `-W/--write-index`.
 
+  As in bcftools 1.24, `call -m` preserves the input order and length of
+  `INFO/AC_POP` and the population count vector selected by `-F AN,AC`.
+  After ALT trimming these vectors can have more entries than the output
+  ALT list. Use the recalculated `INFO/AC` for counts in the called samples.
+
   The multiallelic caller reproduces `bcftools call -m`: allele frequencies
   come from `INFO/QS` (per-group `FORMAT/AD` fractions with `-G`, `-G -` for
   one group per sample), optionally shrunk towards `-F AN,AC` panel counts;
