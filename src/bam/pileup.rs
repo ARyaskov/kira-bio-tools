@@ -1058,12 +1058,7 @@ where
 
         if let Some(filter) = pos_filter {
             match filter.next_at_or_after(cur_ref as usize, cur_pos) {
-                Some(next_pos) => {
-                    if next_pos > cur_pos {
-                        cur_pos = next_pos;
-                        live.retain(|lr| lr.ref_end() > cur_pos);
-                    }
-                }
+                Some(next_pos) => cur_pos = next_pos,
                 None => {
                     live.clear();
                     continue;

@@ -98,3 +98,45 @@ fn known_site_set_keeps_public_construction_and_coordinate_semantics() {
     assert!(known.contains(2, u32::MAX));
     assert!(!known.contains(1, u32::MAX));
 }
+
+#[test]
+fn skipping_to_a_candidate_preserves_the_overlapping_mates_quality_context() {
+    use crate::bam::pileup::mpileup_engine_from_records;
+    let read = |start, mate| {
+        LiveRead::new(
+            b"ACGTACGT",
+            &[30; 8],
+            [(Kind::Match, 8)].into_iter().collect(),
+            start,
+            0,
+            60,
+            0,
+            3,
+        )
+        .with_mate(8, mate)
+    };
+    let candidates = map([(0, vec![9])]);
+    let context = |filter| {
+        let mut quals = Vec::new();
+        mpileup_engine_from_records(
+            vec![vec![read(0, 4), read(4, 0)]],
+            0,
+            1,
+            true,
+            true,
+            filter,
+            &mut |site, live| {
+                if site.pos == 9 {
+                    assert_eq!(live.len(), 1);
+                    quals.extend_from_slice(live[0].qual());
+                }
+            },
+        )
+        .unwrap();
+        quals
+    };
+    let dense = context(None);
+    assert_eq!(dense.len(), 8);
+    assert_ne!(dense, [30; 8]);
+    assert_eq!(context(Some(&candidates)), dense);
+}
