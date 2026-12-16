@@ -117,7 +117,7 @@ impl ManagedChild {
         let status = self.child.try_wait()?;
         if status.is_some() {
             self.finished = true;
-            drop(self.guard.take());
+            self.guard = None;
         } else {
             self.check_limits()?;
         }
@@ -135,7 +135,7 @@ impl ManagedChild {
 
         let status = self.child.wait()?;
         self.finished = true;
-        drop(self.guard.take());
+        self.guard = None;
         Ok(status)
     }
 

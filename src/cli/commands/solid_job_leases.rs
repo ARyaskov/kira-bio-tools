@@ -13,6 +13,7 @@ struct Lease {
     client: String,
     token: String,
     until: Instant,
+    started: Instant,
 }
 
 struct CachedJob {
@@ -235,6 +236,7 @@ impl LeaseQueue {
                 client: client.to_owned(),
                 token: format!("{:032x}", u128::from_be_bytes(bytes)),
                 until: now + self.ttl,
+                started: now,
             });
         }
         if let Some(lease) = slot.as_mut().filter(|lease| lease.client == client) {
@@ -256,6 +258,20 @@ impl LeaseQueue {
             .as_ref()
             .filter(|lease| lease.token == token && now < lease.until)
             .map(|lease| lease.task)
+    }
+
+    pub(super) fn active_elapsed(
+        &self,
+        worker: usize,
+        task: usize,
+        token: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.workers
+            .get(worker)?
+            .as_ref()
+            .filter(|lease| lease.token == token && lease.task == task && now < lease.until)
+            .map(|lease| now.saturating_duration_since(lease.started))
     }
 
     pub(super) fn allows(
@@ -381,6 +397,25 @@ impl LeaseQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_latency_starts_with_each_new_attempt() -> Result<()> {
+        let ttl = Duration::from_secs(5);
+        let start = Instant::now();
+        let mut queue = LeaseQueue::new(1, ttl, &[false]);
+        let token = queue.claim(0, "first", start)?.unwrap().token.clone();
+        let retry = start + ttl;
+        let second_token = queue.claim(0, "second", retry)?.unwrap().token.clone();
+        let now = retry + Duration::from_millis(125);
+        assert!(queue.active_elapsed(0, 0, &token, now).is_none());
+        assert_eq!(
+            queue.active_elapsed(0, 0, &second_token, now),
+            Some(Duration::from_millis(125))
+        );
+        queue.finish(0, 0);
+        assert!(queue.active_elapsed(0, 0, &second_token, now).is_none());
+        Ok(())
+    }
 
     #[test]
     fn reserved_browser_task_survives_lease_expiry_stays_outside_desktop_queue() -> Result<()> {

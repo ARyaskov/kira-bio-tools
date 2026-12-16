@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::cli::args::SolidArgs;
+use super::solid_report::{OutputStats, Report};
+use crate::cli::args::{SiteCounts, SolidArgs};
 use crate::threads;
 
 use super::solid::{PileupRange, build_call_config, run_exported_contig, write_exported_pileup};
@@ -24,6 +25,9 @@ mod alignment;
 
 #[path = "solid_jobs_server.rs"]
 mod server;
+
+#[path = "solid_job_timing.rs"]
+mod timing;
 
 const MANIFEST_NAME: &str = "manifest.json";
 const HEADER_NAME: &str = "header.sam";
@@ -85,6 +89,13 @@ enum SolidJobsCommand {
         workers: usize,
         #[arg(long, conflicts_with_all = ["worker_index", "workers"])]
         job: Option<usize>,
+    },
+    #[command(about = "Run coordinate job IDs from stdin with one verified reference")]
+    RunSession {
+        #[arg(long)]
+        jobs: PathBuf,
+        #[arg(long)]
+        reference: PathBuf,
     },
     #[command(about = "Collect all completed coordinate jobs into one VCF")]
     Collect {
@@ -356,6 +367,8 @@ struct ContigJob {
     range: Option<(u64, u64)>,
     #[serde(default)]
     read_starts: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    estimated_read_records: Option<u64>,
     windows: Vec<WindowFile>,
 }
 
@@ -400,6 +413,10 @@ pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
             workers,
             job,
         } => run_worker(&jobs, &reference, worker_index, workers, job),
+        SolidJobsCommand::RunSession { jobs, reference } => {
+            let mut worker = PileupWorker::open(&jobs, &reference)?;
+            session("pileup", |task| worker.run(0, task))
+        }
         SolidJobsCommand::Collect { jobs, output } => collect(&jobs, &output),
         SolidJobsCommand::Serve {
             jobs,
@@ -470,6 +487,7 @@ pub(super) fn export_jobs(
     let reference_sha256 = fingerprint(&args.aligner_ref)?;
     let reference_fai_sha256 = fingerprint_fai(&args.aligner_ref)?;
     let mut settings = args.clone();
+    settings.collect_metrics |= args.aligner_report.is_some();
     settings.aligner_r1.clear();
     settings.aligner_r2 = None;
     settings.aligner_index = None;
@@ -513,6 +531,7 @@ pub(super) fn export_jobs(
             ref_id: None,
             range: None,
             read_starts: None,
+            estimated_read_records: None,
             windows: Vec::new(),
         });
     }
@@ -540,6 +559,25 @@ pub(super) fn export_jobs(
     writer.flush().context("flush solid job manifest")
 }
 
+#[path = "../../solid_schedule.rs"]
+mod scheduling;
+
+fn worker_assignments(jobs: &[ContigJob], workers: usize) -> Vec<usize> {
+    let work = jobs
+        .iter()
+        .map(|job| job.estimated_read_records.unwrap_or(0))
+        .collect::<Vec<_>>();
+    scheduling::assign_workers(&work, workers)
+}
+
+fn worker_tasks(jobs: &[ContigJob], worker_index: usize, workers: usize) -> Vec<usize> {
+    worker_assignments(jobs, workers)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(task, worker)| (worker == worker_index).then_some(task))
+        .collect()
+}
+
 fn coordinate_jobs(
     group: &[SpilledWindow],
     files: &[WindowFile],
@@ -547,7 +585,11 @@ fn coordinate_jobs(
 ) -> Result<Vec<ContigJob>> {
     let ref_id = Some(group[0].id.0);
     let width = group[0].window_len() as u64;
+    const MAX_JOB_WINDOWS: usize = 8;
+    const TARGET_JOB_RECORDS: u64 = 250_000;
     let mut ranges: Vec<PileupRange> = Vec::with_capacity(group.len());
+    let mut job_windows = 0;
+    let mut job_records = 0u64;
     let mut restart = 1;
     let mut furthest_end = 0u64;
     for (index, window) in group.iter().enumerate() {
@@ -573,11 +615,17 @@ fn coordinate_jobs(
         }
         let right = hi.max(furthest_end).min(length);
         if let Some(previous) = ranges.last_mut()
+            && job_windows < MAX_JOB_WINDOWS
+            && job_records.saturating_add(window.records) <= TARGET_JOB_RECORDS
             && (left.saturating_add(width) < lo || previous.starts.1 > hi)
         {
             previous.emit.1 = hi;
             previous.starts.1 = right;
+            job_windows += 1;
+            job_records += window.records;
         } else {
+            job_windows = 1;
+            job_records = window.records;
             ranges.push(PileupRange {
                 emit: (lo, hi),
                 starts: (left, right),
@@ -597,10 +645,17 @@ fn coordinate_jobs(
             ref_id,
             range: Some(range.emit),
             read_starts: Some(range.starts),
+            estimated_read_records: Some(window_records(&files[first..last])),
             windows: files[first..last].to_vec(),
         });
     }
     Ok(jobs)
+}
+
+fn window_records(windows: &[WindowFile]) -> u64 {
+    windows
+        .iter()
+        .fold(0u64, |total, window| total.saturating_add(window.records))
 }
 
 fn fingerprint(path: &Path) -> Result<String> {
@@ -615,7 +670,7 @@ fn new_batch_id() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn fingerprint_fai(reference: &Path) -> Result<Option<String>> {
+pub(super) fn fingerprint_fai(reference: &Path) -> Result<Option<String>> {
     let mut path = reference.as_os_str().to_os_string();
     path.push(".fai");
     match File::open(&path) {
@@ -771,6 +826,11 @@ fn validate_context_windows(jobs: &[ContigJob], width: u64) -> Result<()> {
         ensure!(owners.len() > before, "missing owned solid BAM window");
     }
     for job in jobs {
+        ensure!(
+            job.estimated_read_records
+                .is_none_or(|records| records == window_records(&job.windows)),
+            "invalid solid job work estimate"
+        );
         let (left, right) = job.read_starts.context("missing solid job read context")?;
         let first = owners.partition_point(|w| (u64::from(w.index) + 1) * width < left);
         let expected = owners[first..]
@@ -796,38 +856,181 @@ fn run_worker(
         worker_index < workers,
         "worker index {worker_index} must be less than worker count {workers}"
     );
-    let (manifest, header, _) = load_jobs(root)?;
-    validate_worker_reference(&manifest, reference)?;
-    let batch = ResultBatch::load(root)?;
-    let mut args = manifest.settings;
-    args.aligner_ref = reference.to_path_buf();
-    args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
-    threads::set_budget(args.threads);
-    threads::init_rayon();
-    let results = root.join(RESULTS_NAME);
-    let tasks = if let Some(task) = job {
-        ensure!(task < manifest.jobs.len(), "unknown solid job {task}");
-        task..task + 1
-    } else {
-        worker_index..manifest.jobs.len()
+    let mut worker = PileupWorker::open(root, reference)?;
+    let tasks = match job {
+        Some(id) => vec![id],
+        None => worker_tasks(&worker.manifest.jobs, worker_index, workers),
     };
-    for task in tasks.step_by(workers) {
-        let job = &manifest.jobs[task];
-        let path = result_path(root, task);
-        if batch.valid(task, &path)? {
-            eprintln!("[KIRA_SOLID] job {task} already complete");
-            continue;
+    for task in tasks {
+        worker.run(worker_index, task)?;
+    }
+    Ok(())
+}
+
+fn session(stage: &str, mut run: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    writeln!(output, "ready")?;
+    output.flush()?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input
+            .by_ref()
+            .take(u64::from(usize::MAX.ilog10()) + 3)
+            .read_line(&mut line)?
+            == 0
+        {
+            return Ok(());
         }
+        let id = line
+            .strip_suffix('\n')
+            .map(|id| id.strip_suffix('\r').unwrap_or(id))
+            .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|id| id.parse::<usize>().ok())
+            .context("expected a job ID followed by a newline")?;
+        match run(id) {
+            Ok(()) => writeln!(output, "done {id}")?,
+            Err(error) => {
+                eprintln!("[KIRA_SOLID] {stage} job {id}: {error:#}");
+                writeln!(output, "error {id}")?;
+            }
+        }
+        output.flush()?;
+    }
+}
+
+#[derive(PartialEq)]
+struct FileIdentity {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: std::time::SystemTime,
+}
+
+fn identity(path: &Path) -> io::Result<FileIdentity> {
+    let meta = path.metadata()?;
+    Ok(FileIdentity {
+        len: meta.len(),
+        modified: meta.modified()?,
+        #[cfg(unix)]
+        unix: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        },
+        #[cfg(windows)]
+        created: meta.created()?,
+    })
+}
+
+#[derive(PartialEq)]
+struct ReferenceGuard<'a> {
+    path: &'a Path,
+    fasta: FileIdentity,
+    fai: Option<FileIdentity>,
+}
+
+impl<'a> ReferenceGuard<'a> {
+    fn new(path: &'a Path) -> Result<Self> {
+        let mut index = path.as_os_str().to_owned();
+        index.push(".fai");
+        let fai = match identity(Path::new(&index)) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            path,
+            fasta: identity(path)?,
+            fai,
+        })
+    }
+
+    fn check(&mut self, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        let next = Self::new(self.path)?;
+        if next != *self {
+            verify()?;
+            ensure!(
+                next == Self::new(self.path)?,
+                "reference changed during verification"
+            );
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+struct PileupWorker<'a> {
+    root: &'a Path,
+    manifest: Manifest,
+    header: sam::Header,
+    batch: ResultBatch,
+    reference: ReferenceGuard<'a>,
+}
+
+impl<'a> PileupWorker<'a> {
+    fn open(root: &'a Path, reference: &'a Path) -> Result<Self> {
+        let (mut manifest, header, _) = load_jobs(root)?;
+        let guard = ReferenceGuard::new(reference)?;
+        validate_worker_reference(&manifest, reference)?;
+        ensure!(
+            guard == ReferenceGuard::new(reference)?,
+            "reference changed during verification"
+        );
+        let batch = ResultBatch::load(root)?;
+        let args = &mut manifest.settings;
+        args.aligner_ref = reference.to_path_buf();
+        args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
+        threads::set_budget(args.threads);
+        threads::init_rayon();
+        Ok(Self {
+            root,
+            manifest,
+            header,
+            batch,
+            reference: guard,
+        })
+    }
+
+    fn check_inputs(&mut self) -> Result<()> {
+        let manifest = &self.manifest;
+        self.reference
+            .check(|| validate_worker_reference(manifest, &manifest.settings.aligner_ref))?;
+        manifest.ploidy.validate(self.root)?;
+        ensure!(
+            self.batch.0 == ResultBatch::load(self.root)?.0,
+            "solid job manifest changed during the session"
+        );
+        Ok(())
+    }
+
+    fn run(&mut self, worker_index: usize, task: usize) -> Result<()> {
+        self.check_inputs()?;
+        let root = self.root;
+        let manifest = &self.manifest;
+        let mut args = manifest.settings.clone();
+        let job = manifest
+            .jobs
+            .get(task)
+            .with_context(|| format!("unknown solid job {task}"))?;
+        let path = result_path(root, task);
+        if self.batch.valid(task, &path)? {
+            eprintln!("[KIRA_SOLID] job {task} already complete");
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
         let windows = exported_windows(root, &args, job)?;
         eprintln!("[KIRA_SOLID] worker {worker_index} running job {task}");
         args.output.clone_from(&path);
-        let mut temp =
-            NamedTempFile::new_in(&results).context("create temporary solid job result")?;
-        {
+        let mut temp = NamedTempFile::new_in(root.join(RESULTS_NAME))
+            .context("create temporary solid job result")?;
+        let counts = {
             let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
-            run_exported_contig(
+            let counts = run_exported_contig(
                 &args,
-                &header,
+                &self.header,
                 &manifest.sample,
                 &windows,
                 manifest.mean_read_len,
@@ -838,16 +1041,36 @@ fn run_worker(
             )
             .with_context(|| format!("run solid job {task}"))?;
             writer.flush().context("flush solid job VCF")?;
+            counts
+        };
+        if let Some(counts) = counts {
+            let mut source = BufReader::new(temp.reopen()?);
+            let mut annotated = NamedTempFile::new_in(root.join(RESULTS_NAME))?;
+            {
+                let mut writer = BufWriter::new(&mut annotated);
+                let mut first = Vec::new();
+                source.read_until(b'\n', &mut first)?;
+                writer.write_all(&first)?;
+                writer.write_all(COUNTS_HEADER)?;
+                serde_json::to_writer(&mut writer, &counts)?;
+                writer.write_all(b"\n")?;
+                io::copy(&mut source, &mut writer)?;
+                writer.flush()?;
+            }
+            temp = annotated;
         }
-        batch
+        self.check_inputs()?;
+        self.batch
             .publish(task, temp, &path)
             .with_context(|| format!("publish solid job {task}"))?;
+        timing::record_local(root, task, worker_index, started.elapsed());
         eprintln!("[KIRA_SOLID] completed job {task}");
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_worker_reference(manifest: &Manifest, reference: &Path) -> Result<()> {
+    eprintln!("[KIRA_SOLID] verifying reference SHA-256");
     ensure!(
         fingerprint(reference)? == manifest.reference_sha256,
         "reference SHA-256 does not match the reference used for alignment"
@@ -986,7 +1209,7 @@ pub(super) fn prepare_browser_window(
             }
         }
     }
-    write_exported_pileup(
+    let counts = write_exported_pileup(
         (&args, &cfg),
         &header,
         &manifest.sample,
@@ -996,6 +1219,11 @@ pub(super) fn prepare_browser_window(
         &mut pileup,
     )
     .with_context(|| format!("prepare browser window {task}"))?;
+    if let Some(counts) = counts {
+        let mut temp = NamedTempFile::new_in(root.join(RESULTS_NAME))?;
+        serde_json::to_writer(&mut temp, &counts)?;
+        temp.persist(browser_counts(root, task))?;
+    }
     Ok((pileup.0, options))
 }
 
@@ -1062,17 +1290,42 @@ impl ResultBatch {
     }
 }
 
+fn browser_counts(root: &Path, task: usize) -> PathBuf {
+    root.join(RESULTS_NAME)
+        .join(format!("{task:08}.observations.json"))
+}
+
+struct Collection {
+    args: SolidArgs,
+    report: Option<Report>,
+    sites: SiteCounts,
+    stats: Option<OutputStats>,
+}
+
+impl Collection {
+    fn finish(self, output: &Path) -> Result<()> {
+        if let Some(report) = self.report {
+            report.finish(
+                &self.args,
+                output,
+                self.sites,
+                self.stats.context("missing output statistics")?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn collect(root: &Path, output: &Path) -> Result<()> {
     let directory = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if output == Path::new("-") {
-        write_collected(root, output)?;
-        return Ok(());
+        return write_collected(root, output, output)?.finish(output);
     }
     let temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
-    let args = write_collected(root, temp.path())?;
+    let collection = write_collected(root, temp.path(), output)?;
     if output.try_exists()? {
         let _lock = SolidOutput::publication_lock(output)?;
         ensure!(
@@ -1085,16 +1338,29 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
             "existing VCF {} does not match the batch",
             output.display()
         );
-        SolidOutput::index(&args, output)
+        SolidOutput::index(&collection.args, output)?
     } else {
-        SolidOutput::publish(&args, temp, output, false)
-            .with_context(|| format!("publish collected VCF {}", output.display()))
+        SolidOutput::publish(&collection.args, temp, output, false)
+            .with_context(|| format!("publish collected VCF {}", output.display()))?
     }
+    collection.finish(output)
 }
 
-fn write_collected(root: &Path, output: &Path) -> Result<SolidArgs> {
+fn write_collected(root: &Path, output: &Path, destination: &Path) -> Result<Collection> {
+    let started = std::time::Instant::now();
     let (manifest, sam_header, _) = load_jobs(root)?;
     let batch = ResultBatch::load(root)?;
+    let mut report = manifest
+        .settings
+        .collect_metrics
+        .then(|| Report::load(root))
+        .transpose()?;
+    if let Some(r) = &report {
+        r.check_destination(destination, &manifest.settings)?;
+    }
+    let mut sites = SiteCounts::default();
+    let mut jobs = Vec::new();
+    let mut durations = BTreeMap::<_, Vec<u64>>::new();
     let mut writer = SolidOutput::new(&manifest.settings, output)?;
     for task in 0..manifest.jobs.len() {
         ensure!(
@@ -1114,8 +1380,25 @@ fn write_collected(root: &Path, output: &Path) -> Result<SolidArgs> {
                 .as_ref()
         });
         let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
-        let header = vcf_header::<false>(&mut reader)
+        let (header, counts) = vcf_header::<false>(&mut reader)
             .with_context(|| format!("read header of {}", path.display()))?;
+        if report.is_some() {
+            sites.merge(match counts {
+                Some(c) => c,
+                None => serde_json::from_reader(
+                    File::open(browser_counts(root, task))
+                        .with_context(|| format!("missing counts for job {task}"))?,
+                )?,
+            })?;
+            let measurement = timing::read(root, task)?;
+            if let Some(m) = &measurement {
+                durations
+                    .entry(m.source.as_str())
+                    .or_default()
+                    .push(m.elapsed_ms);
+            }
+            jobs.push(serde_json::json!({"job":task,"input_windows":job.windows.len(),"input_records":window_records(&job.windows),"timing":measurement}));
+        }
         if task == 0 {
             writer.write_all(&header)?;
             combined_header = header;
@@ -1128,14 +1411,33 @@ fn write_collected(root: &Path, output: &Path) -> Result<SolidArgs> {
         copy_vcf_records::<false>(&mut reader, &mut writer, name, job.range)
             .with_context(|| format!("collect solid job {task}"))?;
     }
-    writer.finish()?;
-    Ok(manifest.settings)
+    let stats = writer.finish()?;
+    if let Some(r) = &mut report {
+        let execution = &mut r.data["execution"];
+        execution["jobs"] = jobs.len().into();
+        execution["job_details"] = jobs.into();
+        for (source, ms) in durations {
+            execution["job_time_ms"][source] = serde_json::json!({"count":ms.len(),"min":ms.iter().min(),"max":ms.iter().max(),"mean":ms.iter().map(|&n| n as f64).sum::<f64>()/ms.len() as f64});
+        }
+        r.stage("collection", started);
+    }
+    Ok(Collection {
+        args: manifest.settings,
+        report,
+        sites,
+        stats,
+    })
 }
 
 const MAX_VCF_HEADER_BYTES: usize = 16 << 20;
 const MAX_VCF_LINE_BYTES: usize = 1 << 20;
 
-fn vcf_header<const BOUNDED: bool>(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+const COUNTS_HEADER: &[u8] = b"##kiraSolidCounts=";
+
+fn vcf_header<const BOUNDED: bool>(
+    reader: &mut impl BufRead,
+) -> Result<(Vec<u8>, Option<SiteCounts>)> {
+    let mut counts = None;
     let mut header = Vec::new();
     let mut line = Vec::new();
     loop {
@@ -1147,9 +1449,19 @@ fn vcf_header<const BOUNDED: bool>(reader: &mut impl BufRead) -> Result<Vec<u8>>
             !BOUNDED || header.len() + line.len() <= MAX_VCF_HEADER_BYTES,
             "solid VCF header exceeds the size limit"
         );
+        if let Some(json) = line.strip_prefix(COUNTS_HEADER) {
+            ensure!(
+                counts.is_none() && !header.is_empty(),
+                "invalid solid counts header"
+            );
+            let observed: SiteCounts = serde_json::from_slice(json)?;
+            observed.validate()?;
+            counts = Some(observed);
+            continue;
+        }
         header.extend_from_slice(&line);
         if line.starts_with(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t") {
-            return Ok(header);
+            return Ok((header, counts));
         }
         ensure!(line.starts_with(b"##"), "invalid solid VCF column header");
     }
@@ -1215,6 +1527,7 @@ mod range_tests {
             ref_id: Some(0),
             range: Some((lo, hi)),
             read_starts: Some((1, 200)),
+            estimated_read_records: None,
             windows: windows
                 .iter()
                 .map(|&index| WindowFile {
@@ -1227,7 +1540,7 @@ mod range_tests {
     }
 
     #[test]
-    fn continuous_depth_context_is_streamed_once_per_group() -> Result<()> {
+    fn continuous_depth_is_partitioned_and_replays_exact_context() -> Result<()> {
         use super::super::solid_windows::WindowSpiller;
         use sam::alignment::{
             RecordBuf,
@@ -1273,11 +1586,16 @@ mod range_tests {
             .collect::<Vec<_>>();
         let jobs = coordinate_jobs(&windows, &files, 12800)?;
         validate_context_windows(&jobs, 100)?;
-        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.len(), 17);
         assert_eq!(jobs[0].range, Some((1, 100)));
-        assert_eq!(jobs[1].range, Some((101, 12800)));
-        assert_eq!(jobs[1].read_starts, Some((1, 12800)));
-        assert_eq!(jobs.iter().map(|j| j.windows.len()).sum::<usize>(), 129);
+        assert_eq!(jobs[1].range, Some((101, 900)));
+        let last = jobs.last().unwrap();
+        assert_eq!(last.range, Some((12101, 12800)));
+        assert_eq!(last.read_starts, Some((1, 12800)));
+        assert!(jobs.iter().all(|job| {
+            let (lo, hi) = job.range.unwrap();
+            hi - lo < 800
+        }));
         use clap::Parser;
         let fasta = dir.path().join("ref.fa");
         fs::write(&fasta, format!(">chr1\n{reference}\n"))?;
@@ -1306,26 +1624,38 @@ mod range_tests {
                 .map(str::to_owned)
                 .collect())
         };
-        let mut grouped = Vec::new();
-        for job in jobs {
-            let inputs = job
-                .windows
-                .iter()
-                .map(|file| {
-                    let w = &windows[file.index as usize];
-                    SpilledWindow::from_export(w.id, w.path.clone(), w.records, 100)
-                })
-                .collect::<Vec<_>>();
-            grouped.extend(run(
-                &inputs,
-                Some(PileupRange {
-                    emit: job.range.unwrap(),
-                    starts: job.read_starts.unwrap(),
-                }),
-            )?);
+        let windows = windows
+            .into_iter()
+            .map(|w| SpilledWindow::from_export(w.id, w.path, w.records, 100))
+            .collect::<Vec<_>>();
+        let expected = run(&windows, None)?;
+        assert_eq!(expected.len(), 128);
+        for workers in [1, 3] {
+            let mut calls = BTreeMap::new();
+            for worker in 0..workers {
+                for task in worker_tasks(&jobs, worker, workers) {
+                    let job = &jobs[task];
+                    let inputs = job
+                        .windows
+                        .iter()
+                        .map(|file| {
+                            let w = &windows[file.index as usize];
+                            SpilledWindow::from_export(w.id, w.path.clone(), w.records, 100)
+                        })
+                        .collect::<Vec<_>>();
+                    let output = run(
+                        &inputs,
+                        Some(PileupRange {
+                            emit: job.range.unwrap(),
+                            starts: job.read_starts.unwrap(),
+                        }),
+                    )?;
+                    assert!(calls.insert(task, output).is_none());
+                }
+            }
+            assert_eq!(calls.len(), jobs.len());
+            assert_eq!(calls.into_values().flatten().collect::<Vec<_>>(), expected);
         }
-        assert_eq!(grouped.len(), 128);
-        assert_eq!(grouped, run(&windows, None)?);
         Ok(())
     }
 

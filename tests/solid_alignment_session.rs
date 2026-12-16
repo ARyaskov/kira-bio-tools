@@ -193,6 +193,7 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
     let mut input = session.stdin.take().unwrap();
     let mut output = BufReader::new(session.stdout.take().unwrap()).lines();
     assert_eq!(output.next().transpose()?.as_deref(), Some("ready"));
+    let original_reference = fs::read(&reference)?;
     fs::remove_file(&reference)?;
     let mut submit = |id: usize, response: &str| -> Result<()> {
         writeln!(input, "{id}")?;
@@ -200,6 +201,12 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
         assert_eq!(output.next().transpose()?.as_deref(), Some(response));
         Ok(())
     };
+    submit(0, "error 0")?;
+    assert!(!archive(0).exists());
+    fs::write(&reference, b">wrong\nAAAA\n")?;
+    submit(0, "error 0")?;
+    assert!(!archive(0).exists());
+    fs::write(&reference, original_reference)?;
     submit(0, "done 0")?;
     assert_eq!(fs::read(archive(0))?, expected[0]);
 

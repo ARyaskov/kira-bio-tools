@@ -11,7 +11,7 @@ use super::{Cli, Config, Event, Line, ManagedChild, Marker, capture, number, spa
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-pub(super) struct AlignmentSession {
+pub(super) struct JobSession {
     child: ManagedChild,
     input: Option<ChildStdin>,
     lines: Option<Receiver<Line>>,
@@ -19,17 +19,35 @@ pub(super) struct AlignmentSession {
     last_error: Option<String>,
 }
 
-impl AlignmentSession {
+impl JobSession {
     pub(super) fn start(
         config: &Config,
         events: &Sender<Event>,
         stop: &AtomicBool,
     ) -> Result<Self, String> {
-        let child = spawn_cli(config, Cli::AlignSession, events)?;
+        Self::open(config, events, stop, Cli::AlignSession, "Alignment")
+    }
+
+    pub(super) fn pileup(
+        config: &Config,
+        events: &Sender<Event>,
+        stop: &AtomicBool,
+    ) -> Result<Self, String> {
+        Self::open(config, events, stop, Cli::RunSession, "Pileup")
+    }
+
+    fn open(
+        config: &Config,
+        events: &Sender<Event>,
+        stop: &AtomicBool,
+        mode: Cli,
+        stage: &str,
+    ) -> Result<Self, String> {
+        let child = spawn_cli(config, mode, events)?;
         let mut session = Self::attach(child);
         session.expect("ready", None, events, stop, |_| ())?;
         let _ = events.send(Event::Log {
-            message: format!("Alignment session ready (PID {})", session.child.id()),
+            message: format!("{stage} session ready (PID {})", session.child.id()),
             detailed: false,
         });
         Ok(session)
@@ -49,7 +67,7 @@ impl AlignmentSession {
         }
     }
 
-    pub(super) fn align(
+    pub(super) fn execute(
         &mut self,
         task: usize,
         events: &Sender<Event>,
@@ -57,10 +75,10 @@ impl AlignmentSession {
         on_progress: impl FnMut(Marker),
     ) -> Result<(), String> {
         self.last_error = None;
-        let input = self.input.as_mut().expect("running alignment session");
+        let input = self.input.as_mut().expect("running worker session");
         writeln!(input, "{task}")
             .and_then(|()| input.flush())
-            .map_err(|error| format!("Could not send alignment job {task}: {error}"))?;
+            .map_err(|error| format!("Could not send worker job {task}: {error}"))?;
         self.expect(
             &format!("done {task}"),
             Some(task),
@@ -89,21 +107,22 @@ impl AlignmentSession {
                     while let Ok(line) = self.lines.as_ref().unwrap().try_recv() {
                         self.relay(line, task, events, &mut on_progress);
                     }
-                    return Err(self.error(format!("Alignment job {} failed", task.unwrap())));
+                    return Err(self.error(format!("Worker job {} failed", task.unwrap())));
                 }
                 Ok(line) => self.relay(line, task, events, &mut on_progress),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let status = self.child.wait().map_err(|error| {
-                        format!("Could not wait for alignment session: {error}")
-                    })?;
+                    let status = self
+                        .child
+                        .wait()
+                        .map_err(|error| format!("Could not wait for worker session: {error}"))?;
                     return Err(self.error(format!(
-                        "Alignment session ended with {status} while waiting for {expected}"
+                        "Worker session ended with {status} while waiting for {expected}"
                     )));
                 }
             }
         }
-        Err("Alignment session interrupted".into())
+        Err("Worker session interrupted".into())
     }
 
     fn relay(
@@ -119,7 +138,13 @@ impl AlignmentSession {
         {
             on_progress(Marker::Windows(current, total));
         }
+        if line.stderr
+            && let Some(marker) = super::parse_marker(&line.text, 0)
+        {
+            on_progress(marker);
+        }
         let detailed = line.text.starts_with("[KIRA_SOLID_ALIGNMENT_PROGRESS] ")
+            || line.text.starts_with("[KIRA_SOLID_PROGRESS] ")
             || line.text.starts_with("[KIRA_BT] ");
         if line.stderr && !detailed && !line.text.is_empty() {
             self.last_error = Some(line.text.clone());
@@ -145,7 +170,7 @@ impl AlignmentSession {
                 return if status.success() {
                     Ok(())
                 } else {
-                    Err(self.error(format!("Alignment session ended with {status}")))
+                    Err(self.error(format!("Worker session ended with {status}")))
                 };
             }
             match self.lines.as_ref().unwrap().recv_timeout(POLL_INTERVAL) {
@@ -154,7 +179,7 @@ impl AlignmentSession {
                 Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
             }
         }
-        Err("Alignment session did not exit after its input closed".into())
+        Err("Worker session did not exit after its input closed".into())
     }
 }
 
@@ -168,7 +193,7 @@ fn parse_alignment_progress(line: &str) -> Option<(usize, usize, usize)> {
     fields.next().is_none().then_some((task, current, total))
 }
 
-impl Drop for AlignmentSession {
+impl Drop for JobSession {
     fn drop(&mut self) {
         drop(self.input.take());
         drop(self.lines.take());
@@ -220,12 +245,12 @@ mod tests {
             .stderr(Stdio::piped());
         let (events, _receiver) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let mut session = AlignmentSession::attach(ManagedChild::test_child(command));
+        let mut session = JobSession::attach(ManagedChild::test_child(command));
         session
             .expect("ready", None, &events, &stop, |_| ())
             .unwrap();
-        session.align(7, &events, &stop, |_| ()).unwrap();
-        session.align(31, &events, &stop, |_| ()).unwrap();
+        session.execute(7, &events, &stop, |_| ()).unwrap();
+        session.execute(31, &events, &stop, |_| ()).unwrap();
         session.close(&events).unwrap();
     }
 

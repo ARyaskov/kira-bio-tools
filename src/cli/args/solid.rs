@@ -16,10 +16,14 @@ pub struct SolidArgs {
     #[arg(
         long,
         value_name = "JSON",
-        help = "Write pipeline settings, input checksums and observation counts to a new JSON file"
+        help = "Write a JSON report with provenance, alignment, coverage, calls, timings and output checksums (after collection for distributed jobs)"
     )]
     #[serde(skip)]
     pub aligner_report: Option<PathBuf>,
+
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) collect_metrics: bool,
 
     #[arg(
         long,

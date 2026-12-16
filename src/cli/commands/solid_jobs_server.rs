@@ -16,8 +16,10 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCo
 use super::{
     HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, Preflight, RESULTS_NAME, ResultBatch,
     collect, copy_vcf_records, load_jobs, new_batch_id, result_path, validate_window, vcf_header,
-    window_path,
+    window_path, worker_assignments,
 };
+
+use super::timing::{self, JobTiming, TimingSource};
 
 const BATCH_NAME: &str = "server-batch-id";
 const MAX_RESULT_BYTES: u64 = 4 * (1 << 30);
@@ -62,6 +64,8 @@ struct Assignment<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     alignment_batch: Option<&'a str>,
     workers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduling: Option<&'static str>,
     files: Vec<&'a str>,
     tasks: &'a [usize],
     completed: Vec<usize>,
@@ -71,6 +75,7 @@ struct Assignment<'a> {
 
 struct Progress {
     leases: Option<LeaseQueue>,
+    assignment_started: BTreeMap<usize, Instant>,
     complete: Vec<bool>,
     header: Option<Vec<u8>>,
     published: bool,
@@ -85,6 +90,7 @@ struct Batch {
     preflight: Option<Preflight>,
     authorization: String,
     sample: String,
+    collect_metrics: bool,
     results: ResultBatch,
     tasks: Vec<PileupTask>,
     windows: BTreeMap<String, WindowInput>,
@@ -408,13 +414,15 @@ impl Batch {
         let results = ResultBatch::load(&root)?;
         let mut progress = Progress {
             leases: None,
+            assignment_started: BTreeMap::new(),
             complete: vec![false; manifest.jobs.len()],
             header: None,
             published: false,
             verification: None,
         };
-        for (task, job) in manifest.jobs.iter().enumerate() {
-            shards[task % workers].push(task);
+        let assignments = worker_assignments(&manifest.jobs, workers);
+        for (task, (job, worker)) in manifest.jobs.iter().zip(assignments).enumerate() {
+            shards[worker].push(task);
             let name = job.ref_id.map(|id| {
                 let (name, _) = sam_header.reference_sequences().get_index(id).unwrap();
                 let bytes: &[u8] = name.as_ref();
@@ -427,6 +435,8 @@ impl Batch {
                     name.as_deref(),
                     job.range,
                     &manifest.sample,
+                    manifest.settings.collect_metrics
+                        && !super::browser_counts(&root, task).exists(),
                 )
                 .with_context(|| format!("invalid existing SOLID job result {task}"))?;
                 progress.record(task, header)?;
@@ -456,7 +466,7 @@ impl Batch {
                         })
                     }
                 };
-                input.static_workers.insert(task % workers);
+                input.static_workers.insert(worker);
                 inputs.push(relative);
             }
             tasks.push(PileupTask {
@@ -479,6 +489,8 @@ impl Batch {
                         input.contig.as_deref(),
                         input.range,
                         &manifest.sample,
+                        manifest.settings.collect_metrics
+                            && !super::browser_counts(&root, task).exists(),
                     )
                     .with_context(|| {
                         format!("invalid saved SOLID verification vote for range {task}")
@@ -487,11 +499,14 @@ impl Batch {
                 let destination = result_path(&root, task);
                 if let Decision::Winner(winner) = verification.decision(task) {
                     verification.publish(&results, task, winner, &destination)?;
+                    timing::publish_replica(&root, task, verification.votes(task)[winner].worker);
                     let header = validate_result(
                         &File::open(destination)?,
                         input.contig.as_deref(),
                         input.range,
                         &manifest.sample,
+                        manifest.settings.collect_metrics
+                            && !super::browser_counts(&root, task).exists(),
                     )?;
                     progress.record(task, header)?;
                 } else {
@@ -549,6 +564,7 @@ impl Batch {
             preflight,
             authorization: format!("Bearer {token}"),
             sample: manifest.sample,
+            collect_metrics: manifest.settings.collect_metrics,
             results,
             tasks,
             windows,
@@ -575,6 +591,7 @@ impl Batch {
                         input.contig.as_deref(),
                         input.range,
                         &self.sample,
+                        self.collect_metrics && !super::browser_counts(&self.root, task).exists(),
                     )?;
                     ensure!(
                         progress
@@ -584,6 +601,11 @@ impl Batch {
                         "SOLID verification majority header for range {task} differs from the batch"
                     );
                     verification.publish(&self.results, task, winner, &destination)?;
+                    timing::publish_replica(
+                        &self.root,
+                        task,
+                        verification.votes(task)[winner].worker,
+                    );
                     choose_header(&mut progress.header, task, header)?;
                     progress.complete[task] = true;
                 }
@@ -710,11 +732,11 @@ impl Batch {
     }
 
     fn assignment(&self, shard: &[usize]) -> Result<ResponseBox> {
-        let progress = self.progress.lock().unwrap();
+        let mut progress = self.progress.lock().unwrap();
         let mut files: Vec<_> = self.shared_files.keys().copied().collect();
         if progress.leases.is_some() {
             let mut assignment = serde_json::json!({"batch":self.identifier,"alignment_batch":self.alignment_batch,
-                "workers":self.shards.len(),"scheduling":"lease","tasks":[],"completed":[],"files":files});
+                "workers":self.shards.len(),"scheduling":"lease","persistent_pileup":true,"tasks":[],"completed":[],"files":files});
             if let Some(preflight) = &self.preflight {
                 assignment["preflight"] = serde_json::to_value(preflight)?;
             }
@@ -723,6 +745,12 @@ impl Batch {
                 .with_header(content_type("application/json"))
                 .boxed());
         }
+        let now = Instant::now();
+        for &task in shard {
+            if !progress.complete[task] {
+                progress.assignment_started.entry(task).or_insert(now);
+            }
+        }
         let windows: BTreeSet<_> = shard
             .iter()
             .copied()
@@ -730,7 +758,13 @@ impl Batch {
             .flat_map(|task| self.tasks[task].windows.iter().map(String::as_str))
             .collect();
         files.extend(windows);
+        let weighted = self
+            .shards
+            .iter()
+            .enumerate()
+            .any(|(worker, tasks)| tasks.iter().any(|task| task % self.shards.len() != worker));
         let assignment = Assignment {
+            scheduling: weighted.then_some("weighted"),
             batch: &self.identifier,
             alignment_batch: self.alignment_batch.as_deref(),
             workers: self.shards.len(),
@@ -783,12 +817,14 @@ impl Batch {
             self.tasks[task].contig.as_deref(),
             self.tasks[task].range,
             &self.sample,
+            self.collect_metrics && browser_name.is_none(),
         ) {
             Ok(header) => header,
             Err(error) => return Ok(text(422, format!("invalid SOLID result: {error}"))),
         };
         temporary.as_file().sync_all()?;
         let mut progress = self.progress.lock().unwrap();
+        let accepted_at = Instant::now();
         let token = header(request, "X-Kira-Solid-Lease");
         if progress
             .leases
@@ -797,6 +833,14 @@ impl Batch {
         {
             return Ok(text(412, "SOLID lease expired or replaced"));
         }
+        let timing = completion_timing(
+            header(request, "X-Kira-Solid-Compute-Millis"),
+            &progress,
+            worker,
+            task,
+            token,
+            accepted_at,
+        );
         if let Some(verification) = progress.verification.as_ref().filter(|v| v.sampled(task)) {
             let token = token.context("missing SOLID verification lease")?;
             if let Some(vote) = verification
@@ -816,6 +860,9 @@ impl Batch {
                 .as_mut()
                 .unwrap()
                 .accept(task, worker, token, temporary)?;
+            if let Some(timing) = timing {
+                timing::record(&self.root, task, Some(worker), timing);
+            }
             progress.leases.as_mut().unwrap().finish_replica(
                 worker,
                 task,
@@ -839,7 +886,8 @@ impl Batch {
             drop(progress);
             return replay_upload(&mut temporary, destination);
         }
-        if self.results.valid(task, destination)? {
+        let already_stored = self.results.valid(task, destination)?;
+        if already_stored {
             temporary.as_file_mut().rewind()?;
             if !same_bytes(temporary.as_file(), &File::open(destination)?)? {
                 return Ok(text(
@@ -853,6 +901,10 @@ impl Batch {
                 .context("publish uploaded SOLID result")?;
         }
         progress.record(task, uploaded_header)?;
+        progress.assignment_started.remove(&task);
+        if !already_stored && let Some(timing) = timing {
+            timing::record(&self.root, task, None, timing);
+        }
         if let Some(queue) = &mut progress.leases {
             queue.finish(worker, task);
         }
@@ -861,6 +913,37 @@ impl Batch {
         }
         Ok(Response::empty(StatusCode(204)).boxed())
     }
+}
+
+fn completion_timing(
+    compute_ms: Option<&str>,
+    progress: &Progress,
+    worker: usize,
+    task: usize,
+    token: Option<&str>,
+    now: Instant,
+) -> Option<JobTiming> {
+    if let Some(elapsed_ms) = compute_ms.and_then(|value| value.parse::<u64>().ok()) {
+        return Some(JobTiming {
+            worker,
+            source: TimingSource::RemoteCompute,
+            elapsed_ms,
+        });
+    }
+    if let Some(queue) = &progress.leases {
+        let elapsed = queue.active_elapsed(worker, task, token?, now)?;
+        return Some(JobTiming::elapsed(
+            worker,
+            TimingSource::LeaseToResult,
+            elapsed,
+        ));
+    }
+    let started = progress.assignment_started.get(&task)?;
+    Some(JobTiming::elapsed(
+        worker,
+        TimingSource::AssignmentToResult,
+        now.saturating_duration_since(*started),
+    ))
 }
 
 impl Progress {
@@ -909,9 +992,14 @@ fn validate_result(
     contig: Option<&[u8]>,
     range: Option<(u64, u64)>,
     sample: &str,
+    require_counts: bool,
 ) -> Result<Vec<u8>> {
     let mut reader = BufReader::new(file);
-    let header = vcf_header::<true>(&mut reader)?;
+    let (header, counts) = vcf_header::<true>(&mut reader)?;
+    ensure!(
+        !require_counts || counts.is_some(),
+        "missing SOLID observation counts"
+    );
     ensure!(
         header.starts_with(b"##fileformat=VCF"),
         "missing VCF file format header"
@@ -1008,6 +1096,91 @@ mod tests {
     }
 
     #[test]
+    fn static_timing_falls_back_to_assignment_age_for_older_workers() {
+        let now = Instant::now();
+        let progress = Progress {
+            leases: None,
+            assignment_started: BTreeMap::from([(0, now - Duration::from_millis(30))]),
+            complete: vec![false],
+            header: None,
+            published: false,
+            verification: None,
+        };
+        let measurement = completion_timing(Some("invalid"), &progress, 2, 0, None, now).unwrap();
+        assert_eq!(
+            (
+                measurement.worker,
+                measurement.elapsed_ms,
+                measurement.source.as_str()
+            ),
+            (2, 30, "assignment_to_result")
+        );
+        assert!(completion_timing(None, &progress, 2, 1, None, now).is_none());
+    }
+
+    #[test]
+    fn weighted_static_worker_downloads_only_assigned_windows() -> Result<()> {
+        use crate::cli::args::SolidArgs;
+        use clap::Parser;
+        use serde_json::{Value, json};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::create_dir(root.join(RESULTS_NAME))?;
+        let mut header = String::from("@HD\tVN:1.6\n");
+        let mut jobs = Vec::new();
+        for (id, records) in [12, 1, 11, 1].into_iter().enumerate() {
+            header.push_str(&format!("@SQ\tSN:chr{id}\tLN:10\n"));
+            fs::write(root.join(format!("w_{id}_0.bam")), b"window")?;
+            jobs.push(json!({
+                "ref_id": id, "range": [1, 10], "read_starts": [1, 10],
+                "estimated_read_records": records,
+                "windows": [{"index": 0, "records": records}]
+            }));
+        }
+        fs::write(root.join(HEADER_NAME), header)?;
+        let settings = SolidArgs::try_parse_from([
+            "solid",
+            "--aligner-ref",
+            "ref",
+            "--aligner-r1",
+            "r1",
+            "--window-mb",
+            "1",
+            "--mpileup-max-depth",
+            "12",
+            "-o",
+            "unused.vcf",
+        ])?;
+        fs::write(
+            root.join(MANIFEST_NAME),
+            serde_json::to_vec(&json!({
+                "version": 2, "reference_sha256": "0".repeat(64), "settings": settings,
+                "sample": "sample", "has_ploidy_file": false, "jobs": jobs,
+            }))?,
+        )?;
+        let output = root.join("merged.vcf");
+        let batch = Batch::open(
+            root.to_owned(),
+            output,
+            2,
+            "test-token".into(),
+            None,
+            None,
+            None,
+        )?;
+        let get =
+            |path: &str| batch.route(&mut authorized(Method::Get, path, &batch.identifier).into());
+        let assignment = get("/v1/workers/0/assignment")?;
+        let assignment: Value = serde_json::from_reader(assignment.into_reader())?;
+        assert_eq!(assignment["scheduling"], "weighted");
+        assert_eq!(assignment["tasks"], json!([0, 3]));
+        assert_eq!(get("/v1/workers/0/files/w_3_0.bam")?.status_code().0, 200);
+        assert_eq!(get("/v1/workers/0/files/w_2_0.bam")?.status_code().0, 404);
+        Ok(())
+    }
+
+    #[test]
     fn sampled_results_require_distinct_workers_and_survive_restart() -> Result<()> {
         use crate::cli::args::SolidArgs;
         use clap::Parser;
@@ -1098,6 +1271,13 @@ mod tests {
                 };
                 let mut request = authorized(Method::Put, &url, &batch)
                     .with_header(Header::from_bytes("X-Kira-Solid-Lease", lease).unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "X-Kira-Solid-Compute-Millis",
+                            format!("{}", 100 + worker),
+                        )
+                        .unwrap(),
+                    )
                     .with_body(body)
                     .into();
                 Ok(service.route(&mut request)?.status_code().0)
@@ -1164,6 +1344,28 @@ mod tests {
             } else {
                 assert_eq!(claim(&service, 0, "first")?.1["finished"], true);
                 assert!(fs::read_to_string(&output)?.contains("chr1\t1\t.\tA\tC\t"));
+                let measurement = timing::read(root, 0)?.unwrap();
+                if alternatives.0 == "C" {
+                    assert_eq!(measurement.worker, 1);
+                } else {
+                    assert!([0, 2].contains(&measurement.worker));
+                }
+                assert_eq!(measurement.elapsed_ms, 100 + measurement.worker as u64);
+                assert_eq!(measurement.source.as_str(), "remote_compute");
+                let measured_replica = fs::read_dir(root.join("verification").join("0"))?
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .into_iter()
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(&format!("{}_", measurement.worker))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    fs::read(measured_replica.path())?,
+                    fs::read(result_path(root, 0))?
+                );
                 assert_eq!(upload(&service, 0, lease, "C")?, 204);
                 let result = result_path(root, 0);
                 let original = fs::read(&result)?;
@@ -1172,6 +1374,11 @@ mod tests {
                 service = open(None)?;
                 assert_eq!(claim(&service, 0, "first")?.1["finished"], true);
                 assert_eq!(fs::read(&result)?, original);
+                let restored = timing::read(root, 0)?.unwrap();
+                assert_eq!(
+                    (restored.worker, restored.elapsed_ms),
+                    (measurement.worker, measurement.elapsed_ms)
+                );
             }
         }
         Ok(())
@@ -1210,6 +1417,7 @@ mod tests {
             preflight: None,
             authorization: "Bearer test-token".into(),
             sample: "sample".into(),
+            collect_metrics: false,
             results: ResultBatch("test".into()),
             tasks: vec![
                 PileupTask {
@@ -1228,6 +1436,7 @@ mod tests {
             shards: vec![vec![0], vec![1]],
             progress: Mutex::new(Progress {
                 leases: None,
+                assignment_started: BTreeMap::new(),
                 complete: vec![false, false],
                 header: None,
                 published: false,
@@ -1262,9 +1471,29 @@ mod tests {
         const OUTSIDE: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nchr1\t3\t.\tA\tC\t20\tPASS\t.\tGT\t0/1\n";
         assert_eq!(put(OUTSIDE), 422);
         assert!(!result_path(&root, 0).exists());
-        assert_eq!(put(VCF), 204);
-        assert_eq!(put(VCF), 204);
+        assert!(timing::read(&root, 0).unwrap().is_none());
+        assert_eq!(
+            status(
+                authorized(Method::Put, URL, &batch.identifier)
+                    .with_header(Header::from_bytes("X-Kira-Solid-Compute-Millis", "123").unwrap())
+                    .with_body(VCF)
+            ),
+            204
+        );
+        assert_eq!(
+            status(
+                authorized(Method::Put, URL, &batch.identifier)
+                    .with_header(Header::from_bytes("X-Kira-Solid-Compute-Millis", "999").unwrap())
+                    .with_body(VCF)
+            ),
+            204
+        );
         assert_eq!(put(OTHER_VCF), 409);
+        let measurement = timing::read(&root, 0).unwrap().unwrap();
+        assert_eq!(
+            (measurement.elapsed_ms, measurement.source.as_str()),
+            (123, "remote_compute")
+        );
         assert_eq!(fs::read(result_path(&root, 0)).unwrap(), VCF.as_bytes());
         let assignment = batch
             .route(

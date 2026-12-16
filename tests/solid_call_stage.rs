@@ -645,6 +645,46 @@ fn solid_calls_low_fraction_and_single_observations_without_diploid_preselection
 }
 
 #[test]
+fn solid_typed_calls_preserve_annotations_and_reference_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let annotations = concat!(
+        "INFO/AD,INFO/ADF,INFO/ADR,INFO/DP4,INFO/SCR,FORMAT/DP,FORMAT/AD,FORMAT/ADF,",
+        "FORMAT/ADR,FORMAT/DV,FORMAT/DP4,FORMAT/QS,FORMAT/SP,FORMAT/SCR,FORMAT/PL"
+    );
+    let args = [
+        "--mpileup-annotate",
+        annotations,
+        "--call-annotate",
+        "GP,GQ",
+    ];
+    let called = mixed_calls(path, &args, false);
+    let expected = concat!(
+        "chrT\t501\t.\tA\tG\t21.7377\t.\tDP=25;MQ=60;AD=21,4;ADF=21,4;",
+        "ADR=0,0;DP4=21,0,4,0;SCR=0;AC=1;AN=2\tGT:DP:AD:ADF:ADR:DV:DP4:QS:SP:SCR:PL:GP:GQ\t",
+        "0/1:25:21,4:21,4:0,0:4:21,0,4,0:840,160:0:0:57,0,174:5.23754e-06,0.999995,3.79148e-19:52"
+    );
+    assert_eq!(data_lines(&called)[0], expected);
+    let mut args = args.to_vec();
+    args.extend(["--gvcf", "2,10"]);
+    let blocked = mixed_calls(path, &args, false);
+    let rows = data_lines(&blocked);
+    assert!(rows.contains(&expected));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("<NON_REF>") && row.contains("END="))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("MIN_DP=1") && !row.contains("END="))
+    );
+    args.extend(["--window-mb", "1"]);
+    let windows = mixed_calls(path, &args, false);
+    assert_eq!(data_lines(&windows), rows);
+}
+
+#[test]
 #[ignore = "requires bcftools"]
 fn solid_likelihoods_match_bcftools_on_the_same_alignments() {
     let dir = tempfile::tempdir().unwrap();

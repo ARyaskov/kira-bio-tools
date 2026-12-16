@@ -123,7 +123,7 @@ pub(super) fn emit_indels(
     pos1: u64,
     mean_mq: f64,
     ctx: &EmitCtx,
-    out: &mut Vec<u8>,
+    buf: &mut SiteBuffer,
     overlapping_reads: &[LiveRead],
 ) -> Result<()> {
     let args = ctx.args;
@@ -380,14 +380,17 @@ pub(super) fn emit_indels(
     let mut call_site = CallSite::new(kept.len(), n, pls);
     call_site.is_indel = true;
     call_site.qs = Some(qs);
+    if let Some(observations) = &args.observations {
+        observations.candidate();
+    }
     if !matches!(args.stage, PileupOutput::Standard) {
         return emit_candidate(
             ctx,
-            out,
+            buf,
             site,
             call_site,
             ref_str,
-            &alts.join(","),
+            &alts.iter().map(String::as_str).collect::<Vec<_>>(),
             total,
             mean_mq,
             &all.ad,
@@ -395,6 +398,7 @@ pub(super) fn emit_indels(
             &all.qs,
         );
     }
+    let out = &mut buf.bytes;
     let CallResult::Called {
         mut alleles_kept,
         qual,

@@ -11,7 +11,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody, http::Response};
 use url::{Host, Url};
 
-use super::session::AlignmentSession;
+use super::session::JobSession;
 use super::{Cli, Config, Event, Marker, Outcome, assigned_jobs, run};
 
 mod lease;
@@ -35,6 +35,8 @@ struct Assignment {
     scheduling: Option<String>,
     #[serde(default)]
     persistent_alignment: bool,
+    #[serde(default)]
+    persistent_pileup: bool,
     #[serde(default)]
     sealed: bool,
     batch: String,
@@ -555,7 +557,7 @@ impl Remote {
         local: &Config,
         events: &Sender<Event>,
         (task, pairs): (usize, usize),
-        session: Option<&mut Option<AlignmentSession>>,
+        session: Option<&mut Option<JobSession>>,
         progress: impl Fn(usize, String),
     ) -> Result<(), String> {
         let reads = [1, 2].map(|mate| {
@@ -595,13 +597,13 @@ impl Remote {
             };
             if let Some(session) = session {
                 if session.is_none() {
-                    *session = Some(AlignmentSession::start(local, events, access.stop)?);
+                    *session = Some(JobSession::start(local, events, access.stop)?);
                 }
                 if let Err(error) =
                     session
                         .as_mut()
                         .unwrap()
-                        .align(task, events, access.stop, on_progress)
+                        .execute(task, events, access.stop, on_progress)
                 {
                     drop(session.take());
                     return Err(error);
@@ -785,10 +787,19 @@ impl Remote {
             batch: access.batch,
             stage: Stage::Pileup,
         };
+        let mut session = assignment
+            .persistent_pileup
+            .then(|| JobSession::pileup(config, events, access.stop))
+            .transpose()?;
         let mut cache = WindowCache::new(&config.jobs);
         loop {
             match scheduler.claim(access.stop)? {
-                Claim::Finished => return Ok(Outcome::Completed),
+                Claim::Finished => {
+                    if let Some(session) = session {
+                        session.close(events)?;
+                    }
+                    return Ok(Outcome::Completed);
+                }
                 Claim::Wait => {
                     phase(events, "Waiting for remaining pileup jobs".into());
                     pause(access.stop, 10).map_err(|error| error.to_string())?;
@@ -808,8 +819,31 @@ impl Remote {
                             cache.prepare(&task.files, events, |name, path| {
                                 self.download(&task_access, &format!("files/{name}"), path)
                             })?;
-                            if super::run_selected(config, events, task_access.stop, Some(task.id))?
-                                != Outcome::Completed
+                            if let Some(session) = &mut session {
+                                let (sample, jobs) = super::jobs_for(config, Some(task.id))?;
+                                let mut progress = super::Progress::new(jobs);
+                                let _ = events.send(Event::Started {
+                                    genome: config
+                                        .reference
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                    sample,
+                                    total: progress.jobs.len(),
+                                    unit: "pileup jobs",
+                                });
+                                session.execute(task.id, events, task_access.stop, |marker| {
+                                    if let Some(event) = progress.accept(marker, &config.jobs) {
+                                        let _ = events.send(event);
+                                    }
+                                })?;
+                            } else if super::run_selected(
+                                config,
+                                events,
+                                task_access.stop,
+                                Some(task.id),
+                            )? != Outcome::Completed
                             {
                                 return Err("Pileup job interrupted".into());
                             }
@@ -822,7 +856,10 @@ impl Remote {
                             log(events, format!("Server accepted pileup job {}", task.id));
                             Ok(())
                         })();
-                        cleanup([result_path], result)
+                        cleanup(
+                            [result_path.with_extension("timing.json"), result_path],
+                            result,
+                        )
                     })?;
                 }
             }
@@ -881,6 +918,16 @@ impl Remote {
             lease,
             stop,
         } = *access;
+        let compute_ms = if route.starts_with("results/") {
+            File::open(path.with_extension("timing.json"))
+                .ok()
+                .and_then(|file| {
+                    serde_json::from_reader::<_, serde_json::Value>(file.take(4096)).ok()
+                })
+                .and_then(|timing| timing["elapsed_ms"].as_u64())
+        } else {
+            None
+        };
         let mut file = File::open(path).map_err(|error| error.to_string())?;
         let len = file.metadata().map_err(|error| error.to_string())?.len();
         let reply_timeout = Duration::from_secs(120 + len.div_ceil(4 << 20));
@@ -908,6 +955,9 @@ impl Remote {
                     .header("X-Kira-Solid-Batch", &batch)
                     .header("Content-Length", len.to_string())
                     .header("Content-Type", "application/octet-stream");
+                if let Some(compute_ms) = compute_ms {
+                    request = request.header("X-Kira-Solid-Compute-Millis", compute_ms.to_string());
+                }
                 if let Some(lease) = &lease {
                     request = request.header("X-Kira-Solid-Lease", lease.token());
                 }
@@ -1009,7 +1059,8 @@ impl Assignment {
             || self
                 .scheduling
                 .as_deref()
-                .is_some_and(|mode| !matches!(mode, "lease" | "static"))
+                .is_some_and(|mode| !matches!(mode, "lease" | "static" | "weighted"))
+            || (self.scheduling.as_deref() == Some("weighted") && self.stage.is_some())
             || (self.uses_leases()
                 && (!self.tasks.is_empty()
                     || !self.completed.is_empty()
@@ -1023,7 +1074,8 @@ impl Assignment {
                 Some(_) => true,
             }
             || self.tasks.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.tasks.iter().any(|task| task % self.workers != worker)
+            || (self.scheduling.as_deref() != Some("weighted")
+                && self.tasks.iter().any(|task| task % self.workers != worker))
             || self.completed.windows(2).any(|pair| pair[0] >= pair[1])
             || self
                 .completed
@@ -1200,6 +1252,28 @@ mod tests {
         let leased = read(&assignment);
         assert!(leased.validate(1).is_ok());
         assert!(leased.uses_leases());
+    }
+
+    #[test]
+    fn weighted_assignment_allows_non_modulo_pileup_jobs() {
+        let mut assignment = serde_json::json!({
+            "scheduling": "weighted",
+            "batch": "batch",
+            "workers": 2,
+            "files": ["manifest.json", "header.sam"],
+            "tasks": [0, 3],
+            "completed": [],
+        });
+        let read = |assignment: &serde_json::Value| {
+            serde_json::from_value::<Assignment>(assignment.clone()).unwrap()
+        };
+        assert!(read(&assignment).validate(0).is_ok());
+        assignment["scheduling"] = "static".into();
+        assert!(read(&assignment).validate(0).is_err());
+        assignment["scheduling"] = "weighted".into();
+        assignment["stage"] = "alignment".into();
+        assignment["files"] = serde_json::json!(["alignment.json"]);
+        assert!(read(&assignment).validate(0).is_err());
     }
 
     #[test]

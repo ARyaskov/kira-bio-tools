@@ -266,6 +266,26 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     require_success(collect(&jobs_dir, &merged));
     assert_eq!(fs::read(merged).unwrap(), baseline.as_bytes());
 
+    fs::rename(
+        jobs_dir.join("results"),
+        jobs_dir.join("two-worker-results"),
+    )
+    .unwrap();
+    fs::create_dir(jobs_dir.join("results")).unwrap();
+    require_success(jobs(
+        "run",
+        &jobs_dir,
+        &[
+            OsStr::new("--reference"),
+            fixture.reference.as_os_str(),
+            OsStr::new("--workers"),
+            OsStr::new("1"),
+        ],
+    ));
+    let single_worker = dir.join("single-worker.vcf");
+    require_success(collect(&jobs_dir, &single_worker));
+    assert_eq!(fs::read(single_worker).unwrap(), baseline.as_bytes());
+
     let legacy = dir.join("legacy");
     fs::create_dir_all(legacy.join("results")).unwrap();
     fs::copy(jobs_dir.join("header.sam"), legacy.join("header.sam")).unwrap();
@@ -509,4 +529,191 @@ fn solid_gvcf_keeps_reference_blocks_across_window_and_job_boundaries() {
     let collected = dir.join("joined.g.vcf");
     require_success(collect(&jobs, &collected));
     assert_eq!(fs::read_to_string(collected).unwrap(), vcf);
+}
+
+#[test]
+fn pileup_session_rechecks_reference_and_index_only_on_change() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let root = dir.join("jobs");
+    require_success(
+        fixture
+            .solid_command("12")
+            .args(["--window-mb", "1", "--export-jobs"])
+            .arg(&root)
+            .output()
+            .unwrap(),
+    );
+    let mut child = command()
+        .args(["solid-jobs", "run-session", "--jobs"])
+        .arg(&root)
+        .arg("--reference")
+        .arg(&fixture.reference)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let mut job = |task, expected: &str| {
+        writeln!(input, "{task}").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), expected);
+    };
+    job(0, "done 0");
+    job(1, "done 1");
+    let original = fs::read(&fixture.reference).unwrap();
+    let mut changed = original.clone();
+    changed[12] = b'A';
+    let replacement = dir.join("replacement");
+    fs::write(&replacement, &changed).unwrap();
+    fs::rename(replacement, &fixture.reference).unwrap();
+    job(0, "error 0");
+    fs::write(&fixture.reference, &original).unwrap();
+    job(0, "done 0");
+    fs::write(dir.join("ref.fa.fai"), b"changed").unwrap();
+    job(1, "error 1");
+    drop(input);
+    let result = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("verifying reference SHA-256").count(),
+        4,
+        "{stderr}"
+    );
+}
+
+fn read_report(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn distributed_report_matches_local_observations_and_published_files() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let root = dir.join("jobs");
+    let local_vcf = dir.join("local.vcf.gz");
+    let merged = dir.join("merged.vcf.gz");
+    let local_json = dir.join("local.json");
+    let report = dir.join("distributed.json");
+    for (path, mode, destination) in [
+        (&local_json, "-o", &local_vcf),
+        (&report, "--export-jobs", &root),
+    ] {
+        require_success(
+            fixture
+                .solid_command("12")
+                .args([
+                    "--window-mb",
+                    "1",
+                    "--call-annotate",
+                    "GQ",
+                    "-Oz",
+                    "--write-index=csi",
+                    "--aligner-report",
+                ])
+                .arg(path)
+                .arg(mode)
+                .arg(destination)
+                .output()
+                .unwrap(),
+        );
+    }
+    assert!(!report.exists());
+    assert!(
+        !fs::read_to_string(root.join("manifest.json"))
+            .unwrap()
+            .contains("distributed.json")
+    );
+    for id in ["1", "0"] {
+        require_success(worker(&root, &fixture.reference, id));
+    }
+    require_success(collect(&root, &merged));
+    require_success(collect(&root, &merged));
+    assert_eq!(fs::read(&merged).unwrap(), fs::read(&local_vcf).unwrap());
+    let expected = read_report(&local_json);
+    let actual = read_report(&report);
+    for section in [
+        "alignment",
+        "observations",
+        "coverage",
+        "calling",
+        "genotyping",
+        "filtering",
+        "integrity",
+        "provenance",
+    ] {
+        assert_eq!(actual[section], expected[section], "{section}");
+    }
+    assert_eq!(actual["alignment"]["records"], 60);
+    assert_eq!(actual["calling"]["variants"], 4);
+    assert_eq!(actual["genotyping"]["ploidy"]["2"], 4);
+    assert_eq!(
+        actual["execution"]["job_time_ms"]["local_compute"]["count"],
+        actual["execution"]["jobs"]
+    );
+    assert!(actual["execution"]["jobs"].as_u64().unwrap() >= 2);
+    for (key, path) in [
+        ("output_sha256", merged),
+        ("index_sha256", dir.join("merged.vcf.gz.csi")),
+    ] {
+        assert_eq!(
+            actual["integrity"][key],
+            Sha256::digest(fs::read(path).unwrap())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+    }
+}
+
+#[test]
+fn paired_preparation_defers_report_until_pileup_collection() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let root = dir.join("alignment");
+    let r2 = dir.join("r2.fq");
+    fs::copy(&fixture.reads, &r2).unwrap();
+    let report = dir.join("paired.json");
+    require_success(
+        command()
+            .args(["solid-jobs", "prepare", "--jobs"])
+            .arg(&root)
+            .arg("--aligner-ref")
+            .arg(&fixture.reference)
+            .arg("--aligner-r1")
+            .arg(&fixture.reads)
+            .arg("--aligner-r2")
+            .arg(&r2)
+            .args([
+                "--mpileup-max-depth",
+                "12",
+                "--window-mb",
+                "1",
+                "--threads",
+                "1",
+                "--call",
+                "--aligner-report",
+            ])
+            .arg(&report)
+            .output()
+            .unwrap(),
+    );
+    require_success(jobs("windows", &root, &[]));
+    assert!(!report.exists());
+    let pileup = root.join("pileup");
+    for id in ["0", "1"] {
+        require_success(worker(&pileup, &fixture.reference, id));
+    }
+    require_success(collect(&pileup, &dir.join("paired.vcf")));
+    let actual = read_report(&report);
+    assert_eq!(actual["alignment"]["primary_reads"], 120);
+    assert!(actual["execution"]["stage_ms"]["calibration"].is_number());
+    assert!(actual["execution"]["stage_ms"]["merge_windows"].is_number());
+    assert!(actual["provenance"]["input_sha256"]["r2"].is_string());
 }

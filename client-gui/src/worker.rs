@@ -15,6 +15,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+#[path = "../../src/solid_schedule.rs"]
+mod scheduling;
+
 mod remote;
 mod resources;
 mod session;
@@ -79,6 +82,8 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct PileupJob {
+    #[serde(default)]
+    estimated_read_records: Option<u64>,
     range: Option<(u64, u64)>,
     ref_id: Option<usize>,
     windows: Vec<serde::de::IgnoredAny>,
@@ -262,15 +267,17 @@ fn jobs_for(config: &Config, task: Option<usize>) -> Result<(String, Vec<Job>), 
         .map(BufReader::new)
         .map(contig_names)
         .unwrap_or_default();
+    let work = manifest
+        .jobs
+        .iter()
+        .map(|job| job.estimated_read_records.unwrap_or(0))
+        .collect::<Vec<_>>();
+    let assignments = scheduling::assign_workers(&work, config.workers);
     let jobs = manifest
         .jobs
         .into_iter()
         .enumerate()
-        .filter(|(id, _)| {
-            task.map_or(*id % config.workers == config.worker_index, |task| {
-                *id == task
-            })
-        })
+        .filter(|(id, _)| task.map_or(assignments[*id] == config.worker_index, |task| *id == task))
         .map(|(id, job)| {
             let mut label = match job.ref_id {
                 Some(reference) => contigs
@@ -373,6 +380,7 @@ fn capture(
 enum Cli {
     Run,
     RunJob(usize),
+    RunSession,
     Align(usize),
     AlignSession,
 }
@@ -388,6 +396,7 @@ fn spawn_cli(config: &Config, mode: Cli, events: &Sender<Event>) -> Result<Manag
                 Cli::Run | Cli::RunJob(_) => "run",
                 Cli::Align(_) => "align",
                 Cli::AlignSession => "align-session",
+                Cli::RunSession => "run-session",
             },
         ])
         .arg("--jobs")
@@ -402,6 +411,7 @@ fn spawn_cli(config: &Config, mode: Cli, events: &Sender<Event>) -> Result<Manag
                 .arg("--workers")
                 .arg(config.workers.to_string());
         }
+        Cli::RunSession => {}
         Cli::RunJob(job) => {
             command.arg("--job").arg(job.to_string());
         }
@@ -425,7 +435,7 @@ fn spawn_cli(config: &Config, mode: Cli, events: &Sender<Event>) -> Result<Manag
         .env("KIRA_BT_NO_PROGRESS", "1")
         .env("KIRA_BT_TIMING", "1")
         .env_remove("KIRA_SOLID_SERVER_TOKEN")
-        .stdin(if matches!(mode, Cli::AlignSession) {
+        .stdin(if matches!(mode, Cli::AlignSession | Cli::RunSession) {
             Stdio::piped()
         } else {
             Stdio::null()

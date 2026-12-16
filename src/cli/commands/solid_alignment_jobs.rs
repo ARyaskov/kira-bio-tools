@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -57,8 +57,6 @@ struct AlignmentJob {
     pair_count: u64,
     sha256: [String; 2],
 }
-
-const ALIGNMENT_REQUEST_LIMIT: u64 = u64::MAX.ilog10() as u64 + 3;
 
 fn alignment_algorithm() -> String {
     format!(
@@ -205,10 +203,7 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         args.window_mb > 0 && args.mpileup_max_depth > 0 && args.export_jobs.is_none(),
         "paired alignment jobs require a positive window and max-depth"
     );
-    ensure!(
-        args.aligner_report.is_none(),
-        "--aligner-report is only available for local solid runs"
-    );
+    let started = std::time::Instant::now();
     super::SolidOutput::new(&args, &args.output)?;
     solid::build_call_config(&args)?;
     solid::build_mpileup_args(&args)?;
@@ -228,6 +223,17 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     let reference_fai_sha256 = fingerprint_fai(&reference)?;
     let index_sha256 = idx.as_deref().map(fingerprint).transpose()?;
     let index = solid::load_index(&args, idx.as_deref())?;
+    let report = solid::alignment_report(
+        &args,
+        &aligner,
+        &index,
+        Some((
+            &reference_sha256,
+            reference_fai_sha256.as_deref(),
+            index_sha256.as_deref(),
+        )),
+    )?;
+    args.collect_metrics = report.is_some();
     let header_bytes = aligner.sam_header_bytes(&index)?;
     let header = solid::parse_header(&header_bytes)?;
     fs::write(dir.join(HEADER_NAME), header_bytes)?;
@@ -258,6 +264,11 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         );
     }
     let model = engine.locked_model()?;
+    if let Some(mut r) = report {
+        r.data["insert_model"] = serde_json::to_value(model)?;
+        r.stage("calibration", started);
+        r.save(dir)?;
+    }
     drop(engine);
     let calibrated_pairs = prefix.pairs;
     prefix.finish()?;
@@ -333,7 +344,7 @@ pub(super) fn check_inputs(root: &Path, reference: &Path, index: Option<&Path>) 
         expected_version == env!("CARGO_PKG_VERSION"),
         "kira-bt version does not match the SOLID task. Install kira-bt {expected_version}"
     );
-    validate_alignment_inputs(&m.spec, reference, true)?;
+    validate_alignment_inputs(&m.spec, reference)?;
     check_aligner(&m.spec, &alignment_args(&m.spec, reference, index))?;
     Ok(())
 }
@@ -346,23 +357,17 @@ fn alignment_args(spec: &AlignmentSpec, reference: &Path, index: Option<&Path>) 
     args
 }
 
-fn validate_alignment_inputs(
-    spec: &AlignmentSpec,
-    reference: &Path,
-    check_fai: bool,
-) -> Result<()> {
+fn validate_alignment_inputs(spec: &AlignmentSpec, reference: &Path) -> Result<()> {
     ensure!(
         spec.reference_sha256 == fingerprint(reference)?,
         "reference FASTA does not match the SOLID task: {}. Select the same reference FASTA used by the server",
         reference.display()
     );
-    if check_fai {
-        ensure!(
-            spec.reference_fai_sha256 == fingerprint_fai(reference)?,
-            "reference FASTA index (.fai) does not match the SOLID task for {}. Match the FASTA index used by the server",
-            reference.display()
-        );
-    }
+    ensure!(
+        spec.reference_fai_sha256 == fingerprint_fai(reference)?,
+        "reference FASTA index (.fai) does not match the SOLID task for {}. Match the FASTA index used by the server",
+        reference.display()
+    );
     ensure!(
         spec.tuning == tuning_fingerprint()?,
         "SOLID parameters do not match the server's alignment tuning. Check the KIRA aligner environment settings with the coordinator"
@@ -409,42 +414,17 @@ pub(super) fn align_session(
     threads: Option<NonZeroUsize>,
 ) -> Result<()> {
     let mut current = manifest(root)?;
+    let mut guard = super::ReferenceGuard::new(reference)?;
     let started = std::time::Instant::now();
     let mut worker = AlignmentWorker::open(root, &current.spec, reference, index, threads)?;
     eprintln!(
         "[KIRA_SOLID] alignment session ready in {:.3}s",
         started.elapsed().as_secs_f64()
     );
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    writeln!(output, "ready")?;
-    output.flush()?;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input
-            .by_ref()
-            .take(ALIGNMENT_REQUEST_LIMIT)
-            .read_line(&mut line)?
-            == 0
-        {
-            return Ok(());
-        }
-        let id = line
-            .strip_suffix('\n')
-            .map(|id| id.strip_suffix('\r').unwrap_or(id))
-            .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|id| id.parse::<usize>().ok())
-            .context("expected an alignment job ID followed by a newline")?;
-        match align_session_job(root, &mut current, &mut worker, id) {
-            Ok(()) => writeln!(output, "done {id}")?,
-            Err(error) => {
-                eprintln!("[KIRA_SOLID] alignment job {id}: {error:#}");
-                writeln!(output, "error {id}")?;
-            }
-        }
-        output.flush()?;
-    }
+    super::session("alignment", |id| {
+        guard.check(|| validate_alignment_inputs(&current.spec, reference))?;
+        align_session_job(root, &mut current, &mut worker, id)
+    })
 }
 
 fn align_session_job(
@@ -483,7 +463,7 @@ impl<'a> AlignmentWorker<'a> {
         index: Option<&Path>,
         threads: Option<NonZeroUsize>,
     ) -> Result<Self> {
-        validate_alignment_inputs(spec, reference, false)?;
+        validate_alignment_inputs(spec, reference)?;
         let mut args = alignment_args(spec, reference, index);
         if let Some(threads) = threads {
             args.threads = threads.get();
@@ -593,7 +573,8 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
     let bytes = fs::read(root.join(HEADER_NAME))?;
     let header = solid::parse_header(&bytes)?;
     let pairs: Vec<_> = m.jobs.iter().map(|job| job.pair_count).collect();
-    let (windows, mean) = solid_window_archive::merge(
+    let started = std::time::Instant::now();
+    let (windows, mean, stats) = solid_window_archive::merge(
         root,
         &pairs,
         m.spec.calibrated_pairs,
@@ -602,6 +583,14 @@ pub(super) fn collect_windows(root: &Path, output: &Path) -> Result<()> {
         window_len,
         args.bam_markdup,
     )?;
+    if args.collect_metrics {
+        let mut r = super::super::solid_report::Report::load(root)?;
+        r.reads = stats;
+        r.data["execution"]["windows"] = windows.len().into();
+        r.data["execution"]["alignment_jobs"] = pairs.len().into();
+        r.stage("merge_windows", started);
+        r.save(dir)?;
+    }
     let mean = mean.filter(|_| solid::nm_weight_enabled(&args));
     export_jobs(
         dir,

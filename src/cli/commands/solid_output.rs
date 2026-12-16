@@ -6,12 +6,14 @@ use tempfile::NamedTempFile;
 
 use anyhow::{Context, Result, ensure};
 
+use super::mpileup::{CallRow, PileupWriter};
+use super::solid_report::{FinalSink, OutputStats};
 use crate::call::GvcfBlocker;
 use crate::cli::args::SolidArgs;
 use crate::vcf::sink::{OutputKind, StreamingVcfSink, parse_output_type};
 
 pub(super) struct SolidOutput {
-    sink: StreamingVcfSink,
+    sink: FinalSink,
     staged: Option<NamedTempFile>,
     blocks: Option<Blocks>,
     partial: Vec<u8>,
@@ -47,19 +49,24 @@ impl SolidOutput {
                 ..Default::default()
             });
         Ok(Self {
-            sink: StreamingVcfSink::new(Some(path), kind),
+            sink: FinalSink {
+                writer: StreamingVcfSink::new(Some(path), kind),
+                stats: (args.aligner_report.is_some() || args.collect_metrics)
+                    .then(OutputStats::default),
+            },
             staged: None,
             blocks,
             partial: Vec::new(),
         })
     }
 
-    pub(super) fn finish(mut self) -> Result<()> {
+    pub(super) fn finish(mut self) -> Result<Option<OutputStats>> {
         ensure!(self.partial.is_empty(), "incomplete SOLID VCF record");
         if let Some(blocks) = self.blocks {
             blocks.finish(&mut self.sink)?;
         }
-        self.sink.finish()
+        self.sink.writer.finish()?;
+        Ok(self.sink.stats)
     }
 
     pub(super) fn temporary(path: &Path) -> Result<NamedTempFile> {
@@ -94,13 +101,13 @@ impl SolidOutput {
         Ok(out)
     }
 
-    pub(super) fn finish_local(mut self, args: &SolidArgs) -> Result<()> {
+    pub(super) fn finish_local(mut self, args: &SolidArgs) -> Result<Option<OutputStats>> {
         let staged = self.staged.take();
-        self.finish()?;
+        let stats = self.finish()?;
         if let Some(temp) = staged {
             Self::publish(args, temp, &args.output, true)?;
         }
-        Ok(())
+        Ok(stats)
     }
 
     pub(super) fn publish(
@@ -306,6 +313,29 @@ impl Write for SolidOutput {
     }
 }
 
+impl PileupWriter for SolidOutput {
+    fn typed_blocks(&self) -> Option<u32> {
+        self.blocks.as_ref().and_then(|b| b.bins.first().copied())
+    }
+
+    fn write_sites(&mut self, data: &[u8], rows: &[CallRow], contigs: &[String]) -> Result<()> {
+        let mut offset = 0;
+        for row in rows {
+            if offset != row.start {
+                self.write_all(&data[offset..row.start])?;
+            }
+            let blocks = self
+                .blocks
+                .as_mut()
+                .context("missing SOLID reference blocker")?;
+            blocks.push_typed(row, &contigs[row.ref_id], data, &mut self.sink)?;
+            offset = row.end;
+        }
+        self.write_all(&data[offset..])?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Blocks {
     bins: Vec<u32>,
@@ -368,6 +398,86 @@ impl Blocks {
         Ok(())
     }
 
+    fn start_site(
+        &mut self,
+        chrom: &str,
+        pos: u64,
+        reference: bool,
+        sink: &mut impl Write,
+    ) -> Result<bool> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|s| s.chrom == chrom && s.start == pos)
+        {
+            if reference {
+                return Ok(false);
+            }
+            self.pending = None;
+        }
+        self.advance(sink)?;
+        Ok(!reference || self.variant_chrom != chrom || pos > self.variant_end)
+    }
+
+    fn finish_site(
+        &mut self,
+        chrom: &str,
+        pos: u64,
+        span: usize,
+        reference: bool,
+        sink: &mut impl Write,
+    ) -> Result<()> {
+        if let Some(block) = self.open.take() {
+            block.emit(sink)?;
+        }
+        if !reference {
+            if self.variant_chrom != chrom {
+                self.variant_chrom = chrom.to_owned();
+                self.variant_end = 0;
+            }
+            self.variant_end = self.variant_end.max(pos + span as u64 - 1);
+        }
+        Ok(())
+    }
+
+    fn push_typed(
+        &mut self,
+        row: &CallRow,
+        chrom: &str,
+        data: &[u8],
+        sink: &mut impl Write,
+    ) -> Result<()> {
+        let pos = u64::from(row.pos);
+        if !self.start_site(chrom, pos, row.is_reference, sink)? {
+            return Ok(());
+        }
+        if let Some(ploidy) = row.reference_ploidy {
+            let gt = if ploidy == 1 { "0" } else { "0/0" };
+            let bin = self.bins.partition_point(|&limit| limit <= row.depth);
+            let shallow = if bin == 0 {
+                let prefix = std::str::from_utf8(&data[row.start..row.info_end])?;
+                let suffix = std::str::from_utf8(&data[row.info_end..row.end - 1])?;
+                Some(format!("{prefix};MIN_DP={}{suffix}", row.depth))
+            } else {
+                None
+            };
+            self.pending = Some(Block {
+                chrom: chrom.to_owned(),
+                start: pos,
+                end: pos,
+                base: char::from(row.base).to_string(),
+                gt: gt.to_owned(),
+                depth: row.depth,
+                bin,
+                shallow,
+            });
+        } else {
+            self.finish_site(chrom, pos, row.ref_len, row.is_reference, sink)?;
+            sink.write_all(&data[row.start..row.end])?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, line: &str, sink: &mut impl Write) -> Result<()> {
         if line.starts_with('#') {
             if line.starts_with("#CHROM\t") {
@@ -396,18 +506,7 @@ impl Blocks {
             "invalid SOLID coordinate or REF"
         );
         let reference = matches!(fields[4], "." | "<*>" | "<NON_REF>");
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|s| s.chrom == chrom && s.start == pos)
-        {
-            if reference {
-                return Ok(());
-            }
-            self.pending = None;
-        }
-        self.advance(sink)?;
-        if reference && self.variant_chrom == chrom && pos <= self.variant_end {
+        if !self.start_site(chrom, pos, reference, sink)? {
             return Ok(());
         }
         let sample = |key| {
@@ -443,16 +542,7 @@ impl Blocks {
                 shallow,
             });
         } else {
-            if let Some(block) = self.open.take() {
-                block.emit(sink)?;
-            }
-            if !reference {
-                if self.variant_chrom != chrom {
-                    self.variant_chrom = chrom.to_owned();
-                    self.variant_end = 0;
-                }
-                self.variant_end = self.variant_end.max(pos + fields[3].len() as u64 - 1);
-            }
+            self.finish_site(chrom, pos, fields[3].len(), reference, sink)?;
             writeln!(sink, "{line}")?;
         }
         Ok(())

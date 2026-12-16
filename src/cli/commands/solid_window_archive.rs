@@ -10,6 +10,7 @@ use noodles_sam::{self as sam, alignment::RecordBuf, alignment::record_buf::data
 use serde::{Deserialize, Serialize};
 
 use super::solid::{SPILL_ORDER_HIGH, SPILL_ORDER_LOW, mark_duplicates_and_rebucket};
+use super::solid_read_stats::ReadStats;
 use super::solid_windows::{
     BGZF_EOF, SpilledWindow, WindowId, WindowSpiller, partition_id, window_path,
 };
@@ -32,12 +33,19 @@ struct Stats {
     unplaced_primary: u64,
     mapped_reads: u64,
     mapped_bases: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placed: Option<ReadStats>,
 }
 
 impl Stats {
     fn observe(&mut self, record: &RecordBuf) {
         let placed = record.reference_sequence_id().is_some() && record.alignment_start().is_some();
         let flags = record.flags();
+        if placed {
+            self.placed
+                .get_or_insert_with(ReadStats::default)
+                .observe(record);
+        }
         self.records += 1;
         self.unplaced += u64::from(!placed);
         if !flags.is_secondary() && !flags.is_supplementary() {
@@ -249,7 +257,14 @@ fn open_archive(
             && stats.unplaced_primary <= stats.unplaced
             && stats.unplaced_primary <= stats.primary
             && stats.primary <= stats.records
-            && stats.mapped_reads <= stats.primary - stats.unplaced_primary,
+            && stats.mapped_reads <= stats.primary - stats.unplaced_primary
+            && stats.placed.as_ref().is_none_or(|details| {
+                details.valid()
+                    && stats.records.checked_sub(stats.unplaced) == Some(details.records)
+                    && stats.primary - stats.unplaced_primary == details.primary
+                    && stats.mapped_reads == details.mapped_reads
+                    && stats.mapped_bases == details.mapped_bases
+            }),
         "archive primary count differs from FASTQ shard"
     );
     let mut offset = start.compressed();
@@ -297,6 +312,18 @@ pub(super) fn validate(
     markdup: bool,
 ) -> Result<()> {
     let index = open_archive(file, header, pairs, shard, window_len, markdup)?;
+    archive_stats(file, header, &index, shard, window_len, markdup)?;
+    Ok(())
+}
+
+fn archive_stats(
+    file: &mut File,
+    header: &sam::Header,
+    index: &Directory,
+    shard: usize,
+    window_len: u32,
+    markdup: bool,
+) -> Result<ReadStats> {
     let stats = &index.stats;
     let mut found = Stats {
         records: stats.unplaced,
@@ -307,7 +334,7 @@ pub(super) fn validate(
     };
     let mut record = RecordBuf::default();
     let mut decoder = bam::io::Reader::from(io::Cursor::new(Vec::new()));
-    for fragment in index.fragments {
+    for fragment in &index.fragments {
         let mut data = bgzf::io::Reader::new((&mut *file).take(fragment.bytes));
         let mut previous_order = None;
         for _ in 0..fragment.records {
@@ -366,8 +393,10 @@ pub(super) fn validate(
             "window fragment length differs from record data"
         );
     }
+    let observed = found.placed.take().unwrap_or_default();
+    found.placed = stats.placed.as_ref().map(|_| observed.clone());
     ensure!(found == *stats, "archive statistics disagree with records");
-    Ok(())
+    Ok(observed)
 }
 
 pub(super) fn merge(
@@ -378,7 +407,7 @@ pub(super) fn merge(
     header: &sam::Header,
     window_len: u32,
     markdup: bool,
-) -> Result<(Vec<SpilledWindow>, Option<usize>)> {
+) -> Result<(Vec<SpilledWindow>, Option<usize>, ReadStats)> {
     ensure!(window_len > 0, "window size is zero");
     let mut prefix = File::open(root.join("calibration.bam"))?;
     check_eof(&mut prefix)?;
@@ -390,7 +419,9 @@ pub(super) fn merge(
     let mut calibration_stats = Stats::default();
     let mut spiller = WindowSpiller::partitioned(staging.into(), window_len, markdup, true);
     let mut record = RecordBuf::default();
+    let mut stats = ReadStats::default();
     while calibration.read_record_buf(header, &mut record)? != 0 {
+        stats.observe(&record);
         spill(
             &mut spiller,
             header,
@@ -425,6 +456,20 @@ pub(super) fn merge(
         reads = reads
             .checked_add(index.stats.mapped_reads)
             .context("mapped read count overflow")?;
+        stats
+            .records
+            .checked_add(index.stats.records)
+            .context("alignment record count overflow")?;
+        if let Some(placed) = &index.stats.placed {
+            stats.merge(placed);
+        } else if index.stats.records != index.stats.unplaced {
+            let start = input.stream_position()?;
+            let placed = archive_stats(&mut input, header, &index, id, window_len, markdup)?;
+            stats.merge(&placed);
+            input.seek(SeekFrom::Start(start))?;
+        }
+        stats.records += index.stats.unplaced;
+        stats.primary += index.stats.unplaced_primary;
         for fragment in index.fragments {
             let count = counts.entry(fragment.id).or_insert(0);
             let mut output = OpenOptions::new()
@@ -452,11 +497,13 @@ pub(super) fn merge(
     if markdup {
         let target = staging.join("coordinate");
         fs::create_dir(&target)?;
-        windows = mark_duplicates_and_rebucket(header, &windows, target, window_len)?;
+        windows =
+            mark_duplicates_and_rebucket(header, &windows, target, window_len, Some(&mut stats))?;
     }
     Ok((
         windows,
         bases.checked_div(reads).map(usize::try_from).transpose()?,
+        stats,
     ))
 }
 
@@ -518,9 +565,31 @@ mod tests {
             assert!(validate(&mut File::open(&path)?, &header, 1, id, 100, false).is_err());
             assert!(validate(&mut File::open(&path)?, &header, 2, id, 100, true).is_err());
         }
+        let path = root.join("aligned/00000000.bam");
+        let mut input = File::open(&path)?;
+        let mut index = open_archive(&mut input, &header, 2, 0, 100, false)?;
+        assert!(index.stats.placed.take().is_some());
+        let mut payload = Vec::new();
+        input.read_to_end(&mut payload)?;
+        let mut legacy = header.clone();
+        legacy
+            .comments_mut()
+            .push(format!("{INDEX_PREFIX}{}", serde_json::to_string(&index)?).into());
+        let mut file = File::create(&path)?;
+        file.write_all(&compressed_header(&legacy)?)?;
+        file.write_all(&payload)?;
+        drop(file);
+        validate(&mut File::open(&path)?, &header, 2, 0, 100, false)?;
         let staging = tempfile::tempdir_in(root)?;
-        let (windows, mean) = merge(root, &[2, 2], 1, staging.path(), &header, 100, false)?;
+        let (windows, mean, stats) = merge(root, &[2, 2], 1, staging.path(), &header, 100, false)?;
         assert_eq!(mean, Some(7));
+        assert_eq!(stats.records, 10);
+        assert_eq!(stats.primary, 10);
+        assert_eq!(stats.mapped_reads, 8);
+        let summary = stats.summary(21);
+        assert_eq!(summary["filtering"]["unmapped"], 2);
+        assert_eq!(summary["filtering"]["below_min_mq"], 8);
+        assert_eq!(summary["alignment"]["mapq_histogram"]["20"], 8);
         assert_eq!(windows.len(), 2);
         let (merged_header, reads) = windows[0].load()?;
         assert_eq!(merged_header, header);

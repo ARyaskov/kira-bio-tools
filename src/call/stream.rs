@@ -426,27 +426,30 @@ impl CallStream<Vec<u8>> {
 
     pub(crate) fn call_evidence(
         &self,
-        rec: &VcfRecord,
-        evidence: super::mcall::CallSite,
-    ) -> Result<Option<String>> {
-        if self.cfg.mode == CallMode::Consensus {
-            return super::consensus::call_record(rec, &self.selected, &self.cfg, &self.hdr);
-        }
-        let site = SiteCtx {
-            families: &self.families,
-            groups: self.groups.as_deref(),
-            uniform_caller: self.uniform_caller.as_ref(),
-            hdr: &self.hdr,
+        chrom: &str,
+        pos: u32,
+        mut evidence: super::mcall::CallSite,
+    ) -> (super::mcall::CallResult, u8) {
+        let ploidies = self.ploidies_at(chrom, pos);
+        let ploidy = sample_ploidy(&self.cfg, ploidies.as_deref(), 0);
+        let caller;
+        let active = if let Some(uniform) = self.uniform_caller.as_ref() {
+            uniform
+        } else {
+            caller = make_caller(
+                &self.cfg,
+                self.selected.len(),
+                ploidies.as_deref(),
+                self.groups.as_deref(),
+                &self.families,
+            );
+            &caller
         };
-        Ok(call_record_mcall(
-            rec,
-            &self.selected,
-            &self.cfg,
-            self.ploidies_at(&rec.chrom, rec.pos).as_deref(),
-            &site,
-            Some(evidence),
-        )?
-        .map(|(line, _)| line))
+        (active.call_site(&mut evidence), ploidy)
+    }
+
+    pub(crate) fn call_consensus_evidence(&self, rec: &VcfRecord) -> Result<Option<String>> {
+        super::consensus::call_record(rec, &self.selected, &self.cfg, &self.hdr)
     }
 }
 
@@ -849,7 +852,7 @@ fn call_record(
     site: &SiteCtx<'_>,
 ) -> Result<Option<(String, bool)>> {
     if cfg.mode == CallMode::Multiallelic {
-        return call_record_mcall(rec, selected, cfg, ploidies, site, None);
+        return call_record_mcall(rec, selected, cfg, ploidies, site);
     }
     legacy_out(super::consensus::call_record(rec, selected, cfg, site.hdr))
 }
@@ -893,7 +896,6 @@ fn call_record_mcall(
     cfg: &CallConfig,
     ploidies: Option<&[u8]>,
     site_ctx: &SiteCtx<'_>,
-    prepared: Option<super::mcall::CallSite>,
 ) -> Result<Option<(String, bool)>> {
     use crate::call::mcall::{CallResult, CallSite, PL_MISSING, PL_VECTOR_END};
     use crate::vcf::alleles::{AlleleMap, split_info};
@@ -917,13 +919,7 @@ fn call_record_mcall(
         rec.chrom,
         rec.pos
     );
-    let mut site = if let Some(site) = prepared {
-        anyhow::ensure!(
-            site.n_samples == n_smpl && site.n_alleles == n_als,
-            "inconsistent pileup likelihoods"
-        );
-        site
-    } else {
+    let mut site = {
         let n_gt = n_als * (n_als + 1) / 2;
         let unseen = raw_alts
             .iter()

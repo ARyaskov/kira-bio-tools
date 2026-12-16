@@ -37,8 +37,58 @@ pub(crate) enum PileupOutput {
 
 #[derive(Debug, Default)]
 pub(crate) struct ObservationCounts {
-    pub raw: std::sync::atomic::AtomicU64,
-    pub usable: std::sync::atomic::AtomicU64,
+    pub sites: std::sync::Mutex<SiteCounts>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SiteCounts {
+    pub raw: u64,
+    pub usable: u64,
+    pub candidates: u64,
+    pub depths: std::collections::BTreeMap<u32, u64>,
+}
+
+impl ObservationCounts {
+    pub fn candidate(&self) {
+        self.sites.lock().unwrap().candidates += 1;
+    }
+
+    pub fn observe(&self, raw: u32, depth: u32) {
+        let mut sites = self.sites.lock().unwrap();
+        sites.raw += u64::from(raw);
+        sites.usable += u64::from(depth);
+        *sites.depths.entry(depth).or_default() += 1;
+    }
+}
+
+impl SiteCounts {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let total = self.depths.iter().try_fold(0u64, |acc, (&depth, &count)| {
+            acc.checked_add(u64::from(depth).checked_mul(count)?)
+        });
+        anyhow::ensure!(
+            self.raw >= self.usable && total == Some(self.usable),
+            "invalid observed depth histogram"
+        );
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: Self) -> anyhow::Result<()> {
+        other.validate()?;
+        let add = |v: &mut u64, n| -> anyhow::Result<()> {
+            *v = v
+                .checked_add(n)
+                .ok_or_else(|| anyhow::anyhow!("observation count overflow"))?;
+            Ok(())
+        };
+        add(&mut self.raw, other.raw)?;
+        add(&mut self.usable, other.usable)?;
+        add(&mut self.candidates, other.candidates)?;
+        for (depth, n) in other.depths {
+            add(self.depths.entry(depth).or_default(), n)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Parser, Debug)]
