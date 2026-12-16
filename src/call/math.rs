@@ -3,11 +3,7 @@ pub const LN10_OVER_10: f64 = 0.23025850929940458;
 pub const M10_OVER_LN10: f64 = -4.342944819032518;
 
 pub fn init_pl2p() -> [f64; PL2P_SIZE] {
-    let mut t = [0.0f64; PL2P_SIZE];
-    for i in 0..PL2P_SIZE {
-        t[i] = 10f64.powf(-(i as f64) / 10.0);
-    }
-    t
+    std::array::from_fn(|i| 10f64.powf(-(i as f64) / 10.0))
 }
 
 #[inline]

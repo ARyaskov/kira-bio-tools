@@ -13,8 +13,8 @@ fn allele_count_posterior_matches_exhaustive_genotypes() {
     }
     let binomial = [1.0, 4.0, 6.0, 4.0, 1.0];
     let mut prior = [0.0; 5];
-    for k in 0..4 {
-        prior[k] = 1e-3 / (4 - k) as f64;
+    for (k, value) in prior[..4].iter_mut().enumerate() {
+        *value = 1e-3 / (4 - k) as f64;
     }
     prior[4] = 1.0 - prior[..4].iter().sum::<f64>();
     let posterior: Vec<_> = (0..5).map(|k| counts[k] / binomial[k] * prior[k]).collect();
