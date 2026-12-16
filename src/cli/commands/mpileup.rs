@@ -1338,6 +1338,7 @@ fn run_prepared<W: Write>(
     // does not depend on the thread count.
     let pos_filter = if read_source.is_none()
         && args.variants_only
+        && !args.emit_reference
         && args.observations.is_none()
         && gvcf_blocker.is_none()
         && engine.max_depth.is_none()
@@ -1804,7 +1805,7 @@ fn run_parallel<W: Write>(
     // The skip-list normally comes from the pre-scan; build it here only when
     // BAQ was off and reference-only sites are dropped anyway.
     let pos_filter = pos_filter.or_else(|| {
-        if !ctx.args.variants_only || ctx.args.observations.is_some() {
+        if !ctx.args.variants_only || ctx.args.emit_reference || ctx.args.observations.is_some() {
             return None;
         }
         ctx.fasta.map(|fa| {
@@ -2414,7 +2415,7 @@ fn emit_site(
         .collect();
     let direct = !matches!(args.stage, PileupOutput::Standard);
     let mean_mq = (agg.mq_sum as f64) / (total as f64);
-    if direct && args.variants_only && cand.len() == 1 {
+    if direct && args.variants_only && !args.emit_reference && cand.len() == 1 {
         if !ctx.skip_indels {
             emit_indels(site, &agg, chr, pos1, mean_mq, ctx, out, overlapping_reads)?;
         }
@@ -2536,7 +2537,12 @@ fn emit_site(
         agg.ins_alleles.iter().any(|(_, c, _)| *c >= m)
             || agg.del_alleles.iter().any(|(_, c, _)| *c >= m)
     };
-    if args.variants_only && (!any_variant || site_qual < args.min_qual as f64) && !have_indel {
+    let snv_emit = if any_variant {
+        !args.variants_only || site_qual >= args.min_qual as f64
+    } else {
+        !args.variants_only || args.emit_reference
+    };
+    if !snv_emit && !have_indel {
         return Ok(());
     }
 
@@ -2561,8 +2567,7 @@ fn emit_site(
     let mut info = site_info(total, mean_mq, &ad, &adf, agg.n_softclip, annotate, false);
     append_quality_sums(&mut info, annotate, &call_site, &alleles_kept);
 
-    let snv_emit = any_variant || !args.variants_only;
-    if snv_emit && !(args.variants_only && site_qual < args.min_qual as f64) {
+    if snv_emit {
         let qual_str = fmt_qual(site_qual);
         let _ = write!(
             out,

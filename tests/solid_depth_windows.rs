@@ -581,7 +581,8 @@ fn report_identifies_reference_and_captured_settings() {
     let report = f.directory.path().join("settings.json");
     let output = f.directory.path().join("out.vcf");
     let mut cmd = f.command("1", "0");
-    cmd.arg("--aligner-report")
+    cmd.args(["-g", "1"])
+        .arg("--aligner-report")
         .arg(&report)
         .arg("-o")
         .arg(output)
@@ -591,6 +592,9 @@ fn report_identifies_reference_and_captured_settings() {
     assert_eq!(data["settings"]["algorithm"], kira_ls_aligner::VERSION);
     assert_eq!(data["settings"]["kira_bt"], env!("CARGO_PKG_VERSION"));
     assert_eq!(data["settings"]["knobs"]["KIRA_K_HITS"], "7");
+    assert_eq!(data["settings"]["pileup"]["variants_only"], true);
+    assert_eq!(data["settings"]["pileup"]["emit_reference"], true);
+    assert_eq!(data["settings"]["pileup"]["min_alt_reads"], 2);
     assert_eq!(data["settings"]["long"], serde_json::Value::Null);
     assert_eq!(
         data["settings"]["contigs"][0]["sha256"]
@@ -647,4 +651,56 @@ fn solid_gvcf_excludes_the_entire_deletion_and_preserves_shallow_sites() {
         }
     }
     assert!(deletion && shallow && blocks > 0, "{vcf}");
+}
+
+#[test]
+fn solid_gvcf_preserves_variant_filters_and_sample_fields() {
+    let fixture = Fixture::with_reads(|fastq, sequence| {
+        for (start, n, alt) in [
+            (BOUNDARY - 365, 1, 1),
+            (BOUNDARY - 185, 20, 3),
+            (BOUNDARY + 40, 12, 10),
+        ] {
+            for i in 0..n {
+                let mut read = sequence[start + i..start + i + 150].to_vec();
+                if i < alt {
+                    let base = &mut read[80 - i];
+                    *base = if *base == b'A' { b'C' } else { b'A' };
+                }
+                write_read(fastq, &format!("r{start}_{i}"), &read);
+            }
+        }
+    });
+    for mode in [&[][..], &["--call"], &["--call", "--legacy-call"]] {
+        let run = |extra: &[&str]| {
+            let output = require_success(
+                fixture
+                    .command("0", "0")
+                    .args(mode)
+                    .args(extra)
+                    .output()
+                    .unwrap(),
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            if !extra.is_empty() {
+                assert!(text.contains("\t<NON_REF>\t"), "{text}");
+            }
+            text.lines()
+                .filter(|line| {
+                    !line.starts_with('#')
+                        && !matches!(line.split('\t').nth(4), Some("." | "<NON_REF>" | "<*>"))
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let plain = run(&[]);
+        assert!(
+            plain.iter().any(|line| line.contains("\t1000121\t")),
+            "{plain:?}"
+        );
+        if mode != ["--call"] {
+            assert_eq!(plain.len(), 1, "{mode:?}: {plain:?}");
+        }
+        assert_eq!(plain, run(&["-g", "1"]), "{mode:?}");
+    }
 }

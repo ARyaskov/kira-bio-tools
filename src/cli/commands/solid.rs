@@ -259,8 +259,7 @@ fn alignment_report(
         "mark_duplicates":args.bam_markdup, "sample":sample_name(args), "read_group":read_group(args),
         "pileup":{"min_mq":args.mpileup_min_mq, "min_bq":args.mpileup_min_bq,
             "max_depth":args.mpileup_max_depth,"nm_weight":args.mpileup_nm_weight,
-            "indel_realign":args.mpileup_indel_realign,"annotate":args.mpileup_annotate,
-            "variants_only":args.mpileup_variants_only && args.gvcf.is_none()},
+            "indel_realign":args.mpileup_indel_realign,"annotate":args.mpileup_annotate},
         "caller":{"enabled":args.call,"legacy":args.legacy_call,"consensus":args.call_consensus,
             "prior":args.call_prior,"ploidy":args.call_ploidy,"annotate":args.call_annotate},
         "output":{"format":args.output_type.as_deref().unwrap_or("v"),"index":args.write_index,"gvcf":args.gvcf},
@@ -290,6 +289,13 @@ fn finish_report(
 ) -> Result<()> {
     if let Some((path, mut data)) = report {
         data["alignment_records"] = alignments.into();
+        let pileup = &mut data["settings"]["pileup"];
+        pileup["variants_only"] = mp.variants_only.into();
+        pileup["emit_reference"] = mp.emit_reference.into();
+        pileup["min_alt_reads"] = mp.min_alt_reads.into();
+        pileup["min_af"] = mp.min_af.into();
+        pileup["min_qual"] = mp.min_qual.into();
+        pileup["annotate"] = mp.annotate.join(",").into();
         if let Some(counts) = &mp.observations {
             use std::sync::atomic::Ordering::Relaxed;
             let raw = counts.raw.load(Relaxed);
@@ -524,7 +530,7 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
         "--max-depth".to_string(),
         args.mpileup_max_depth.to_string(),
     ];
-    if args.mpileup_variants_only && args.gvcf.is_none() {
+    if args.mpileup_variants_only {
         argv.push("--variants-only".to_string());
     }
     if args.mpileup_min_mq > 0 {
@@ -545,6 +551,7 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
 fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<MpileupArgs> {
     let mut mp = build_mpileup_args(args)?;
     if args.gvcf.is_some() {
+        mp.emit_reference = true;
         mp.annotate.push("DP".to_owned());
     }
     if args.aligner_report.is_some() && args.export_jobs.is_none() {

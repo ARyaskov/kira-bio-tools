@@ -48,6 +48,9 @@ pub struct MpileupArgs {
     pub(crate) stage: PileupOutput,
 
     #[arg(skip)]
+    pub(crate) emit_reference: bool,
+
+    #[arg(skip)]
     pub(crate) observations: Option<ObservationCounts>,
 
     #[arg(long = "help", action = clap::ArgAction::Help, help = "Print help")]
