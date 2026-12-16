@@ -6,7 +6,7 @@ use crate::util::{erfc, fmt_g};
 use crate::vcf::VcfRecord;
 use crate::vcf::header::{FieldNumber, HeaderInfo};
 
-use super::stream::{CallConfig, trim_call_info, trim_call_sample};
+use super::stream::{CallConfig, ConsensusCall, trim_call_info, trim_call_sample};
 
 struct Spectrum {
     reference: f64,
@@ -427,6 +427,175 @@ fn float(value: f64) -> String {
     fmt_g(value as f32 as f64)
 }
 
+struct Estimate {
+    likelihoods: Vec<[f64; 3]>,
+    weights: [f64; 3],
+    is_variant: bool,
+    quality: f64,
+    kept: usize,
+    count: usize,
+    af1: Option<f64>,
+    hwe: Option<([f64; 3], f64)>,
+    fq: f64,
+}
+
+impl Estimate {
+    fn genotype(&self, sample: usize) -> (usize, i32) {
+        let row = self.likelihoods[sample];
+        let weights = self.weights;
+        let mut probabilities = [
+            row[0] * weights[0],
+            row[1] * weights[1],
+            row[2] * weights[2],
+        ];
+        let normalization = probabilities.iter().sum::<f64>();
+        for value in &mut probabilities {
+            *value /= normalization;
+        }
+        let mut best = 0;
+        for genotype in 1..3 {
+            if probabilities[genotype] > probabilities[best] {
+                best = genotype;
+            }
+        }
+        if !self.is_variant {
+            best = 2;
+        }
+        let gq = ((-4.343 * (1.0 - probabilities[best]).max(1e-308).ln() + 0.499) as i32).min(99);
+        (best, gq)
+    }
+}
+
+fn estimate(
+    alleles: &[&str],
+    samples: usize,
+    pl: impl Fn(usize, usize) -> u32,
+    cfg: &CallConfig,
+) -> Option<Estimate> {
+    let likelihoods: Vec<_> = (0..samples)
+        .map(|sample| {
+            let row = [pl(sample, 0), pl(sample, 1), pl(sample, 2)];
+            let minimum = row[0].min(row[1]).min(row[2]);
+            let minimum = if minimum > 3000 { minimum } else { 0 };
+            [
+                10f64.powf(-((row[2] - minimum) as f64) / 10.0),
+                10f64.powf(-((row[1] - minimum) as f64) / 10.0),
+                10f64.powf(-((row[0] - minimum) as f64) / 10.0),
+            ]
+        })
+        .collect();
+    let indel = alleles[0].len() != 1
+        || alleles
+            .iter()
+            .skip(1)
+            .any(|allele| !matches!(*allele, "<*>" | "<X>" | "<NON_REF>") && allele.len() != 1);
+    let prediction = spectrum(&likelihoods, indel);
+    let is_variant = prediction.reference < cfg.consensus_threshold;
+    if !is_variant && cfg.variants_only {
+        return None;
+    }
+    let frequency = estimate_frequency(&likelihoods);
+    let af1 = frequency.map(|f| 1.0 - f);
+    let hwe = frequency.and_then(|f| {
+        let (genotypes, pvalue) = genotype_frequencies(&likelihoods, f);
+        (0.0..=0.05)
+            .contains(&pvalue)
+            .then_some(([genotypes[2], genotypes[1], genotypes[0]], pvalue))
+    });
+    let fq = if prediction.folded_reference < 0.5 {
+        -4.343 * prediction.folded_reference.ln()
+    } else {
+        4.343 * prediction.folded_variant.ln()
+    };
+    let error = if is_variant {
+        prediction.reference
+    } else {
+        prediction.variant
+    } as f32 as f64;
+    let quality = if error < 1e-100 {
+        999.0
+    } else {
+        (-4.343 * error.ln()).min(999.0)
+    };
+    let homozygous_total = |allele: usize| {
+        let index = (allele + 1) * (allele + 2) / 2 - 1;
+        (0..samples)
+            .map(|sample| u64::from(pl(sample, index)))
+            .sum::<u64>()
+    };
+    let reference = homozygous_total(0);
+    let reference_rank = (1..alleles.len())
+        .filter(|&a| homozygous_total(a) < reference)
+        .count();
+    let mut kept = if !is_variant && !cfg.keep_alts {
+        1
+    } else {
+        reference_rank.max(1) + 1
+    };
+    if cfg.keep_alts
+        && alleles
+            .get(kept - 1)
+            .is_some_and(|allele| matches!(*allele, "<*>" | "<X>" | "<NON_REF>"))
+    {
+        kept -= 1;
+    }
+    kept = kept.min(alleles.len());
+    let frequency = prediction.frequency;
+    let weights = [
+        (1.0 - frequency) * (1.0 - frequency),
+        2.0 * frequency * (1.0 - frequency),
+        frequency * frequency,
+    ];
+    Some(Estimate {
+        likelihoods,
+        weights,
+        is_variant,
+        quality,
+        kept,
+        count: prediction.count,
+        af1,
+        hwe,
+        fq: fq.clamp(-999.0, 999.0),
+    })
+}
+
+pub(super) fn call_evidence(
+    alleles: &[&str],
+    pls: &[i32],
+    cfg: &CallConfig,
+) -> Result<Option<ConsensusCall>> {
+    ensure!(alleles.len() >= 2, "call -c requires at least two alleles");
+    let missing = pls == [super::mcall::PL_MISSING];
+    ensure!(
+        missing || pls.len() == alleles.len() * (alleles.len() + 1) / 2,
+        "call -c requires complete diploid PL vectors"
+    );
+    ensure!(
+        missing || pls.iter().all(|&p| p >= 0),
+        "call -c: invalid PL value"
+    );
+    let Some(site) = estimate(
+        alleles,
+        1,
+        |_, idx| if missing { 0 } else { pls[idx] as u32 },
+        cfg,
+    ) else {
+        return Ok(None);
+    };
+    let (best, gq) = site.genotype(0);
+    Ok(Some(ConsensusCall {
+        kept: site.kept,
+        qual: site.quality as f32,
+        gt: (!missing).then_some([(1, 1), (0, 1), (0, 0)][best]),
+        gq,
+        af1: site.af1.map(|x| x as f32),
+        g3: site.hwe.map(|(g, _)| g.map(|x| x as f32)),
+        hwe: site.hwe.map(|(_, p)| p as f32),
+        ac1: site.count as i32,
+        fq: site.fq as f32,
+    }))
+}
+
 pub(super) fn call_record(
     rec: &VcfRecord,
     selected: &[usize],
@@ -477,28 +646,10 @@ pub(super) fn call_record(
             Ok(values)
         })
         .collect::<Result<_>>()?;
-    let likelihoods: Vec<_> = pls
-        .iter()
-        .map(|row| {
-            let minimum = *row[..3].iter().min().unwrap();
-            let minimum = if minimum > 3000 { minimum } else { 0 };
-            [
-                10f64.powf(-((row[2] - minimum) as f64) / 10.0),
-                10f64.powf(-((row[1] - minimum) as f64) / 10.0),
-                10f64.powf(-((row[0] - minimum) as f64) / 10.0),
-            ]
-        })
-        .collect();
-    let indel = rec.ref_allele.len() != 1
-        || alleles
-            .iter()
-            .skip(1)
-            .any(|allele| !matches!(*allele, "<*>" | "<X>" | "<NON_REF>") && allele.len() != 1);
-    let prediction = spectrum(&likelihoods, indel);
-    let is_variant = prediction.reference < cfg.consensus_threshold;
-    if !is_variant && cfg.variants_only {
+    let Some(site) = estimate(&alleles, pls.len(), |sample, index| pls[sample][index], cfg) else {
         return Ok(None);
-    }
+    };
+    let kept = site.kept;
     let mut info: IndexMap<String, String> = rec
         .info
         .split(';')
@@ -519,20 +670,14 @@ pub(super) fn call_record(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if let Some(frequency) = estimate_frequency(&likelihoods) {
-        info.insert("AF1".into(), float(1.0 - frequency));
-        let (genotypes, pvalue) = genotype_frequencies(&likelihoods, frequency);
-        if (0.0..=0.05).contains(&pvalue) {
-            info.insert(
-                "G3".into(),
-                [genotypes[2], genotypes[1], genotypes[0]]
-                    .map(float)
-                    .join(","),
-            );
-            info.insert("HWE".into(), float(pvalue));
-        }
+    if let Some(af1) = site.af1 {
+        info.insert("AF1".into(), float(af1));
     }
-    info.insert("AC1".into(), prediction.count.to_string());
+    if let Some((g3, hwe)) = site.hwe {
+        info.insert("G3".into(), g3.map(float).join(","));
+        info.insert("HWE".into(), float(hwe));
+    }
+    info.insert("AC1".into(), site.count.to_string());
     if annotation.len() == 16 {
         let depth = annotation[..4].iter().sum::<f64>();
         info.insert(
@@ -550,12 +695,7 @@ pub(super) fn call_record(
         };
         info.insert("MQ".into(), mq.to_string());
     }
-    let fq = if prediction.folded_reference < 0.5 {
-        -4.343 * prediction.folded_reference.ln()
-    } else {
-        4.343 * prediction.folded_variant.ln()
-    };
-    info.insert("FQ".into(), float(fq.clamp(-999.0, 999.0)));
+    info.insert("FQ".into(), float(site.fq));
     if annotation.len() == 16 {
         let (n1, n2) = (annotation[0] + annotation[1], annotation[2] + annotation[3]);
         if n1 > 0.0 && n2 > 0.0 {
@@ -575,45 +715,6 @@ pub(super) fn call_record(
     }
     info.shift_remove("I16");
     info.shift_remove("QS");
-    let error = if is_variant {
-        prediction.reference
-    } else {
-        prediction.variant
-    } as f32 as f64;
-    let quality = if error < 1e-100 {
-        999.0
-    } else {
-        (-4.343 * error.ln()).min(999.0)
-    };
-    let mut ranks: Vec<_> = (0..alleles.len())
-        .map(|allele| {
-            (
-                pls.iter()
-                    .map(|row| {
-                        row.get((allele + 1) * (allele + 2) / 2 - 1)
-                            .copied()
-                            .unwrap_or(255) as u64
-                    })
-                    .sum::<u64>(),
-                allele,
-            )
-        })
-        .collect();
-    ranks.sort_unstable();
-    let reference_rank = ranks.iter().position(|(_, allele)| *allele == 0).unwrap();
-    let mut kept = if !is_variant && !cfg.keep_alts {
-        1
-    } else {
-        reference_rank.max(1) + 1
-    };
-    if cfg.keep_alts
-        && alleles
-            .get(kept - 1)
-            .is_some_and(|allele| matches!(*allele, "<*>" | "<X>" | "<NON_REF>"))
-    {
-        kept -= 1;
-    }
-    kept = kept.min(alleles.len());
     let mut output_keys = vec!["GT"];
     output_keys.extend(keys.iter().copied().filter(|key| match *key {
         "GT" | "GQ" | "GP" => false,
@@ -627,38 +728,14 @@ pub(super) fn call_record(
         .map(|i| (i < kept).then_some(i))
         .collect();
     let mut output_samples = Vec::new();
-    let frequency = prediction.frequency;
-    let weights = [
-        (1.0 - frequency) * (1.0 - frequency),
-        2.0 * frequency * (1.0 - frequency),
-        frequency * frequency,
-    ];
-    for (i, row) in likelihoods.iter().enumerate() {
-        let mut probabilities = [
-            row[0] * weights[0],
-            row[1] * weights[1],
-            row[2] * weights[2],
-        ];
-        let normalization = probabilities.iter().sum::<f64>();
-        for value in &mut probabilities {
-            *value /= normalization;
-        }
-        let mut best = 0;
-        for genotype in 1..3 {
-            if probabilities[genotype] > probabilities[best] {
-                best = genotype;
-            }
-        }
-        if !is_variant {
-            best = 2;
-        }
-        let missing = samples[i].get(pl_index).copied().unwrap_or(".") == ".";
+    for (i, sample) in samples.iter().enumerate() {
+        let (best, gq) = site.genotype(i);
+        let missing = sample.get(pl_index).copied().unwrap_or(".") == ".";
         let genotype = if missing {
             "./."
         } else {
             ["1/1", "0/1", "0/0"][best]
         };
-        let gq = ((-4.343 * (1.0 - probabilities[best]).max(1e-308).ln() + 0.499) as i32).min(99);
         let mut values = vec![genotype.to_string()];
         for key in output_keys.iter().skip(1) {
             if *key == "GQ" {
@@ -670,7 +747,7 @@ pub(super) fn call_record(
                 continue;
             }
             let index = keys.iter().position(|source| source == key).unwrap();
-            let value = samples[i].get(index).copied().unwrap_or(".");
+            let value = sample.get(index).copied().unwrap_or(".");
             let number = if *key == "PL" {
                 FieldNumber::G
             } else {
@@ -703,7 +780,7 @@ pub(super) fn call_record(
         } else {
             alleles[1..kept].join(",")
         },
-        float(quality),
+        float(site.quality),
         rec.filter,
         info,
         output_keys.join(":"),

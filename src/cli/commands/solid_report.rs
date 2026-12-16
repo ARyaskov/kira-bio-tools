@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::solid_jobs::{fingerprint_file, hex_digest};
 use super::solid_read_stats::ReadStats;
+use crate::bcf::{SiteRecord, SiteValue};
 use crate::cli::args::{SiteCounts, SolidArgs};
 use crate::vcf::sink::StreamingVcfSink;
 
@@ -23,8 +24,8 @@ pub(super) struct OutputStats {
     ploidy: BTreeMap<usize, u64>,
 }
 
-fn score(value: &str, bins: &mut BTreeMap<u32, u64>) {
-    if let Ok(q) = value.parse::<f64>()
+fn score(value: Option<f64>, bins: &mut BTreeMap<u32, u64>) {
+    if let Some(q) = value
         && q.is_finite()
         && q >= 0.0
     {
@@ -32,7 +33,39 @@ fn score(value: &str, bins: &mut BTreeMap<u32, u64>) {
     }
 }
 
+fn displayed_quality(value: f32) -> f64 {
+    let q = f64::from(value);
+    if !(0.1..1_000_000.).contains(&q) {
+        return q;
+    }
+    let scale = 10.0_f64.powi(5 - q.log10().floor() as i32);
+    (q * scale).round_ties_even() / scale
+}
+
 impl OutputStats {
+    fn observe_site(&mut self, site: &SiteRecord) {
+        self.records += 1;
+        if !site
+            .alleles
+            .iter()
+            .skip(1)
+            .any(|alt| !matches!(alt.as_str(), "." | "<*>" | "<NON_REF>"))
+        {
+            return;
+        }
+        self.variants += 1;
+        score(site.qual.map(displayed_quality), &mut self.qual);
+        for (key, value) in &site.format {
+            match (*key, value) {
+                ("GT", SiteValue::Genotype(gt)) if !gt.is_empty() && gt.as_slice() != [None] => {
+                    *self.ploidy.entry(gt.len()).or_default() += 1;
+                }
+                ("GQ", SiteValue::Int(q)) => score(Some(f64::from(*q)), &mut self.gq),
+                _ => {}
+            }
+        }
+    }
+
     fn observe(&mut self, bytes: &[u8]) -> io::Result<()> {
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             self.partial.extend_from_slice(part);
@@ -51,7 +84,7 @@ impl OutputStats {
                     .any(|a| !matches!(a, "." | "<*>" | "<NON_REF>"))
                 {
                     self.variants += 1;
-                    score(fields.next().unwrap_or("."), &mut self.qual);
+                    score(fields.next().and_then(|v| v.parse().ok()), &mut self.qual);
                     if let Some(keys) = fields.nth(2) {
                         for sample in fields {
                             for (key, value) in keys.split(':').zip(sample.split(':')) {
@@ -62,7 +95,7 @@ impl OutputStats {
                                             .entry(value.split(['|', '/']).count())
                                             .or_default() += 1
                                     }
-                                    "GQ" => score(value, &mut self.gq),
+                                    "GQ" => score(value.parse().ok(), &mut self.gq),
                                     _ => {}
                                 }
                             }
@@ -78,7 +111,46 @@ impl OutputStats {
 
 pub(super) struct FinalSink {
     pub writer: StreamingVcfSink,
+    pub buffer: Vec<u8>,
     pub stats: Option<OutputStats>,
+}
+
+impl FinalSink {
+    pub(super) fn write_reference_block(
+        &mut self,
+        chrom: &str,
+        start: u32,
+        end: u32,
+        base: u8,
+        gt: &str,
+        depth: u32,
+    ) -> Result<()> {
+        self.buffer.clear();
+        writeln!(
+            &mut self.buffer,
+            "{chrom}\t{start}\t.\t{}\t<NON_REF>\t.\t.\tEND={end};MIN_DP={depth}\tGT:DP\t{gt}:{depth}",
+            char::from(base)
+        )?;
+        self.writer.write_rendered_site(&self.buffer)?;
+        if let Some(stats) = &mut self.stats {
+            stats.records += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_site(&mut self, chrom: &str, site: &SiteRecord) -> Result<()> {
+        if self.writer.is_bcf() {
+            self.writer.write_site(chrom, site)?;
+        } else {
+            self.buffer.clear();
+            super::mpileup::write_vcf_site(&mut self.buffer, chrom, site)?;
+            self.writer.write_rendered_site(&self.buffer)?;
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.observe_site(site);
+        }
+        Ok(())
+    }
 }
 
 impl Write for FinalSink {
@@ -210,3 +282,7 @@ pub(super) fn snapshot(mp: &crate::cli::args::MpileupArgs) -> Option<SiteCounts>
         .as_ref()
         .map(|counts| std::mem::take(&mut *counts.sites.lock().unwrap()))
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/solid_report.rs"]
+mod tests;

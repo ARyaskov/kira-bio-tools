@@ -215,7 +215,7 @@ pub(super) fn emit_indels(
         && deletion > 0
         && next < reference.len()
         && site.per_sample.len() == 1
-        && !matches!(args.stage, PileupOutput::Standard)
+        && args.stage.direct()
         && args.nm_weight == crate::bam::baq::NmWeight::OFF
         && agg.del_alleles.len() == 1
         && agg.ins_alleles.is_empty()
@@ -274,7 +274,7 @@ pub(super) fn emit_indels(
         PileupOutput::Call(_) => ctx
             .fused
             .is_some_and(|caller| caller.first_ploidy_at(chr, pos1 as u32) == 1),
-        PileupOutput::Standard => false,
+        PileupOutput::Standard | PileupOutput::Solid | PileupOutput::Legacy(_) => false,
     };
     let mut likelihoods = vec![0.; ng];
     let kept = ctx.kept_samples(site.per_sample.len());
@@ -383,7 +383,7 @@ pub(super) fn emit_indels(
     if let Some(observations) = &args.observations {
         observations.candidate();
     }
-    if !matches!(args.stage, PileupOutput::Standard) {
+    if args.stage.direct() {
         return emit_candidate(
             ctx,
             buf,
@@ -398,7 +398,6 @@ pub(super) fn emit_indels(
             &all.qs,
         );
     }
-    let out = &mut buf.bytes;
     let CallResult::Called {
         mut alleles_kept,
         qual,
@@ -417,6 +416,44 @@ pub(super) fn emit_indels(
     if alleles_kept.len() == 1 {
         alleles_kept = (0..n as u32).collect();
     }
+    if args.stage.preselected() {
+        let alleles = std::iter::once(ref_str)
+            .chain(
+                alleles_kept
+                    .iter()
+                    .skip(1)
+                    .map(|&i| alts[i as usize - 1].as_str()),
+            )
+            .collect::<Vec<_>>();
+        let selected = all.subset(&alleles_kept);
+        let pl = if pls[0].is_empty() {
+            &call_site.pls[..ng]
+        } else {
+            &pls[0]
+        };
+        return emit_preselected(
+            ctx,
+            buf,
+            site,
+            &alleles,
+            &call_site,
+            &alleles_kept,
+            qual,
+            gts[0],
+            gqs[0],
+            pl,
+            SiteEvidence {
+                site_depth: total,
+                depth: samples[0].ad.iter().sum(),
+                mean_mq,
+                counts: &selected.ad,
+                forward: &selected.adf,
+                quals: &selected.qs,
+                clips: agg.n_softclip,
+            },
+        );
+    }
+    let out = &mut buf.bytes;
     let alt = alleles_kept
         .iter()
         .skip(1)

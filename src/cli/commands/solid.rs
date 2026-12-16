@@ -11,10 +11,10 @@ use noodles_sam::{self as sam, alignment::RecordBuf};
 use crate::bam::BamReader;
 use crate::bam::pileup::{LiveRead, build_live_from_cram};
 use crate::call::pedigree::parse_ploidy_file;
-use crate::call::stream::{CallConfig, CallMode, CallSink};
+use crate::call::stream::{CallConfig, CallMode};
 use crate::cli::args::{MpileupArgs, PileupOutput, SolidArgs};
 use crate::cli::commands::mpileup::{
-    Fasta, PileupWriter, TextOutput, WindowOutput, load_fasta, run_mpileup_from_bams_with_writer,
+    PileupWriter, TextOutput, WindowOutput, load_fasta, run_mpileup_from_bams_with_writer,
 };
 use crate::regions::RegionSet;
 
@@ -58,16 +58,7 @@ pub fn cmd_solid(mut args: SolidArgs) -> Result<()> {
     let sample = sample_name(&args);
 
     if args.window_mb > 0 {
-        return run_windowed(
-            &args,
-            aligner,
-            index,
-            &reads,
-            &mp_args,
-            &sample,
-            call_cfg.as_ref(),
-            out,
-        );
+        return run_windowed(&args, aligner, index, &reads, &mp_args, &sample, out);
     }
 
     // ── 2. Align → records, batch by batch, no SAM text ─────────────────────
@@ -195,14 +186,15 @@ pub fn cmd_solid(mut args: SolidArgs) -> Result<()> {
 
     let t = std::time::Instant::now();
     let fasta = load_fasta(&args.aligner_ref)?;
-    run_pileup(
+    run_mpileup_from_bams_with_writer(
         vec![bam],
         &mp_args,
-        call_cfg.as_ref(),
-        &fasta,
+        Some(&fasta),
         lengths.mean(),
+        None,
         &mut out,
-    )?;
+    )
+    .context("mpileup")?;
     let stats = out.finish_local(&args)?;
     if let Some(mut r) = report {
         r.stage("pileup_and_call", t);
@@ -432,39 +424,6 @@ pub(super) fn prepare_batch(
 }
 
 /// Run the pileup, piping each site through the caller when one is configured.
-fn run_pileup<W: PileupWriter>(
-    bams: Vec<BamReader>,
-    mp_args: &MpileupArgs,
-    call_cfg: Option<&CallConfig>,
-    fasta: &Fasta,
-    mean_read_len: Option<usize>,
-    out: &mut W,
-) -> Result<()> {
-    let Some(cfg) = call_cfg.filter(|_| matches!(mp_args.stage, PileupOutput::Standard)) else {
-        return run_mpileup_from_bams_with_writer(
-            bams,
-            mp_args,
-            Some(fasta),
-            mean_read_len,
-            None,
-            out,
-        )
-        .context("mpileup");
-    };
-    let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
-    run_mpileup_from_bams_with_writer(
-        bams,
-        mp_args,
-        Some(fasta),
-        mean_read_len,
-        None,
-        &mut TextOutput(&mut sink),
-    )
-    .context("mpileup")?;
-    sink.finish().context("call stage")?;
-    Ok(())
-}
-
 pub(super) fn nm_weight_enabled(args: &SolidArgs) -> bool {
     args.mpileup_nm_weight != crate::bam::baq::NmWeight::OFF
 }
@@ -620,18 +579,20 @@ fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<Mp
     if args.aligner_report.is_some() || args.collect_metrics {
         mp.observations = Some(Default::default());
     }
-    if args.call && args.legacy_call {
+    let Some(cfg) = config else {
+        mp.stage = PileupOutput::Solid;
+        return Ok(mp);
+    };
+    if args.legacy_call {
         mp.annotate.push("PL".to_string());
-    }
-    if args.call && !args.legacy_call {
+        mp.stage = PileupOutput::Legacy(Box::new(cfg.clone()));
+    } else {
         mp.min_alt_reads = 1;
         mp.min_af = 0.0;
         mp.min_qual = 0;
         mp.min_ireads = 1;
         mp.gap_frac = 0.0;
-        mp.stage = PileupOutput::Call(Box::new(
-            config.context("missing SOLID caller settings")?.clone(),
-        ));
+        mp.stage = PileupOutput::Call(Box::new(cfg.clone()));
     }
     Ok(mp)
 }
@@ -643,7 +604,6 @@ fn run_windowed(
     reads: &[std::path::PathBuf],
     mp_args: &MpileupArgs,
     sample: &str,
-    call_cfg: Option<&CallConfig>,
     mut out: SolidOutput,
 ) -> Result<()> {
     use super::solid_windows::resolve_tmpdir;
@@ -782,9 +742,9 @@ fn run_windowed(
     }
 
     let t = std::time::Instant::now();
-    write_windowed_vcf(
+    run_windowed_pileup(
         args,
-        (mp_args, call_cfg),
+        mp_args,
         &header,
         sample,
         &windows,
@@ -817,7 +777,7 @@ pub(super) struct PileupRange {
     pub(super) starts: (u64, u64),
 }
 
-pub(super) fn run_exported_contig<W: Write>(
+pub(super) fn run_exported_contig<W: PileupWriter>(
     args: &SolidArgs,
     header: &sam::Header,
     sample: &str,
@@ -828,55 +788,17 @@ pub(super) fn run_exported_contig<W: Write>(
 ) -> Result<Option<crate::cli::args::SiteCounts>> {
     let call_cfg = build_call_config(args)?;
     let mp_args = configured_pileup(args, call_cfg.as_ref())?;
-    write_windowed_vcf(
+    run_windowed_pileup(
         args,
-        (&mp_args, call_cfg.as_ref()),
+        &mp_args,
         header,
         sample,
         windows,
         mean_read_len,
         range,
-        &mut TextOutput(out),
+        out,
     )?;
     Ok(snapshot(&mp_args))
-}
-
-fn write_windowed_vcf<W: PileupWriter>(
-    args: &SolidArgs,
-    (mp_args, call_cfg): (&MpileupArgs, Option<&CallConfig>),
-    header: &sam::Header,
-    sample: &str,
-    windows: &[SpilledWindow],
-    mean_read_len: Option<usize>,
-    range: Option<PileupRange>,
-    out: &mut W,
-) -> Result<()> {
-    if let Some(cfg) = call_cfg.filter(|_| args.legacy_call) {
-        let mut sink = CallSink::new(out, cfg.clone()).context("call stage")?;
-        run_windowed_pileup(
-            args,
-            mp_args,
-            header,
-            sample,
-            windows,
-            mean_read_len,
-            range,
-            &mut TextOutput(&mut sink),
-        )?;
-        sink.finish().context("call stage")?;
-    } else {
-        run_windowed_pileup(
-            args,
-            mp_args,
-            header,
-            sample,
-            windows,
-            mean_read_len,
-            range,
-            out,
-        )?;
-    }
-    Ok(())
 }
 
 pub(super) fn write_exported_pileup<W: Write>(
@@ -889,9 +811,10 @@ pub(super) fn write_exported_pileup<W: Write>(
     out: &mut W,
 ) -> Result<Option<crate::cli::args::SiteCounts>> {
     let mut mp_args = configured_pileup(args, Some(cfg))?;
-    if let PileupOutput::Call(cfg) = mp_args.stage {
-        mp_args.stage = PileupOutput::Evidence(cfg);
-    }
+    mp_args.stage = match mp_args.stage {
+        PileupOutput::Call(cfg) => PileupOutput::Evidence(cfg),
+        _ => PileupOutput::Standard,
+    };
     run_windowed_pileup(
         args,
         &mp_args,

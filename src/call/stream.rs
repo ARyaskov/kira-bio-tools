@@ -415,6 +415,18 @@ impl<W: Write> CallStream<W> {
     }
 }
 
+pub(crate) struct ConsensusCall {
+    pub(crate) kept: usize,
+    pub(crate) qual: f32,
+    pub(crate) gt: Option<(u32, u32)>,
+    pub(crate) gq: i32,
+    pub(crate) af1: Option<f32>,
+    pub(crate) g3: Option<[f32; 3]>,
+    pub(crate) hwe: Option<f32>,
+    pub(crate) ac1: i32,
+    pub(crate) fq: f32,
+}
+
 impl CallStream<Vec<u8>> {
     pub(crate) fn first_ploidy_at(&self, chrom: &str, pos: u32) -> u8 {
         sample_ploidy(&self.cfg, self.ploidies_at(chrom, pos).as_deref(), 0)
@@ -448,8 +460,16 @@ impl CallStream<Vec<u8>> {
         (active.call_site(&mut evidence), ploidy)
     }
 
-    pub(crate) fn call_consensus_evidence(&self, rec: &VcfRecord) -> Result<Option<String>> {
-        super::consensus::call_record(rec, &self.selected, &self.cfg, &self.hdr)
+    pub(crate) fn call_consensus_evidence(
+        &self,
+        alleles: &[&str],
+        pls: &[i32],
+    ) -> Result<Option<ConsensusCall>> {
+        ensure!(
+            self.selected.len() == 1,
+            "SOLID consensus requires one sample"
+        );
+        super::consensus::call_evidence(alleles, pls, &self.cfg)
     }
 }
 

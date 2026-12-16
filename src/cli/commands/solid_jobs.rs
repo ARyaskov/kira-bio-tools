@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use super::mpileup::TextOutput;
 use super::solid_report::{OutputStats, Report};
 use crate::cli::args::{SiteCounts, SolidArgs};
 use crate::threads;
@@ -19,6 +20,9 @@ use crate::threads;
 use super::solid::{PileupRange, build_call_config, run_exported_contig, write_exported_pileup};
 use super::solid_output::SolidOutput;
 use super::solid_windows::SpilledWindow;
+
+#[path = "solid_job_bcf.rs"]
+mod binary;
 
 #[path = "solid_alignment_jobs.rs"]
 mod alignment;
@@ -178,6 +182,8 @@ struct AlignmentWorkerArgs {
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    binary_results: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     kira_bt_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -472,7 +478,12 @@ fn window_path(root: &Path, marked: bool, ref_id: usize, index: u32) -> PathBuf 
 }
 
 fn result_path(root: &Path, task: usize) -> PathBuf {
-    root.join(RESULTS_NAME).join(format!("{task:08}.vcf"))
+    let bcf = root.join(RESULTS_NAME).join(format!("{task:08}.bcf"));
+    if bcf.is_file() {
+        bcf
+    } else {
+        bcf.with_extension("vcf")
+    }
 }
 
 pub(super) fn export_jobs(
@@ -536,6 +547,7 @@ pub(super) fn export_jobs(
         });
     }
     let mut manifest = Manifest {
+        binary_results: matches!(settings.output_type.as_deref(), Some("b" | "u")),
         version: FORMAT_VERSION,
         kira_bt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         parameters_sha256: None,
@@ -1026,7 +1038,28 @@ impl<'a> PileupWorker<'a> {
         args.output.clone_from(&path);
         let mut temp = NamedTempFile::new_in(root.join(RESULTS_NAME))
             .context("create temporary solid job result")?;
-        let counts = {
+        let range = job
+            .range
+            .zip(job.read_starts)
+            .map(|(emit, starts)| PileupRange { emit, starts });
+        let counts = if manifest.binary_results {
+            let mut writer = crate::vcf::sink::StreamingVcfSink::new(
+                Some(temp.path()),
+                crate::vcf::sink::OutputKind::Bcf(0),
+            );
+            let counts = run_exported_contig(
+                &args,
+                &self.header,
+                &manifest.sample,
+                &windows,
+                manifest.mean_read_len,
+                range,
+                &mut writer,
+            )
+            .with_context(|| format!("run binary solid job {task}"))?;
+            writer.finish()?;
+            counts
+        } else {
             let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
             let counts = run_exported_contig(
                 &args,
@@ -1034,10 +1067,8 @@ impl<'a> PileupWorker<'a> {
                 &manifest.sample,
                 &windows,
                 manifest.mean_read_len,
-                job.range
-                    .zip(job.read_starts)
-                    .map(|(emit, starts)| PileupRange { emit, starts }),
-                &mut writer,
+                range,
+                &mut TextOutput(&mut writer),
             )
             .with_context(|| format!("run solid job {task}"))?;
             writer.flush().context("flush solid job VCF")?;
@@ -1048,12 +1079,16 @@ impl<'a> PileupWorker<'a> {
             let mut annotated = NamedTempFile::new_in(root.join(RESULTS_NAME))?;
             {
                 let mut writer = BufWriter::new(&mut annotated);
+                let mut metadata = COUNTS_HEADER.to_vec();
+                serde_json::to_writer(&mut metadata, &counts)?;
+                metadata.push(b'\n');
+                if manifest.binary_results {
+                    binary::extend_header(&mut source, &mut writer, metadata.len())?;
+                }
                 let mut first = Vec::new();
                 source.read_until(b'\n', &mut first)?;
                 writer.write_all(&first)?;
-                writer.write_all(COUNTS_HEADER)?;
-                serde_json::to_writer(&mut writer, &counts)?;
-                writer.write_all(b"\n")?;
+                writer.write_all(&metadata)?;
                 io::copy(&mut source, &mut writer)?;
                 writer.flush()?;
             }
@@ -1279,7 +1314,15 @@ impl ResultBatch {
         writeln!(receipt, "{} {task} {sha256}", self.0)?;
         receipt.as_file().sync_all()?;
         result.as_file().sync_all()?;
-        result.persist(path)?;
+        let mut magic = [0; 5];
+        let mut source = result.reopen()?;
+        source.read_exact(&mut magic)?;
+        let binary = magic == crate::bcf::BCF_MAGIC;
+        let target = path.with_extension(if binary { "bcf" } else { "vcf" });
+        if target != path && path.try_exists()? {
+            bail!("conflicting SOLID job result formats");
+        }
+        result.persist(target)?;
         receipt.persist(path.with_extension("sha256"))?;
         Ok(())
     }
@@ -1380,7 +1423,7 @@ fn write_collected(root: &Path, output: &Path, destination: &Path) -> Result<Col
                 .as_ref()
         });
         let mut reader = BufReader::with_capacity(1 << 20, File::open(&path)?);
-        let (header, counts) = vcf_header::<false>(&mut reader)
+        let (header, counts, dict) = binary::job_header::<false>(&mut reader)
             .with_context(|| format!("read header of {}", path.display()))?;
         if report.is_some() {
             sites.merge(match counts {
@@ -1408,8 +1451,14 @@ fn write_collected(root: &Path, output: &Path, destination: &Path) -> Result<Col
                 "header of solid job {task} differs from job 0"
             );
         }
-        copy_vcf_records::<false>(&mut reader, &mut writer, name, job.range)
-            .with_context(|| format!("collect solid job {task}"))?;
+        if let Some(dict) = dict {
+            binary::records(&mut reader, &dict, name, job.range, |chrom, site| {
+                writer.write_site(chrom, site)
+            })
+        } else {
+            copy_vcf_records::<false>(&mut reader, &mut writer, name, job.range)
+        }
+        .with_context(|| format!("collect solid job {task}"))?;
     }
     let stats = writer.finish()?;
     if let Some(r) = &mut report {
@@ -1617,7 +1666,15 @@ mod range_tests {
         ])?;
         let run = |subset: &[SpilledWindow], range| -> Result<Vec<String>> {
             let mut out = Vec::new();
-            run_exported_contig(&args, &header, "sample", subset, None, range, &mut out)?;
+            run_exported_contig(
+                &args,
+                &header,
+                "sample",
+                subset,
+                None,
+                range,
+                &mut TextOutput(&mut out),
+            )?;
             Ok(String::from_utf8(out)?
                 .lines()
                 .filter(|l| !l.starts_with('#'))

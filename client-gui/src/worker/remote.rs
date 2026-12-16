@@ -12,7 +12,9 @@ use ureq::{Agent, Body, SendBody, http::Response};
 use url::{Host, Url};
 
 use super::session::JobSession;
-use super::{Cli, Config, Event, Marker, Outcome, assigned_jobs, run};
+use super::{
+    Cli, Config, Event, Marker, Outcome, assigned_jobs, published_result, result_file, run,
+};
 
 mod lease;
 use lease::{Claim, Lease, Scheduler, Stage, lease_result};
@@ -461,11 +463,9 @@ impl Remote {
         }
         for task in &assignment.completed {
             phase(events, format!("Retrieving completed job {task}"));
-            self.download(
-                &access,
-                &format!("results/{task}"),
-                &result_path(workspace.path(), *task),
-            )?;
+            let path = result_file(workspace.path(), *task);
+            self.download(&access, &format!("results/{task}"), &path)?;
+            restore_result_extension(&path).map_err(|error| error.to_string())?;
         }
 
         let local = Config {
@@ -501,7 +501,7 @@ impl Remote {
             self.upload(
                 &access,
                 &format!("results/{task}"),
-                &result_path(workspace.path(), *task),
+                &published_result(workspace.path(), *task)?,
             )?;
             log(events, format!("Server accepted pileup job {task}"));
         }
@@ -813,7 +813,6 @@ impl Remote {
                             Some(lease),
                             access.stop,
                         );
-                        let result_path = result_path(&config.jobs, task.id);
                         let result = (|| {
                             log(events, format!("Claimed pileup job {}", task.id));
                             cache.prepare(&task.files, events, |name, path| {
@@ -851,15 +850,12 @@ impl Remote {
                             self.upload(
                                 &task_access,
                                 &format!("results/{}", task.id),
-                                &result_path,
+                                &published_result(&config.jobs, task.id)?,
                             )?;
                             log(events, format!("Server accepted pileup job {}", task.id));
                             Ok(())
                         })();
-                        cleanup(
-                            [result_path.with_extension("timing.json"), result_path],
-                            result,
-                        )
+                        cleanup_pileup(&config.jobs, task.id, result)
                     })?;
                 }
             }
@@ -1182,8 +1178,25 @@ fn pause(stop: &AtomicBool, intervals: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn result_path(root: &Path, task: usize) -> std::path::PathBuf {
-    root.join("results").join(format!("{task:08}.vcf"))
+fn restore_result_extension(path: &Path) -> io::Result<()> {
+    let mut prefix = [0; 5];
+    File::open(path)?.read_exact(&mut prefix)?;
+    if prefix == *b"BCF\x02\x02" {
+        fs::rename(path, path.with_extension("bcf"))?;
+    }
+    Ok(())
+}
+
+fn cleanup_pileup(root: &Path, task: usize, result: Result<(), String>) -> Result<(), String> {
+    let path = result_file(root, task);
+    cleanup(
+        [
+            path.with_extension("timing.json"),
+            path.with_extension("bcf"),
+            path,
+        ],
+        result,
+    )
 }
 
 fn phase(events: &Sender<Event>, message: String) {
@@ -1220,6 +1233,36 @@ fn check_stop(stop: &AtomicBool) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn pileup_results_resolve_after_execution_and_clean_up_both_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("results")).unwrap();
+        let vcf = result_file(root, 17);
+        let bcf = vcf.with_extension("bcf");
+        let timing = vcf.with_extension("timing.json");
+        assert!(published_result(root, 17).is_err());
+        fs::write(&vcf, b"##fileformat=VCFv4.2\n").unwrap();
+        restore_result_extension(&vcf).unwrap();
+        assert_eq!(published_result(root, 17).unwrap(), vcf);
+        fs::write(&bcf, b"").unwrap();
+        assert!(published_result(root, 17).is_err());
+        fs::write(&bcf, b"BCF\x02\x02").unwrap();
+        assert_eq!(published_result(root, 17).unwrap(), bcf);
+        fs::write(&timing, b"{}").unwrap();
+        cleanup_pileup(root, 17, Ok(())).unwrap();
+        assert!(!vcf.exists() && !bcf.exists() && !timing.exists());
+        fs::write(&vcf, b"BCF\x02\x02").unwrap();
+        restore_result_extension(&vcf).unwrap();
+        assert_eq!(published_result(root, 17).unwrap(), bcf);
+        fs::write(&timing, b"{}").unwrap();
+        assert_eq!(
+            cleanup_pileup(root, 17, Err("interrupted".into())).unwrap_err(),
+            "interrupted"
+        );
+        assert!(!bcf.exists() && !timing.exists());
+    }
 
     #[test]
     fn assignment_preserves_legacy_static_scheduling_and_validates_lease_mode() {

@@ -1,6 +1,6 @@
-use super::BCF_MAGIC;
 use super::header::{BcfHeaderDict, parse_header_to_dict, serialize_header};
 use super::record::encode_record;
+use super::{BCF_MAGIC, SiteRecord};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -30,6 +30,7 @@ impl Write for BcfOut {
 
 pub struct BcfWriter {
     inner: BcfOut,
+    site_buf: Vec<u8>,
     pub dict: BcfHeaderDict,
 }
 
@@ -71,6 +72,7 @@ impl BcfWriter {
         let mut out = Self {
             inner,
             dict: parse_header_to_dict(headers),
+            site_buf: Vec::new(),
         };
         out.write_header()?;
         Ok(out)
@@ -84,6 +86,12 @@ impl BcfWriter {
         let l_text = text_bytes.len() as u32;
         self.inner.write_all(&l_text.to_le_bytes())?;
         self.inner.write_all(&text_bytes)?;
+        Ok(())
+    }
+
+    pub fn write_site(&mut self, chrom: &str, site: &SiteRecord) -> Result<()> {
+        site.encode(chrom, &self.dict, &mut self.site_buf)?;
+        self.inner.write_all(&self.site_buf)?;
         Ok(())
     }
 

@@ -37,3 +37,47 @@ fn incomplete_beta_has_uniform_distribution_limits() {
         assert!((beta(1.0, 1.0, x) - x).abs() < 1e-12);
     }
 }
+
+#[test]
+fn typed_consensus_preserves_quality_and_prefix_trimming() {
+    use crate::call::mcall::PL_MISSING;
+    use crate::call::stream::CallMode;
+
+    let cfg = CallConfig {
+        mode: CallMode::Consensus,
+        ..Default::default()
+    };
+    let alleles = ["A", "G", "<*>"];
+    let pls = [57, 0, 174, 100, 203, 246];
+    let call = call_evidence(&alleles, &pls, &cfg).unwrap().unwrap();
+    assert_eq!((call.kept, call.gt, call.gq), (2, Some((0, 1)), 60));
+    assert_eq!(float(f64::from(call.qual)), "27.0155");
+    assert_eq!(float(f64::from(call.af1.unwrap())), "0.499999");
+    assert_eq!(float(f64::from(call.fq)), "30.0194");
+    assert_eq!(call.ac1, 1);
+    assert!(call.g3.is_none() && call.hwe.is_none());
+    let reference = [0, 99, 128, 155, 255, 255];
+    let call = call_evidence(&alleles, &reference, &cfg).unwrap().unwrap();
+    assert_eq!((call.kept, call.gt, call.gq), (1, Some((0, 0)), 99));
+    let indel = call_evidence(&["A", "ACC", "G"], &[100, 85, 0, 140, 155, 95], &cfg)
+        .unwrap()
+        .unwrap();
+    assert_eq!((indel.kept, indel.gt), (3, Some((1, 1))));
+    assert_eq!(float(f64::from(indel.qual)), "59.456");
+    let missing = call_evidence(&alleles, &[PL_MISSING], &cfg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing.gt, None);
+    assert!(call_evidence(&alleles, &pls[..3], &cfg).is_err());
+    assert!(call_evidence(&alleles[..2], &[0, PL_MISSING, 20], &cfg).is_err());
+    assert!(call_evidence(&alleles[..1], &[0], &cfg).is_err());
+    let variants = CallConfig {
+        variants_only: true,
+        ..cfg
+    };
+    assert!(
+        call_evidence(&alleles, &reference, &variants)
+            .unwrap()
+            .is_none()
+    );
+}

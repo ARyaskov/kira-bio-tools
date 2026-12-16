@@ -189,7 +189,7 @@ pub struct SolidArgs {
     )]
     pub export_jobs: Option<PathBuf>,
 
-    #[arg(short = 'O', long, value_parser = ["v", "z", "b"], help = "Output format (v VCF, z BGZF VCF, b BCF)")]
+    #[arg(short = 'O', long, value_parser = ["v", "z", "b", "u"], help = "Output format (v VCF, z BGZF VCF, b BGZF BCF, u raw BCF)")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_type: Option<String>,
 

@@ -717,3 +717,47 @@ fn paired_preparation_defers_report_until_pileup_collection() {
     assert!(actual["execution"]["stage_ms"]["merge_windows"].is_number());
     assert!(actual["provenance"]["input_sha256"]["r2"].is_string());
 }
+
+#[test]
+fn binary_jobs_preserve_calls_and_merge_reference_blocks_at_collection() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    for (label, mode) in [
+        ("legacy", "--legacy-call"),
+        ("consensus", "--call-consensus"),
+    ] {
+        let root = dir.join(label);
+        let local = dir.join(format!("{label}.local.bcf"));
+        let output = dir.join(format!("{label}.collected.bcf"));
+        let report = dir.join(format!("{label}.json"));
+        for (flag, target) in [("-o", &local), ("--export-jobs", &root)] {
+            let mut cmd = fixture.solid_command("12");
+            cmd.args([
+                "--window-mb",
+                "1",
+                mode,
+                "--call-annotate",
+                "GQ",
+                "--gvcf",
+                "2,10",
+                "-Ob",
+                "--write-index=csi",
+            ]);
+            if flag == "--export-jobs" {
+                cmd.arg("--aligner-report").arg(&report);
+            }
+            require_success(cmd.arg(flag).arg(target).output().unwrap());
+        }
+        for worker_id in ["0", "1"] {
+            require_success(worker(&root, &fixture.reference, worker_id));
+        }
+        let shard = root.join("results/00000000.bcf");
+        assert!(fs::read(&shard).unwrap().starts_with(b"BCF\x02\x02"));
+        assert!(!shard.with_extension("vcf").exists());
+        require_success(collect(&root, &output));
+        assert_eq!(fs::read(&local).unwrap(), fs::read(&output).unwrap());
+        let stats = read_report(&report);
+        assert!(stats["calling"]["records"].as_u64().unwrap() > 4);
+        assert!(stats["integrity"]["index_sha256"].is_string());
+    }
+}

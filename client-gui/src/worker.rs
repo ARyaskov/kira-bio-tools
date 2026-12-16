@@ -159,7 +159,7 @@ impl Progress {
                 if self.jobs[index].complete
                     || (self.active.is_some() && !active_matches)
                     || (matches!(marker, Marker::Complete(_)) && !active_matches)
-                    || !result_exists(root, id).ok()?
+                    || published_result(root, id).is_err()
                 {
                     return None;
                 }
@@ -231,14 +231,21 @@ fn number(text: &str) -> Option<usize> {
     }
 }
 
-fn result_exists(root: &Path, id: usize) -> Result<bool, String> {
-    let path = root.join("results").join(format!("{id:08}.vcf"));
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => Ok(true),
-        Ok(_) => Err(format!("Invalid result file {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("Could not inspect {}: {error}", path.display())),
+fn result_file(root: &Path, id: usize) -> PathBuf {
+    root.join("results").join(format!("{id:08}.vcf"))
+}
+
+fn published_result(root: &Path, id: usize) -> Result<PathBuf, String> {
+    let vcf = result_file(root, id);
+    for path in [vcf.with_extension("bcf"), vcf] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => return Ok(path),
+            Ok(_) => return Err(format!("Invalid result file {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not inspect {}: {error}", path.display())),
+        }
     }
+    Err(format!("kira-bt finished without publishing job {id}"))
 }
 
 fn assigned_jobs(config: &Config) -> Result<(String, Vec<Job>), String> {
@@ -522,12 +529,7 @@ fn run_child_for(
         return Ok(outcome);
     }
     for job in &progress.jobs {
-        if !result_exists(&config.jobs, job.id)? {
-            return Err(format!(
-                "kira-bt finished without publishing job {}",
-                job.id
-            ));
-        }
+        published_result(&config.jobs, job.id)?;
     }
     progress.completed = progress.jobs.len();
     progress.completed_windows = progress.total_windows;

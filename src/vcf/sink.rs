@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use flate2::Compression;
 
 pub use crate::annotate::postproc::{OutputKind, parse_output_type};
-use crate::bcf::BcfWriter;
+use crate::bcf::{BcfWriter, SiteRecord};
 use crate::bgzf::{BgzfWriter, FILE_BUFFER_SIZE, STREAM_BUFFER_SIZE};
 use crate::vcf::canon::RecordCanon;
 
@@ -236,6 +236,33 @@ impl StreamingVcfSink {
             partial: Vec::new(),
             inner: None,
         }
+    }
+
+    pub fn is_bcf(&self) -> bool {
+        matches!(self.kind, OutputKind::Bcf(_))
+    }
+
+    fn site_output(&mut self) -> Result<&mut Out> {
+        let inner = self.inner.as_mut().context("site precedes #CHROM")?;
+        anyhow::ensure!(inner.partial.is_empty(), "site follows a partial VCF line");
+        Ok(&mut inner.out)
+    }
+
+    pub fn write_site(&mut self, chrom: &str, site: &SiteRecord) -> Result<()> {
+        match self.site_output()? {
+            Out::Bcf(writer) => writer.write_site(chrom, site),
+            _ => anyhow::bail!("typed BCF sites require a BCF sink"),
+        }
+    }
+
+    pub fn write_rendered_site(&mut self, bytes: &[u8]) -> Result<()> {
+        anyhow::ensure!(bytes.ends_with(b"\n"), "unterminated VCF site");
+        match self.site_output()? {
+            Out::Plain(writer) => writer.write_all(bytes)?,
+            Out::Bgzf(writer) => writer.write_all(bytes)?,
+            Out::Bcf(_) => anyhow::bail!("rendered VCF sites require a text sink"),
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {

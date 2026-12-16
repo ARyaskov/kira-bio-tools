@@ -15,8 +15,8 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCo
 
 use super::{
     HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, Preflight, RESULTS_NAME, ResultBatch,
-    collect, copy_vcf_records, load_jobs, new_batch_id, result_path, validate_window, vcf_header,
-    window_path, worker_assignments,
+    collect, copy_vcf_records, load_jobs, new_batch_id, result_path, validate_window, window_path,
+    worker_assignments,
 };
 
 use super::timing::{self, JobTiming, TimingSource};
@@ -501,7 +501,7 @@ impl Batch {
                     verification.publish(&results, task, winner, &destination)?;
                     timing::publish_replica(&root, task, verification.votes(task)[winner].worker);
                     let header = validate_result(
-                        &File::open(destination)?,
+                        &File::open(result_path(&root, task))?,
                         input.contig.as_deref(),
                         input.range,
                         &manifest.sample,
@@ -995,7 +995,7 @@ fn validate_result(
     require_counts: bool,
 ) -> Result<Vec<u8>> {
     let mut reader = BufReader::new(file);
-    let (header, counts) = vcf_header::<true>(&mut reader)?;
+    let (header, counts, dict) = super::binary::job_header::<true>(&mut reader)?;
     ensure!(
         !require_counts || counts.is_some(),
         "missing SOLID observation counts"
@@ -1012,7 +1012,11 @@ fn validate_result(
         sample_column == Some(sample.as_bytes()),
         "result sample does not match the batch"
     );
-    copy_vcf_records::<true>(&mut reader, &mut io::sink(), contig, range)?;
+    if let Some(dict) = dict {
+        super::binary::records(&mut reader, &dict, contig, range, |_, _| Ok(()))?;
+    } else {
+        copy_vcf_records::<true>(&mut reader, &mut io::sink(), contig, range)?;
+    }
     Ok(header)
 }
 

@@ -125,12 +125,18 @@ impl Undefined {
     }
 }
 
-static UNDEFINED_POLICY: std::sync::LazyLock<Undefined> =
+pub(super) static UNDEFINED_POLICY: std::sync::LazyLock<Undefined> =
     std::sync::LazyLock::new(Undefined::from_env);
 static WARNED_TAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Apply the policy to an undeclared tag: `Ok(())` means skip it.
-fn undefined_tag(policy: Undefined, kind: &str, tag: &str, chrom: &str, pos1: i64) -> Result<()> {
+pub(super) fn undefined_tag(
+    policy: Undefined,
+    kind: &str,
+    tag: &str,
+    chrom: &str,
+    pos1: i64,
+) -> Result<()> {
     match policy {
         Undefined::Error => bail!(
             "{kind} \"{tag}\" at {chrom}:{pos1} is not defined in the header; BCF output needs every FILTER/INFO/FORMAT tag declared. Add the header line (e.g. `kira-bt annotate -h lines.txt`) or set KIRA_BT_BCF_DROP_UNDEFINED=1 to drop such tags"

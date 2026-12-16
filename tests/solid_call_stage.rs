@@ -867,6 +867,7 @@ fn solid_rejects_invalid_output_options_before_alignment() {
     for (opts, message) in [
         (&["-W", "csi", "-Oz"][..], "requires an output file"),
         (&["-o", "file.bcf", "-Ob", "-W", "tbi"], "TBI requires"),
+        (&["-o", "file.bcf", "-Ou", "-W"], "requires -Oz"),
         (&["-o", "file.vcf", "-W"], "requires -Oz"),
         (&["-g", "3,3"], "strictly increasing"),
     ] {
@@ -880,5 +881,133 @@ fn solid_rejects_invalid_output_options_before_alignment() {
             !result.status.success() && stderr.contains(message),
             "{stderr}"
         );
+    }
+}
+
+#[test]
+fn solid_legacy_and_consensus_keep_their_distinct_candidate_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    mixed_depth_fixture(dir.path());
+    let consensus = "chrT\t501\t.\tA\tG\t27.0155\t.\tDP=25;MQ=60;AF1=0.499999;AC1=1;FQ=30.0194\tGT:DP:AD:SP:PL:GQ\t0/1:25:21,4:0:57,0,174:60";
+    let legacy_consensus = "chrT\t1001\t.\tG\tA\t179.999\t.\tDP=18;MQ=60;AF1=1;AC1=2;FQ=-80.9864\tGT:DP:AD:SP:PL:GQ\t1/1:18:0,18:0:213,54,0:99";
+    let legacy = "chrT\t1001\t.\tG\tA\t186.427\t.\tDP=18;MQ=60;AC=2;AN=2\tGT:DP:AD:SP:PL:GP:GQ\t1/1:18:0,18:0:213,54,0:0,0,1:127";
+    for (mut args, first, count) in [
+        (
+            vec!["--call-consensus", "--call-annotate", "GQ"],
+            consensus,
+            4,
+        ),
+        (
+            vec!["--legacy-call", "--call-consensus", "--call-annotate", "GQ"],
+            legacy_consensus,
+            2,
+        ),
+        (vec!["--legacy-call", "--call-annotate", "GP,GQ"], legacy, 2),
+    ] {
+        let vcf = mixed_calls(dir.path(), &args, false);
+        let rows = data_lines(&vcf);
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0], first);
+        args.extend(["--window-mb", "1"]);
+        assert_eq!(mixed_calls(dir.path(), &args, false), vcf);
+    }
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn solid_binary_records_match_vcf_for_both_callers_and_reference_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let tags = "INFO/AD,INFO/ADF,INFO/ADR,INFO/DP4,INFO/SCR,FORMAT/DP,FORMAT/AD,FORMAT/ADF,FORMAT/ADR,FORMAT/DV,FORMAT/DP4,FORMAT/QS,FORMAT/SP,FORMAT/SCR,FORMAT/PL";
+    let records = |file: &str| {
+        let result = std::process::Command::new(
+            std::env::var_os("BCFTOOLS").unwrap_or_else(|| "bcftools".into()),
+        )
+        .current_dir(path)
+        .args(["view", "-H", file])
+        .output()
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!result.stdout.is_empty());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    for (mode, kind) in [
+        (vec![], "-Ou"),
+        (
+            vec!["--call", "--legacy-call", "--call-annotate", "GQ,GP"],
+            "-Ob",
+        ),
+        (
+            vec![
+                "--call",
+                "--call-consensus",
+                "--call-annotate",
+                "GQ",
+                "--gvcf",
+                "2,10",
+            ],
+            "-Ob",
+        ),
+        (
+            vec![
+                "--call",
+                "--legacy-call",
+                "--call-consensus",
+                "--call-annotate",
+                "GQ",
+            ],
+            "-Ou",
+        ),
+        (
+            vec![
+                "--call",
+                "--legacy-call",
+                "--gvcf",
+                "2,10",
+                "--call-ploidy",
+                "1",
+            ],
+            "-Ob",
+        ),
+    ] {
+        for (file, format, window) in [("expected.vcf", "-Ov", "0"), ("typed.bcf", kind, "1")] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+                .current_dir(path)
+                .args([
+                    "solid",
+                    "--aligner-ref",
+                    "ref.fa",
+                    "--aligner-r1",
+                    "r1.fq",
+                    "--threads",
+                    "2",
+                    "--mpileup-annotate",
+                    tags,
+                    "--window-mb",
+                    window,
+                    format,
+                    "-o",
+                    file,
+                ])
+                .args(&mode)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{mode:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let vcf = records("expected.vcf");
+        let bcf = records("typed.bcf");
+        assert_eq!(bcf, vcf, "{mode:?}");
+        if mode.contains(&"--gvcf") {
+            assert!(bcf.contains("<NON_REF>") && bcf.contains("MIN_DP=1"));
+        }
     }
 }

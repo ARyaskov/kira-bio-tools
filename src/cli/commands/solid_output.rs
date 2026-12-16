@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::mpileup::{CallRow, PileupWriter};
 use super::solid_report::{FinalSink, OutputStats};
+use crate::bcf::{SiteRecord, SiteValue};
 use crate::call::GvcfBlocker;
 use crate::cli::args::SolidArgs;
 use crate::vcf::sink::{OutputKind, StreamingVcfSink, parse_output_type};
@@ -23,7 +24,7 @@ impl SolidOutput {
     pub(super) fn new(args: &SolidArgs, path: &Path) -> Result<Self> {
         let format = args.output_type.as_deref().unwrap_or("v");
         ensure!(
-            matches!(format, "v" | "z" | "b"),
+            matches!(format, "v" | "z" | "b" | "u"),
             "invalid SOLID output type"
         );
         let kind = parse_output_type(format)?;
@@ -33,7 +34,10 @@ impl SolidOutput {
                 "--write-index requires an output file"
             );
             ensure!(matches!(index, "tbi" | "csi"), "invalid index format");
-            ensure!(kind != OutputKind::Vcf, "--write-index requires -Oz or -Ob");
+            ensure!(
+                matches!(format, "z" | "b"),
+                "--write-index requires -Oz or -Ob"
+            );
             ensure!(
                 index != "tbi" || matches!(kind, OutputKind::VcfGz(_)),
                 "TBI requires -Oz"
@@ -51,6 +55,7 @@ impl SolidOutput {
         Ok(Self {
             sink: FinalSink {
                 writer: StreamingVcfSink::new(Some(path), kind),
+                buffer: Vec::new(),
                 stats: (args.aligner_report.is_some() || args.collect_metrics)
                     .then(OutputStats::default),
             },
@@ -58,6 +63,15 @@ impl SolidOutput {
             blocks,
             partial: Vec::new(),
         })
+    }
+
+    pub(super) fn write_site(&mut self, chrom: &str, site: &SiteRecord) -> Result<()> {
+        ensure!(self.partial.is_empty(), "incomplete SOLID VCF record");
+        if let Some(blocks) = &mut self.blocks {
+            blocks.push_typed(chrom, site, &mut self.sink)
+        } else {
+            self.sink.write_site(chrom, site)
+        }
     }
 
     pub(super) fn finish(mut self) -> Result<Option<OutputStats>> {
@@ -319,19 +333,15 @@ impl PileupWriter for SolidOutput {
     }
 
     fn write_sites(&mut self, data: &[u8], rows: &[CallRow], contigs: &[String]) -> Result<()> {
-        let mut offset = 0;
+        ensure!(
+            data.is_empty() || rows.is_empty(),
+            "mixed SOLID output records"
+        );
+        self.write_all(data)?;
         for row in rows {
-            if offset != row.start {
-                self.write_all(&data[offset..row.start])?;
-            }
-            let blocks = self
-                .blocks
-                .as_mut()
-                .context("missing SOLID reference blocker")?;
-            blocks.push_typed(row, &contigs[row.ref_id], data, &mut self.sink)?;
-            offset = row.end;
+            let chrom = contigs.get(row.ref_id).context("missing SOLID contig")?;
+            self.write_site(chrom, &row.record)?;
         }
-        self.write_all(&data[offset..])?;
         Ok(())
     }
 }
@@ -345,40 +355,79 @@ struct Blocks {
     variant_end: u64,
 }
 
+enum Shallow {
+    Site(SiteRecord),
+    Line(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceGt {
+    Haploid,
+    Diploid,
+    Phased,
+}
+
 struct Block {
     chrom: String,
-    start: u64,
-    end: u64,
-    base: String,
-    gt: String,
+    start: u32,
+    end: u32,
+    base: u8,
+    gt: ReferenceGt,
     depth: u32,
     bin: usize,
-    shallow: Option<String>,
+    shallow: Option<Shallow>,
 }
 
 impl Block {
-    fn emit(&self, sink: &mut impl Write) -> Result<()> {
-        if let Some(line) = &self.shallow {
-            writeln!(sink, "{line}")?;
-            return Ok(());
+    fn emit(self, sink: &mut FinalSink) -> Result<()> {
+        match self.shallow {
+            Some(Shallow::Site(site)) => return sink.write_site(&self.chrom, &site),
+            Some(Shallow::Line(line)) => return writeln!(sink, "{line}").map_err(Into::into),
+            None => {}
         }
-        writeln!(
-            sink,
-            "{}\t{}\t.\t{}\t<NON_REF>\t.\t.\tEND={};MIN_DP={}\tGT:DP\t{}:{}",
-            self.chrom, self.start, self.base, self.end, self.depth, self.gt, self.depth
-        )?;
-        Ok(())
+        if !sink.writer.is_bcf() {
+            let gt = match self.gt {
+                ReferenceGt::Haploid => "0",
+                ReferenceGt::Diploid => "0/0",
+                ReferenceGt::Phased => "0|0",
+            };
+            return sink.write_reference_block(
+                &self.chrom,
+                self.start,
+                self.end,
+                self.base,
+                gt,
+                self.depth,
+            );
+        }
+        let depth = i32::try_from(self.depth)?;
+        let gt = match self.gt {
+            ReferenceGt::Haploid => SiteValue::Genotype(vec![Some(0)]),
+            ReferenceGt::Diploid => SiteValue::Genotype(vec![Some(0), Some(0)]),
+            ReferenceGt::Phased => SiteValue::PhasedHomRef,
+        };
+        let site = SiteRecord {
+            pos: self.start,
+            alleles: vec![char::from(self.base).to_string(), "<NON_REF>".into()],
+            qual: None,
+            info: vec![
+                ("END", SiteValue::Int(i32::try_from(self.end)?)),
+                ("MIN_DP", SiteValue::Int(depth)),
+            ],
+            format: vec![("GT", gt), ("DP", SiteValue::Int(depth))],
+        };
+        sink.write_site(&self.chrom, &site)
     }
 }
 
 impl Blocks {
-    fn advance(&mut self, sink: &mut impl Write) -> Result<()> {
+    fn advance(&mut self, sink: &mut FinalSink) -> Result<()> {
         if let Some(site) = self.pending.take() {
             if let Some(block) = &mut self.open
                 && site.bin > 0
                 && site.bin == block.bin
                 && site.chrom == block.chrom
-                && site.start == block.end + 1
+                && Some(site.start) == block.end.checked_add(1)
                 && site.gt == block.gt
             {
                 block.depth = block.depth.min(site.depth);
@@ -390,7 +439,7 @@ impl Blocks {
         Ok(())
     }
 
-    fn finish(mut self, sink: &mut impl Write) -> Result<()> {
+    fn finish(mut self, sink: &mut FinalSink) -> Result<()> {
         self.advance(sink)?;
         if let Some(block) = self.open {
             block.emit(sink)?;
@@ -401,9 +450,9 @@ impl Blocks {
     fn start_site(
         &mut self,
         chrom: &str,
-        pos: u64,
+        pos: u32,
         reference: bool,
-        sink: &mut impl Write,
+        sink: &mut FinalSink,
     ) -> Result<bool> {
         if self
             .pending
@@ -416,16 +465,16 @@ impl Blocks {
             self.pending = None;
         }
         self.advance(sink)?;
-        Ok(!reference || self.variant_chrom != chrom || pos > self.variant_end)
+        Ok(!reference || self.variant_chrom != chrom || u64::from(pos) > self.variant_end)
     }
 
     fn finish_site(
         &mut self,
         chrom: &str,
-        pos: u64,
+        pos: u32,
         span: usize,
         reference: bool,
-        sink: &mut impl Write,
+        sink: &mut FinalSink,
     ) -> Result<()> {
         if let Some(block) = self.open.take() {
             block.emit(sink)?;
@@ -435,50 +484,71 @@ impl Blocks {
                 self.variant_chrom = chrom.to_owned();
                 self.variant_end = 0;
             }
-            self.variant_end = self.variant_end.max(pos + span as u64 - 1);
+            self.variant_end = self.variant_end.max(u64::from(pos) + span as u64 - 1);
         }
         Ok(())
     }
 
-    fn push_typed(
-        &mut self,
-        row: &CallRow,
-        chrom: &str,
-        data: &[u8],
-        sink: &mut impl Write,
-    ) -> Result<()> {
-        let pos = u64::from(row.pos);
-        if !self.start_site(chrom, pos, row.is_reference, sink)? {
+    fn push_typed(&mut self, chrom: &str, site: &SiteRecord, sink: &mut FinalSink) -> Result<()> {
+        let pos = site.pos;
+        let reference = site
+            .alleles
+            .first()
+            .context("missing SOLID reference allele")?;
+        ensure!(
+            pos > 0 && !reference.is_empty() && reference.is_ascii(),
+            "invalid SOLID coordinate or REF"
+        );
+        let is_reference = site.alleles.len() == 1
+            || (site.alleles.len() == 2
+                && matches!(site.alleles[1].as_str(), "." | "<*>" | "<NON_REF>"));
+        if !self.start_site(chrom, pos, is_reference, sink)? {
             return Ok(());
         }
-        if let Some(ploidy) = row.reference_ploidy {
-            let gt = if ploidy == 1 { "0" } else { "0/0" };
-            let bin = self.bins.partition_point(|&limit| limit <= row.depth);
-            let shallow = if bin == 0 {
-                let prefix = std::str::from_utf8(&data[row.start..row.info_end])?;
-                let suffix = std::str::from_utf8(&data[row.info_end..row.end - 1])?;
-                Some(format!("{prefix};MIN_DP={}{suffix}", row.depth))
-            } else {
-                None
+        let field = |key: &str| {
+            site.format
+                .iter()
+                .find(|(tag, _)| *tag == key)
+                .map(|(_, v)| v)
+        };
+        let genotype = match field("GT") {
+            Some(SiteValue::PhasedHomRef) => Some(ReferenceGt::Phased),
+            Some(SiteValue::Genotype(alleles)) => match alleles.as_slice() {
+                [Some(0)] => Some(ReferenceGt::Haploid),
+                [Some(0), Some(0)] => Some(ReferenceGt::Diploid),
+                _ => None,
+            },
+            _ => None,
+        };
+        if is_reference && let Some(gt) = genotype {
+            let Some(SiteValue::Int(dp)) = field("DP") else {
+                anyhow::bail!("missing FORMAT/DP for gVCF");
             };
+            let depth = u32::try_from(*dp).context("negative FORMAT/DP for gVCF")?;
+            let bin = self.bins.partition_point(|&limit| limit <= depth);
+            let shallow = (bin == 0).then(|| {
+                let mut record = site.clone();
+                record.info.push(("MIN_DP", SiteValue::Int(*dp)));
+                Shallow::Site(record)
+            });
             self.pending = Some(Block {
                 chrom: chrom.to_owned(),
                 start: pos,
                 end: pos,
-                base: char::from(row.base).to_string(),
-                gt: gt.to_owned(),
-                depth: row.depth,
+                base: reference.as_bytes()[0],
+                gt,
+                depth,
                 bin,
                 shallow,
             });
         } else {
-            self.finish_site(chrom, pos, row.ref_len, row.is_reference, sink)?;
-            sink.write_all(&data[row.start..row.end])?;
+            self.finish_site(chrom, pos, reference.len(), is_reference, sink)?;
+            sink.write_site(chrom, site)?;
         }
         Ok(())
     }
 
-    fn push(&mut self, line: &str, sink: &mut impl Write) -> Result<()> {
+    fn push(&mut self, line: &str, sink: &mut FinalSink) -> Result<()> {
         if line.starts_with('#') {
             if line.starts_with("#CHROM\t") {
                 writeln!(
@@ -500,7 +570,7 @@ impl Blocks {
         let fields: Vec<_> = line.split('\t').collect();
         ensure!(fields.len() == 10, "expected a single-sample SOLID record");
         let chrom = fields[0];
-        let pos = fields[1].parse::<u32>()? as u64;
+        let pos = fields[1].parse::<u32>()?;
         ensure!(
             pos > 0 && !fields[3].is_empty() && fields[3].is_ascii(),
             "invalid SOLID coordinate or REF"
@@ -515,8 +585,13 @@ impl Blocks {
                 .zip(fields[9].split(':'))
                 .find_map(|(name, value)| (name == key).then_some(value))
         };
-        let gt = sample("GT").unwrap_or(".");
-        if reference && matches!(gt, "0" | "0/0" | "0|0") {
+        let genotype = match sample("GT") {
+            Some("0") => Some(ReferenceGt::Haploid),
+            Some("0/0") => Some(ReferenceGt::Diploid),
+            Some("0|0") => Some(ReferenceGt::Phased),
+            _ => None,
+        };
+        if reference && let Some(gt) = genotype {
             let depth = sample("DP")
                 .context("missing FORMAT/DP for gVCF")?
                 .parse()?;
@@ -529,14 +604,14 @@ impl Blocks {
                 };
                 let mut row = fields.clone();
                 row[7] = &info;
-                row.join("\t")
+                Shallow::Line(row.join("\t"))
             });
             self.pending = Some(Block {
                 chrom: chrom.to_owned(),
                 start: pos,
                 end: pos,
-                base: fields[3][..1].to_owned(),
-                gt: gt.to_owned(),
+                base: fields[3].as_bytes()[0],
+                gt,
                 depth,
                 bin,
                 shallow,

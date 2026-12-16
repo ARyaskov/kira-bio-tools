@@ -31,8 +31,20 @@ impl IndelRealignment {
 pub(crate) enum PileupOutput {
     #[default]
     Standard,
+    Solid,
+    Legacy(Box<crate::call::CallConfig>),
     Evidence(Box<crate::call::CallConfig>),
     Call(Box<crate::call::CallConfig>),
+}
+
+impl PileupOutput {
+    pub(crate) fn direct(&self) -> bool {
+        matches!(self, Self::Call(_) | Self::Evidence(_))
+    }
+
+    pub(crate) fn preselected(&self) -> bool {
+        matches!(self, Self::Solid | Self::Legacy(_))
+    }
 }
 
 #[derive(Debug, Default)]

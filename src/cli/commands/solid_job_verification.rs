@@ -86,8 +86,9 @@ fn has_results(root: &Path) -> Result<bool> {
         if let Some(name) = name.to_str()
             && let Some(id) = name
                 .strip_suffix(".vcf")
+                .or_else(|| name.strip_suffix(".bcf"))
                 .and_then(|id| id.parse::<usize>().ok())
-            && name == format!("{id:08}.vcf")
+            && (name == format!("{id:08}.vcf") || name == format!("{id:08}.bcf"))
         {
             return Ok(true);
         }
