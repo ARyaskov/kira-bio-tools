@@ -14,7 +14,7 @@ From crates.io:
 cargo install kira-bio-tools --features cli
 ```
 
-This development branch requires the matching `kira-ls-aligner` checkout beside `kira-bio-tools`. The published aligner 0.9.0 lacks the new streaming and calibration APIs. Switch the path dependency back to a registry pin once a compatible release is available.
+The default CLI build uses `kira-ls-aligner` 0.10.0 from crates.io. Cargo downloads it automatically.
 
 From source:
 
@@ -72,6 +72,8 @@ The [three-PC HG002 chr20 runbook](scripts/hg002-lan/README.md) covers HTTPS set
 worker startup and timing an 8 Mb, max-depth 12 run against ordinary SOLID.
 
 To distribute paired-end alignment and window BAM export, prepare a fresh job directory.
+Use matching builds on the coordinator and workers. After upgrading from
+`kira-ls-aligner` 0.9.0, prepare alignment jobs again in a new directory.
 
 ```bash
 kira-bt solid-jobs prepare --jobs jobs --aligner-ref ref.fa --aligner-index ref.kiraidx --aligner-r1 r1.fq.gz --aligner-r2 r2.fq.gz --window-mb 32 --mpileup-max-depth 12 --call

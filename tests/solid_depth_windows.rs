@@ -504,7 +504,22 @@ fn exported_bam_survives_independent_md_and_cram_checks() {
             .unwrap(),
     );
     let text = String::from_utf8(original.stdout).unwrap();
-    assert!(text.contains("SO:coordinate") && text.contains("PP:kira-ls-aligner"));
+    assert!(text.contains("SO:coordinate"));
+    for (program, version) in [
+        ("kira-ls-aligner", kira_ls_aligner::VERSION),
+        ("kira-bt", env!("CARGO_PKG_VERSION")),
+    ] {
+        let id = format!("ID:{program}");
+        let pg = text
+            .lines()
+            .find(|line| line.starts_with("@PG\t") && line.split('\t').any(|field| field == id))
+            .unwrap();
+        let vn = format!("VN:{version}");
+        assert!(pg.split('\t').any(|field| field == vn), "{pg}");
+        if program == "kira-bt" {
+            assert!(pg.split('\t').any(|field| field == "PP:kira-ls-aligner"));
+        }
+    }
     let rows = |s: &str| {
         s.lines()
             .filter(|line| !line.starts_with('@'))
@@ -573,6 +588,8 @@ fn report_identifies_reference_and_captured_settings() {
         .env("KIRA_K_HITS", "7");
     require_success(cmd.output().unwrap());
     let data: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(data["settings"]["algorithm"], kira_ls_aligner::VERSION);
+    assert_eq!(data["settings"]["kira_bt"], env!("CARGO_PKG_VERSION"));
     assert_eq!(data["settings"]["knobs"]["KIRA_K_HITS"], "7");
     assert_eq!(data["settings"]["long"], serde_json::Value::Null);
     assert_eq!(

@@ -58,12 +58,15 @@ struct AlignmentJob {
     sha256: [String; 2],
 }
 
-const ALGORITHM: &str = concat!(
-    "kira-bt/",
-    env!("CARGO_PKG_VERSION"),
-    "/kira-ls-aligner/0.9.0/2"
-);
 const ALIGNMENT_REQUEST_LIMIT: u64 = u64::MAX.ilog10() as u64 + 3;
+
+fn alignment_algorithm() -> String {
+    format!(
+        "kira-bt/{}/kira-ls-aligner/{}/2",
+        env!("CARGO_PKG_VERSION"),
+        kira_ls_aligner::VERSION
+    )
+}
 
 fn paths(root: &Path, id: usize) -> [PathBuf; 2] {
     [1, 2].map(|mate| root.join(format!("reads/{id:08}.R{mate}.fq.gz")))
@@ -127,8 +130,14 @@ fn read_manifest(reader: impl Read) -> Result<AlignmentManifest> {
         .ploidy
         .validate_alignment_id(m.spec.source_id.as_deref())?;
     ensure!(
-        m.spec.version == 1 && m.spec.algorithm == ALGORITHM,
+        m.spec.version == 1,
         "incompatible distributed alignment version"
+    );
+    let expected = alignment_algorithm();
+    ensure!(
+        m.spec.algorithm == expected,
+        "incompatible distributed alignment version: expected {expected}, found {}. Prepare a new job directory with matching binaries",
+        m.spec.algorithm
     );
     let mut next = m.spec.calibrated_pairs;
     for job in &m.jobs {
@@ -267,7 +276,7 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
             version: 1,
             kira_bt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             parameters_sha256: None,
-            algorithm: ALGORITHM.into(),
+            algorithm: alignment_algorithm(),
             reference_sha256,
             reference_fai_sha256,
             index_sha256,

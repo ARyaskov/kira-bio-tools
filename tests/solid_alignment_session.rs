@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use anyhow::Result;
@@ -10,6 +11,8 @@ use kira_ls_aligner::io::read_reference;
 use kira_ls_aligner::pipeline::insert_estimate::MIN_SAMPLES;
 use kira_ls_aligner::seq::reverse_complement;
 use serde_json::Value;
+
+const PAIRS_PER_JOB: usize = MIN_SAMPLES / 2;
 
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kira-bt"));
@@ -27,13 +30,11 @@ fn expect_success(output: Output) {
     );
 }
 
-#[test]
-fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let jobs = dir.path().join("jobs");
-    let reference = dir.path().join("ref.fa");
-    let index = dir.path().join("ref.kiraidx");
-    let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+fn prepare_alignment(dir: &Path) -> Result<()> {
+    let jobs = dir.join("jobs");
+    let reference = dir.join("ref.fa");
+    let index = dir.join("ref.kiraidx");
+    let reads = [dir.join("R1.fq"), dir.join("R2.fq")];
     let mut random = 1224_u64;
     let sequence: Vec<_> = (0..4000)
         .map(|_| {
@@ -48,7 +49,6 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
     Index::build(read_reference(&reference)?, IndexConfig::default()).save(&index)?;
 
     const LEN: usize = 80;
-    const PAIRS_PER_JOB: usize = MIN_SAMPLES / 2;
     let quality = "I".repeat(LEN);
     let [mut r1, mut r2] = reads
         .each_ref()
@@ -92,27 +92,82 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
             ])
             .output()?,
     );
+    Ok(())
+}
+
+fn align(dir: &Path, subcommand: &str) -> Command {
+    let mut command = command();
+    command
+        .args(["solid-jobs", subcommand, "--jobs"])
+        .arg(dir.join("jobs"))
+        .arg("--reference")
+        .arg(dir.join("ref.fa"))
+        .arg("--index")
+        .arg(dir.join("ref.kiraidx"))
+        .args(["--threads", "1"]);
+    command
+}
+
+#[test]
+fn alignment_jobs_require_the_linked_aligner_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_alignment(dir.path())?;
+    let jobs = dir.path().join("jobs");
+    let manifest_path = jobs.join("alignment.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    assert_eq!(
+        manifest["algorithm"],
+        format!(
+            "kira-bt/{}/kira-ls-aligner/{}/2",
+            env!("CARGO_PKG_VERSION"),
+            kira_ls_aligner::VERSION
+        )
+    );
+    expect_success(align(dir.path(), "check-alignment").output()?);
+    let mut previous = manifest;
+    let spec = previous.as_object_mut().unwrap();
+    spec.remove("kira_bt_version");
+    spec.remove("parameters_sha256");
+    spec.insert(
+        "algorithm".into(),
+        format!(
+            "kira-bt/{}/kira-ls-aligner/0.9.0/2",
+            env!("CARGO_PKG_VERSION")
+        )
+        .into(),
+    );
+    fs::write(manifest_path, serde_json::to_vec(&previous)?)?;
+    let rejected = align(dir.path(), "align").args(["--job", "0"]).output()?;
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("incompatible distributed alignment version")
+    );
+    assert!(!jobs.join("aligned/00000000.bam").exists());
+
+    Ok(())
+}
+
+#[test]
+fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_alignment(dir.path())?;
+    let jobs = dir.path().join("jobs");
+    let reference = dir.path().join("ref.fa");
     let manifest_path = jobs.join("alignment.json");
     let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     assert_eq!(manifest["calibrated_pairs"], MIN_SAMPLES);
     assert_eq!(manifest["jobs"].as_array().unwrap().len(), 2);
 
-    let align = |subcommand| {
-        let mut command = command();
-        command
-            .args(["solid-jobs", subcommand, "--jobs"])
-            .arg(&jobs)
-            .arg("--reference")
-            .arg(&reference)
-            .arg("--index")
-            .arg(&index)
-            .args(["--threads", "1"]);
-        command
-    };
     let archive = |id| jobs.join(format!("aligned/{id:08}.bam"));
     let mut expected = Vec::new();
     for id in [0, 1] {
-        expect_success(align("align").arg("--job").arg(id.to_string()).output()?);
+        expect_success(
+            align(dir.path(), "align")
+                .arg("--job")
+                .arg(id.to_string())
+                .output()?,
+        );
         expected.push(fs::read(archive(id))?);
         fs::remove_file(archive(id))?;
     }
@@ -129,7 +184,7 @@ fn alignment_session_reuses_index_and_accepts_only_appended_jobs() -> Result<()>
     publish(&initial)?;
 
     let log = dir.path().join("session.log");
-    let mut session = align("align-session")
+    let mut session = align(dir.path(), "align-session")
         .env("KIRA_SOLID_PROGRESS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
