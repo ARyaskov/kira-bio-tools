@@ -26,6 +26,21 @@ python3 bench/accuracy/validate_solid.py \
   --stratum segmental_duplications=segdups.bed --stratum low_complexity=repeats.bed
 ```
 
+Call from fixed alignments to evaluate the caller independently of alignment:
+
+```bash
+python3 bench/accuracy/validate_solid.py \
+  --dataset HG003-GIAB-v4.2.1-fixed-alignments --reference GRCh38.fa \
+  --truth HG003.truth.vcf.gz --bed HG003.confident.bed \
+  --bam HG003.sorted.bam --kira-bt target/release/kira-bt \
+  --work-dir HG003-fixed --report HG003-fixed.json
+```
+
+This path records the version and commands for `kira-bt mpileup` and
+`kira-bt call`. Use the same BAM for comparison with another caller, then
+score its VCF with `--query`. The fixed-alignment path runs the standalone
+caller. The FASTQ path exercises SOLID's integrated caller and aligner.
+
 Use separate reports for HG002, HG003 and HG004, each with its own truth and
 confidence files. Keep sample, assembly, read source, truth release and
 preprocessing fixed when comparing configurations. Use independent samples
@@ -81,7 +96,22 @@ Run the local regression tests with:
 ACCURACY_KIRA_BT=target/debug/kira-bt python3 -m unittest discover -s tests -p accuracy_validation.py
 ```
 
-The FASTQ regression uses a deterministic reference and a known haploid
-SNP. The other tests exercise shifted deletions, local haplotype equivalence,
-phase incompatibility, genotype disagreement, quality calibration and
-confidence masks with small independent fixtures.
+Calling regressions use a known haploid SNP in both generated FASTQ and fixed
+alignments, and a diploid FASTQ case with a SNP and an indel. The other tests
+exercise shifted deletions, local haplotype equivalence, cis and trans
+substitutions adjacent to insertions, multiple indels in repeats, genotype
+disagreement, quality calibration and confidence masks with small independent
+fixtures.
+
+### Small human regression dataset
+
+The [DeepVariant r1.10 test inputs](https://github.com/google/deepvariant/tree/r1.10/deepvariant/testdata/input)
+include a matched NA12878 sample and NIST truth. Use the uncompressed
+`ucsc.hg19.chr20.unittest.fasta.gz` reference, `NA12878_S1.chr20.10_10p1mb.bam`,
+and the `test_nist.b37_chr20_100kbp_at_10mb` BED and compressed VCF.
+The BED covers 8,999 bases and 49 evaluable variants. Compare the fixed BAM
+with paired reads recovered using `samtools collate -u -O` followed by
+`samtools fastq -n -1 r1.fq -2 r2.fq -0 /dev/null -s /dev/null -`.
+This recovers 25,839 pairs of 101-base reads. The FASTQ comparison excludes
+singletons and uses a regional reference, so it cannot measure whole-genome
+mapping accuracy. Independent read origins are unavailable for this sample.

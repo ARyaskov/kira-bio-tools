@@ -54,6 +54,52 @@ fn accumulate(row: &mut [f64], quality: u8, log_likelihoods: &mut [f64], qs: &mu
     }
 }
 
+fn adjacent_substitution(
+    site: &PileupSite,
+    reads: &[LiveRead],
+    next: u32,
+    reference: u8,
+    minimum: u8,
+) -> Option<u8> {
+    let mut alternate = None;
+    let mut support = 0;
+    for &index in &site.per_sample.first()?.indel_sources {
+        let read = &reads[index];
+        let deletion = matches!(read.indel_after_cursor(site.pos), Some(IndelEvent::Del(_)));
+        let Some((i, j)) = read.query_span(next, next.checked_add(1)?) else {
+            if deletion {
+                return None;
+            }
+            continue;
+        };
+        if j != i + 1 {
+            return None;
+        }
+        let base = read.seq()[i].to_ascii_uppercase();
+        if !deletion {
+            if base != reference {
+                return None;
+            }
+            continue;
+        }
+        let quality = read.qual()[i];
+        if quality >= minimum
+            || base == reference
+            || !b"ACGT".contains(&base)
+            || alternate.is_some_and(|old| old != base)
+        {
+            return None;
+        }
+        let original = quality.saturating_add(*read.baq_delta.as_ref()?.get(i)?);
+        if original < minimum {
+            return None;
+        }
+        alternate = Some(base);
+        support += 1;
+    }
+    alternate.filter(|_| support >= 2)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_indels(
     site: &PileupSite,
@@ -143,14 +189,34 @@ pub(super) fn emit_indels(
     if candidates.len() > 31 {
         bail!("More than 31 supported indels at {chr}:{pos1}");
     }
-    let n = candidates.len() + 1;
     let deletion = candidates
         .iter()
         .filter(|(_, a, _)| !a.is_ins)
         .map(|(_, a, _)| a.len)
         .max()
         .unwrap_or(0);
-    let end = anchor + 1 + deletion;
+    let next = anchor + 1 + deletion;
+    let compound = if candidates.len() == 1
+        && deletion > 0
+        && next < reference.len()
+        && site.per_sample.len() == 1
+        && !matches!(args.stage, PileupOutput::Standard)
+        && args.nm_weight == crate::bam::baq::NmWeight::OFF
+        && agg.del_alleles.len() == 1
+        && agg.ins_alleles.is_empty()
+    {
+        adjacent_substitution(
+            site,
+            overlapping_reads,
+            next as u32,
+            reference[next],
+            ctx.engine.min_bq,
+        )
+    } else {
+        None
+    };
+    let n = candidates.len() + 1 + usize::from(compound.is_some());
+    let end = next + usize::from(compound.is_some());
     let hi = (end + REALIGN_WINDOW as usize).min(reference.len());
     let window = &reference[lo..hi];
     let ref_str = std::str::from_utf8(&reference[anchor..end])?;
@@ -163,7 +229,14 @@ pub(super) fn emit_indels(
         )?);
         haps.push(hap);
     }
+    if let Some(base) = compound {
+        let mut hap = haps[1].clone();
+        hap[ref_off] = base;
+        alts.push(String::from_utf8(vec![reference[anchor], base])?);
+        haps.push(hap);
+    }
     let mut scorer = HaplotypeScorer::new(&haps);
+    let mut qualities = Vec::new();
     let mut row = Vec::with_capacity(n);
     let ng = n_genotypes(n);
     let haploid = match &args.stage {
@@ -201,7 +274,26 @@ pub(super) fn emit_indels(
             else {
                 continue;
             };
-            scorer.score_into(&read.seq()[a..b], &read.qual()[a..b], &mut row);
+            let mut qual = &read.qual()[a..b];
+            let mut observed = allele;
+            if allele == 1
+                && let Some(base) = compound
+            {
+                let (i, _) = read
+                    .query_span(next as u32, end as u32)
+                    .context("missing compound allele observation")?;
+                anyhow::ensure!(
+                    (a..b).contains(&i) && read.seq()[i].to_ascii_uppercase() == base,
+                    "compound allele outside haplotype window"
+                );
+                qualities.clear();
+                qualities.extend_from_slice(qual);
+                qualities[i - a] =
+                    qual[i - a].saturating_add(read.baq_delta.as_ref().map_or(0, |delta| delta[i]));
+                qual = &qualities;
+                observed = 2;
+            }
+            scorer.score_into(&read.seq()[a..b], qual, &mut row);
             if !row.iter().any(|x| x.is_finite()) {
                 continue;
             }
@@ -216,8 +308,8 @@ pub(super) fn emit_indels(
                 &mut likelihoods,
                 &mut sample.qs,
             );
-            sample.ad[allele] += 1;
-            sample.adf[allele] += u32::from(!read.is_reverse());
+            sample.ad[observed] += 1;
+            sample.adf[observed] += u32::from(!read.is_reverse());
         }
         let weight = sample.qs.iter().sum::<u32>().max(1) as f64;
         for (i, q) in qs.iter_mut().enumerate() {

@@ -227,6 +227,7 @@ def execute(args):
         query_path = args.query
         alignments = args.alignments
         command, sequence_profiles = None, []
+        pileup_command = None
         if args.r1:
             reads = [args.r1] + ([args.r2] if args.r2 else [])
             sequence_profiles = fastq_profile(reads) if args.profile_reads or args.read_length else []
@@ -258,6 +259,25 @@ def execute(args):
             subprocess.run(command, env=env, check=True)
             if args.read_truth and not alignments.is_file():
                 raise ValueError("alignment origins require a BAM dump from non-windowed SOLID or --alignments")
+        elif args.bam:
+            args.work_dir.mkdir(parents=True, exist_ok=True)
+            likelihoods = args.work_dir / "pileup.bcf"
+            query_path = args.work_dir / "bam-call.vcf"
+            for path in (likelihoods, query_path):
+                if path.exists() or path.is_symlink():
+                    raise ValueError(f"work directory contains an existing {path.name}")
+            pileup_command = [args.kira_bt, "mpileup", "--bcftools-layout", "-Ob",
+                              "-f", str(args.reference), "--threads", str(args.threads),
+                              "-o", str(likelihoods), str(args.bam)]
+            command = [args.kira_bt, "call", "-mv", "-a", "GQ",
+                       "--threads", str(args.threads), "-o", str(query_path)]
+            if args.ploidy:
+                command += ["--ploidy", str(args.ploidy)]
+            command += [str(likelihoods)]
+            subprocess.run(pileup_command, check=True)
+            subprocess.run(command, check=True)
+            if not alignments:
+                alignments = args.bam
         query, query_counts = load_vcf(query_path, ref, mask, args.query_sample, args.max_span,
                                        args.ploidy, args.min_qual)
         report, retained, assessed = compare(ref, mask, strata, truth, query, args)
@@ -273,6 +293,11 @@ def execute(args):
                                                 cluster_gap=args.cluster_gap, phase_budget=args.phase_budget),
                                     fastq=sequence_profiles, command=command),
                       excluded_inputs=dict(truth=truth_counts, query=query_counts))
+        if args.bam:
+            report["metadata"].update(bam=str(args.bam.resolve()), pileup_command=pileup_command)
+        if command is not None:
+            version = subprocess.run([args.kira_bt, "--version"], capture_output=True, text=True, check=True)
+            report["metadata"]["kira_bt_version"] = version.stdout.strip()
         if args.read_truth:
             report["mapq"] = alignment_scores(alignments, args.read_truth, args.samtools, args.mapq_tolerance)
         previous = None
@@ -301,6 +326,7 @@ def main():
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--query", type=Path)
     inputs.add_argument("--r1", type=Path)
+    inputs.add_argument("--bam", type=Path, help="Call variants from a fixed, coordinate-sorted BAM or SAM")
     parser.add_argument("--r2", type=Path)
     parser.add_argument("--kira-bt", default="kira-bt")
     parser.add_argument("--work-dir", type=Path)
@@ -324,12 +350,14 @@ def main():
     parser.add_argument("--samtools", default="samtools")
     parser.add_argument("--mapq-tolerance", type=int, default=5)
     args = parser.parse_args()
-    if args.r1 is not None and args.work_dir is None:
-        parser.error("--r1 requires --work-dir")
-    if not args.r1 and (args.r2 or args.profile_reads or args.solid_arg or args.work_dir):
+    if (args.r1 or args.bam) and args.work_dir is None:
+        parser.error("--r1 and --bam require --work-dir")
+    if not args.r1 and (args.r2 or args.profile_reads or args.solid_arg):
         parser.error("FASTQ options require --r1")
-    if args.read_truth and not (args.r1 or args.alignments):
-        parser.error("--read-truth requires --alignments or --r1")
+    if args.work_dir and not (args.r1 or args.bam):
+        parser.error("--work-dir requires --r1 or --bam")
+    if args.read_truth and not (args.r1 or args.bam or args.alignments):
+        parser.error("--read-truth requires --alignments, --r1 or --bam")
     if min(args.threads, args.phase_budget, args.max_span) <= 0 or min(args.cluster_gap, args.mapq_tolerance) < 0:
         parser.error("invalid comparison limits or thread count")
     if args.read_length is not None and args.read_length <= 0:

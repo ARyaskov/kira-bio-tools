@@ -81,6 +81,27 @@ class ValidationTest(unittest.TestCase):
                          (1, 2))
         self.assertEqual(report["classes"]["ALL"]["gt_concordance"], 1)
 
+    def test_insertion_and_substitution_must_be_on_the_same_haplotype(self):
+        self.vcf(self.truth, [(5, "CT", "CAG", "1|0:40:1")])
+        for name, gt, expected in [("cis", "1|0", (1, 2)), ("trans", "0|1", (0, 0))]:
+            with self.subTest(phase=name):
+                self.vcf(self.query, [(5, "C", "CA", "1|0:30:1"), (6, "T", "G", f"{gt}:30:1")])
+                report = self.run_driver(["--query", str(self.query)], output=f"{name}.json")
+                metrics = report["classes"]["ALL"]
+                self.assertEqual((metrics["tp_truth"], metrics["tp_query"]), expected)
+                self.assertEqual(metrics["gt_concordance"], 1 if name == "cis" else None)
+
+    def test_compound_allele_matches_multiple_indels_in_repeats(self):
+        self.vcf(self.truth, [(4, "CCTT", "GAT", "1|0:40:1")])
+        self.vcf(self.query, [(3, "CC", "C", "1|0:30:1"), (5, "C", "G", "1|0:30:1"),
+                              (5, "C", "CA", "1|0:30:1"), (5, "CT", "C", "1|0:30:1"),
+                              (8, "T", "G", "1|0:30:1")])
+        report = self.run_driver(["--query", str(self.query)])
+        metrics = report["classes"]["ALL"]
+        self.assertEqual((metrics["tp_truth"], metrics["tp_query"], metrics["fp"], metrics["fn"]),
+                         (1, 4, 1, 0))
+        self.assertEqual(metrics["gt_concordance"], 1)
+
     def test_haploid_genotype_and_mapping_quality(self):
         self.vcf(self.truth, [(3, "C", "A", "1:40:."), (15, "C", "A", "1:40:.")])
         self.vcf(self.query, [(3, "C", "A", "0/1:30:."), (15, "C", "A", "1:60:.")])
@@ -114,7 +135,7 @@ class ValidationTest(unittest.TestCase):
             self.assertFalse((self.root / "wrong.json").exists())
 
     @unittest.skipUnless(os.environ.get("ACCURACY_KIRA_BT"), "set ACCURACY_KIRA_BT to a built kira-bt")
-    def test_fastq_to_solid_recovers_known_haploid_variant(self):
+    def test_fastq_and_fixed_alignments_recover_known_haploid_variant(self):
         rng = random.Random(32)
         reference = ''.join(rng.choices("ACGT", k=1500))
         pos = 700
@@ -122,8 +143,8 @@ class ValidationTest(unittest.TestCase):
         hap = reference[:pos] + alt + reference[pos + 1:]
         reads = self.root / "r1.fq"
         lengths = 100
-        reads.write_text("".join(f"@r{i}\n{hap[i:i + lengths]}\n+\n{'I' * lengths}\n"
-                                 for i in range(640, 667)))
+        starts = range(640, 667)
+        reads.write_text("".join(f"@r{i}\n{hap[i:i + lengths]}\n+\n{'I' * lengths}\n" for i in starts))
         self.reference.write_text(f">chr1\n{reference}\n")
         self.bed.write_text("chr1\t650\t730\n")
         self.vcf(self.truth, [(pos + 1, reference[pos], alt, "1:50:.")], length=len(reference))
@@ -133,6 +154,76 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(report["classes"]["SNP"]["f1"], 1)
         self.assertEqual(report["classes"]["SNP"]["gt_concordance"], 1)
         self.assertEqual(report["metadata"]["fastq"][0]["lengths"], {"100": 27})
+        sam = self.root / "reads.sam"
+        sam.write_text("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1500\n"
+                       + "".join(f"r{i}\t0\tchr1\t{i+1}\t60\t{lengths}M\t*\t0\t0\t{hap[i:i+lengths]}"
+                                 f"\t{'I' * lengths}\n" for i in starts))
+        origins = self.root / "origins.tsv"
+        origins.write_text("qname\tmate\tchrom\tpos1\tstrand\n"
+                           + "".join(f"r{i}\t0\tchr1\t{i+1}\t+\n" for i in starts))
+        bam_report = self.run_driver(["--bam", str(sam), "--ploidy", "1", "--read-truth", str(origins),
+                                      "--kira-bt", str(Path(os.environ["ACCURACY_KIRA_BT"]).resolve()),
+                                      "--work-dir", str(self.root / "bam")], output="bam.json")
+        self.assertEqual(bam_report["classes"], report["classes"])
+        self.assertEqual(bam_report["mapq"]["outcomes"]["correctly_mapped"], len(starts))
+        self.assertEqual(bam_report["metadata"]["bam"], str(sam.resolve()))
+        self.assertEqual(bam_report["metadata"]["kira_bt_version"], report["metadata"]["kira_bt_version"])
+
+    @unittest.skipUnless(os.environ.get("ACCURACY_KIRA_BT"), "set ACCURACY_KIRA_BT to a built kira-bt")
+    def test_fastq_recovers_diploid_snp_and_indel(self):
+        rng = random.Random(70)
+        reference = "".join(rng.choices("ACGT", k=2500))
+        snp, deleted = 700, 1400
+        alt = "A"
+        alternate = reference[:snp] + alt + reference[snp + 1:deleted] + reference[deleted + 1:]
+        self.reference.write_text(f">chr1\n{reference}\n")
+        intervals = [(650, 750), (1350, 1450)]
+        self.bed.write_text("".join(f"chr1\t{lo}\t{hi}\n" for lo, hi in intervals))
+        self.vcf(self.truth, [(snp + 1, reference[snp], alt, "0/1:50:."),
+                              (deleted, reference[deleted - 1:deleted + 1], reference[deleted - 1], "0/1:50:.")],
+                 length=len(reference))
+        reads = self.root / "r1.fq"
+        reads.write_text("".join(f"@r{haplotype}_{i}\n{seq[i:i+100]}\n+\n{'I' * 100}\n"
+                                 for haplotype, seq in enumerate((reference, alternate))
+                                 for lo, _ in intervals for i in range(lo - 7, lo + 20)))
+        report = self.run_driver(["--r1", str(reads), "--ploidy", "2", "--read-length", "100",
+                                  "--kira-bt", str(Path(os.environ["ACCURACY_KIRA_BT"]).resolve()),
+                                  "--work-dir", str(self.root / "solid")])
+        for kind in ("SNP", "INDEL"):
+            self.assertEqual(report["classes"][kind]["f1"], 1)
+            self.assertEqual(report["classes"][kind]["gt_concordance"], 1)
+
+
+    @unittest.skipUnless(os.environ.get("ACCURACY_KIRA_BT"), "set ACCURACY_KIRA_BT to a built kira-bt")
+    def test_cis_deletion_and_adjacent_snp_compete_with_simple_deletion(self):
+        rng = random.Random(70)
+        reference = "".join(rng.choices("ACGT", k=2500))
+        self.assertEqual(reference[700:702], "GG")
+        alternate = reference[:700] + "A" + reference[702:]
+        self.reference.write_text(f">chr1\n{reference}\n")
+        self.bed.write_text("chr1\t650\t750\n")
+        for label, quality, expected in [("compound", "I", "A"), ("low", "!", "G")]:
+            with self.subTest(label=label):
+                self.vcf(self.truth, [(701, "GG", expected, "0/1:50:.")], length=len(reference))
+                reads = self.root / f"{label}.fq"
+                with reads.open("w") as out:
+                    for h, seq in enumerate((reference, alternate)):
+                        for i in range(643, 670):
+                            quals = list("I" * 100)
+                            if h:
+                                quals[700 - i] = quality
+                            out.write(f"@r{h}_{i}\n{seq[i:i+100]}\n+\n{''.join(quals)}\n")
+                report = self.run_driver(["--r1", str(reads), "--ploidy", "2",
+                                          "--kira-bt", str(Path(os.environ["ACCURACY_KIRA_BT"]).resolve()),
+                                          "--work-dir", str(self.root / label)], output=label + ".json")
+                self.assertEqual(report["classes"]["ALL"]["f1"], 1)
+                self.assertEqual(report["classes"]["ALL"]["gt_concordance"], 1)
+                calls = (self.root / label / "solid.vcf").read_text().splitlines()
+                variants = [line.split("\t") for line in calls if not line.startswith("#")]
+                self.assertEqual(len(variants), 1)
+                sample = dict(zip(variants[0][8].split(":"), variants[0][9].split(":")))
+                self.assertEqual(sample["AD"], "27,27")
+                self.assertEqual(len(sample["PL"].split(",")), 3)
 
 
 if __name__ == "__main__":
