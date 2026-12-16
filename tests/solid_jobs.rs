@@ -372,3 +372,71 @@ fn paired_jobs_reject_missing_changed_and_unexpected_ploidy_files() {
     );
     assert_eq!(fs::read_dir(pileup.join("results")).unwrap().count(), 0);
 }
+
+#[test]
+fn solid_gvcf_keeps_reference_blocks_across_window_and_job_boundaries() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let jobs = dir.join("gvcf-jobs");
+    let run = || {
+        let mut command = fixture.solid_command("12");
+        command.args(["-g", "1,10", "-Ov"]);
+        command
+    };
+    let whole = run().output().unwrap();
+    assert!(
+        whole.status.success(),
+        "{}",
+        String::from_utf8_lossy(&whole.stderr)
+    );
+    let vcf = String::from_utf8(whole.stdout).unwrap();
+    let mut across = 0;
+    let mut last_end = 0;
+    let mut last_chrom = "";
+    let mut variants = 0;
+    for line in vcf.lines().filter(|line| !line.starts_with('#')) {
+        let cols: Vec<_> = line.split('\t').collect();
+        let pos = cols[1].parse::<usize>().unwrap();
+        assert!(cols[0] != last_chrom || pos > last_end, "{line}");
+        last_chrom = cols[0];
+        last_end = pos;
+        if cols[4] == "<NON_REF>" {
+            let info = |key: &str| {
+                cols[7]
+                    .split(';')
+                    .find_map(|field| field.strip_prefix(key))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            last_end = info("END=");
+            assert!(last_end >= pos);
+            assert_eq!(cols[9], format!("0/0:{}", info("MIN_DP=")));
+            if pos <= BOUNDARY && last_end > BOUNDARY {
+                across += 1;
+            }
+        } else {
+            variants += 1;
+        }
+    }
+    assert_eq!(across, 2, "{vcf}");
+    assert_eq!(variants, 4, "{vcf}");
+    let windowed = run()
+        .args(["--window-mb", "1", "-o", "-"])
+        .output()
+        .unwrap();
+    assert_eq!(windowed.stdout, vcf.as_bytes());
+    require_success(
+        run()
+            .args(["--window-mb", "1", "--export-jobs"])
+            .arg(&jobs)
+            .output()
+            .unwrap(),
+    );
+    for index in ["0", "1"] {
+        require_success(worker(&jobs, &fixture.reference, index));
+    }
+    let collected = dir.join("joined.g.vcf");
+    require_success(collect(&jobs, &collected));
+    assert_eq!(fs::read_to_string(collected).unwrap(), vcf);
+}

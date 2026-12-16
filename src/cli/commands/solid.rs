@@ -1,5 +1,6 @@
+use super::solid_output::SolidOutput;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -23,7 +24,6 @@ use kira_ls_aligner::index::{Index, IndexConfig};
 use kira_ls_aligner::io::read_reference;
 
 /// Fused align → sort/markdup → mpileup → call pipeline in a single process.
-/// Records flow in memory between stages; only the output VCF touches disk.
 pub fn cmd_solid(args: SolidArgs) -> Result<()> {
     if let Some(dir) = &args.export_jobs {
         anyhow::ensure!(
@@ -36,6 +36,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             dir.display()
         );
     }
+    let mut out = SolidOutput::new(&args, &args.output)?;
     let call_cfg = build_call_config(&args)?;
     eprintln!(
         "[KIRA_SOLID] fused pipeline: align -> sort/markdup -> mpileup{}",
@@ -63,6 +64,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             &mp_args,
             &sample,
             call_cfg.as_ref(),
+            out,
         );
     }
 
@@ -104,7 +106,6 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             Ok(())
         })
         .context("alignment")?;
-    finish_report(report, model)?;
     if compact {
         records.shrink_to_fit();
     }
@@ -167,9 +168,6 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         .collect();
     let bam = BamReader::from_parts(live, header, vec![sample], ref_names);
 
-    // ── 7. mpileup (→ call) → VCF (the only disk write) ─────────────────────
-    let mut out =
-        BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let t = std::time::Instant::now();
     let fasta = load_fasta(&args.aligner_ref)?;
     run_pileup(
@@ -180,7 +178,9 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         lengths.mean(),
         &mut out,
     )?;
-    out.flush().context("flush VCF")?;
+    out.finish()?;
+    SolidOutput::index(&args, &args.output)?;
+    finish_report(report, model, &mp_args, aligned as u64)?;
     eprintln!(
         "[KIRA_SOLID] mpileup{} -> {} in {:.1}s",
         if call_cfg.is_some() { "+call" } else { "" },
@@ -207,6 +207,12 @@ fn alignment_report(
         path != &args.output && !path.try_exists()?,
         "alignment report needs a new, separate output file"
     );
+    if let Some(ext) = &args.write_index {
+        anyhow::ensure!(
+            path != std::path::Path::new(&format!("{}.{}", args.output.display(), ext)),
+            "pipeline report must be separate from the output index"
+        );
+    }
     let contigs: Vec<_> = index.reference.sequences.iter().enumerate().map(|(id, seq)| {
         let bases = index.ref_bases(id);
         Ok(json!({"name":seq.name, "length":bases.len(), "sha256":hex_digest(&Sha256::digest(bases))?}))
@@ -224,7 +230,41 @@ fn alignment_report(
         .collect();
     let mut alt: Vec<_> = cfg.alt_contigs.iter().flat_map(|a| a.iter()).collect();
     alt.sort();
+    let mut inputs = serde_json::Map::new();
+    for (name, path) in [
+        ("reference", Some(&args.aligner_ref)),
+        ("r1", Some(&args.aligner_r1)),
+        ("r2", args.aligner_r2.as_ref()),
+        ("index", args.aligner_index.as_ref()),
+        (
+            "ploidy",
+            args.call_ploidy_file.as_ref().filter(|_| args.call),
+        ),
+    ] {
+        if let Some(path) = path {
+            anyhow::ensure!(
+                path.is_file(),
+                "pipeline checksums require regular input files: {}",
+                path.display()
+            );
+            let file = File::open(path).with_context(|| format!("hash {}", path.display()))?;
+            inputs.insert(
+                name.to_owned(),
+                json!(super::solid_jobs::fingerprint_file(file)?),
+            );
+        }
+    }
     let settings = json!({
+        "input_sha256":inputs,
+        "mark_duplicates":args.bam_markdup, "sample":sample_name(args), "read_group":read_group(args),
+        "pileup":{"min_mq":args.mpileup_min_mq, "min_bq":args.mpileup_min_bq,
+            "max_depth":args.mpileup_max_depth,"nm_weight":args.mpileup_nm_weight,
+            "indel_realign":args.mpileup_indel_realign,"annotate":args.mpileup_annotate,
+            "variants_only":args.mpileup_variants_only && args.gvcf.is_none()},
+        "caller":{"enabled":args.call,"legacy":args.legacy_call,"consensus":args.call_consensus,
+            "prior":args.call_prior,"ploidy":args.call_ploidy,"annotate":args.call_annotate},
+        "output":{"format":args.output_type.as_deref().unwrap_or("v"),"index":args.write_index,"gvcf":args.gvcf},
+        "window_mb":args.window_mb,
         "contigs":contigs, "alt_contigs":alt,
         "short":[index.short.k,index.short.w,index.short.max_occ],
         "long":index.has_long_table().then_some([index.long.k,index.long.w,index.long.max_occ]),
@@ -245,8 +285,22 @@ fn alignment_report(
 fn finish_report(
     report: Report,
     model: kira_ls_aligner::pipeline::pairing::PairedConfig,
+    mp: &MpileupArgs,
+    alignments: u64,
 ) -> Result<()> {
     if let Some((path, mut data)) = report {
+        data["alignment_records"] = alignments.into();
+        if let Some(counts) = &mp.observations {
+            use std::sync::atomic::Ordering::Relaxed;
+            let raw = counts.raw.load(Relaxed);
+            let usable = counts.usable.load(Relaxed);
+            data["observations"] = serde_json::json!({
+                "after_read_filters": raw, "usable_bases": usable,
+                "discarded_low_quality_or_ambiguous": raw - usable
+            });
+        } else {
+            data["stage"] = "export".into();
+        }
         if model.is_paired() {
             data["insert_model"] = serde_json::json!({"min":model.insert_min,"max":model.insert_max,"mean":model.insert_mean,"sd":model.insert_sd,"fitted":model.estimator_locked});
         }
@@ -429,7 +483,7 @@ pub(super) fn build_call_config(args: &SolidArgs) -> Result<Option<CallConfig>> 
         } else {
             CallMode::Multiallelic
         },
-        variants_only: args.mpileup_variants_only,
+        variants_only: args.mpileup_variants_only && args.gvcf.is_none(),
         emit_gq,
         emit_gp,
         hide_pl: !tags.fmt_pl,
@@ -470,7 +524,7 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
         "--max-depth".to_string(),
         args.mpileup_max_depth.to_string(),
     ];
-    if args.mpileup_variants_only {
+    if args.mpileup_variants_only && args.gvcf.is_none() {
         argv.push("--variants-only".to_string());
     }
     if args.mpileup_min_mq > 0 {
@@ -490,6 +544,12 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
 
 fn configured_pileup(args: &SolidArgs, config: Option<&CallConfig>) -> Result<MpileupArgs> {
     let mut mp = build_mpileup_args(args)?;
+    if args.gvcf.is_some() {
+        mp.annotate.push("DP".to_owned());
+    }
+    if args.aligner_report.is_some() && args.export_jobs.is_none() {
+        mp.observations = Some(Default::default());
+    }
     if args.call && args.legacy_call {
         mp.annotate.push("PL".to_string());
     }
@@ -515,6 +575,7 @@ fn run_windowed(
     mp_args: &MpileupArgs,
     sample: &str,
     call_cfg: Option<&CallConfig>,
+    mut out: SolidOutput,
 ) -> Result<()> {
     use super::solid_windows::resolve_tmpdir;
 
@@ -551,13 +612,13 @@ fn run_windowed(
     };
     let mut batch_records: Vec<RecordBuf> = Vec::new();
     let mut total: u64 = 0;
-    {
+    let model = {
         let hdr = &header;
         let spiller_ref = &mut spiller;
         let batch_buf = &mut batch_records;
         let total_ref = &mut total;
         let lengths_ref = &mut lengths;
-        let model = aligner
+        aligner
             .align_streaming_with_model(index, reads, move |batch| {
                 // Spilled as produced; only one batch is ever resident.
                 batch_buf.clear();
@@ -586,9 +647,8 @@ fn run_windowed(
                 }
                 Ok(())
             })
-            .context("alignment")?;
-        finish_report(report, model)?;
-    }
+            .context("alignment")?
+    };
     drop(batch_records);
     let unplaced = spiller.unplaced_records();
     let mean_read_len = lengths.mean();
@@ -626,12 +686,11 @@ fn run_windowed(
             std::fs::rename(entry.path(), dir.join(entry.file_name()))?;
         }
         std::fs::rename(scratch.join("manifest.json"), dir.join("manifest.json"))?;
+        finish_report(report, model, mp_args, total)?;
         eprintln!("[KIRA_SOLID] exported jobs to {}", dir.display());
         return Ok(());
     }
 
-    let mut out =
-        BufWriter::with_capacity(1 << 20, File::create(&args.output).context("create VCF")?);
     let t = std::time::Instant::now();
     write_windowed_vcf(
         args,
@@ -643,7 +702,9 @@ fn run_windowed(
         None,
         &mut out,
     )?;
-    out.flush().context("flush VCF")?;
+    out.finish()?;
+    SolidOutput::index(args, &args.output)?;
+    finish_report(report, model, mp_args, total)?;
     eprintln!(
         "[KIRA_SOLID] called {} window(s) -> {} in {:.1}s",
         windows.len(),

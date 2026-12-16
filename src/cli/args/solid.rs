@@ -16,7 +16,7 @@ pub struct SolidArgs {
     #[arg(
         long,
         value_name = "JSON",
-        help = "Write alignment provenance and insert model to a new file"
+        help = "Write pipeline settings, input checksums and observation counts to a new JSON file"
     )]
     #[serde(skip)]
     pub aligner_report: Option<PathBuf>,
@@ -170,14 +170,31 @@ pub struct SolidArgs {
     )]
     pub export_jobs: Option<PathBuf>,
 
-    /// Output VCF path — the only artifact written to disk.
+    #[arg(short = 'O', long, value_parser = ["v", "z", "b"], help = "Output format (v VCF, z BGZF VCF, b BCF)")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_type: Option<String>,
+
+    #[arg(short = 'W', long, num_args = 0..=1, default_missing_value = "csi", value_parser = ["csi", "tbi"], help = "Index compressed output after writing")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_index: Option<String>,
+
+    #[arg(
+        short = 'g',
+        long,
+        value_name = "INT[,INT...]",
+        conflicts_with = "mpileup_variants_only",
+        help = "Group covered reference sites by minimum depth thresholds"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvcf: Option<String>,
+
     #[arg(
         short = 'o',
-        long = "output",
-        value_name = "VCF",
-        required = false,
-        required_unless_present = "export_jobs",
-        default_value_if("export_jobs", clap::builder::ArgPredicate::IsPresent, "calls.vcf")
+        long,
+        value_name = "FILE",
+        default_value = "-",
+        default_value_if("export_jobs", clap::builder::ArgPredicate::IsPresent, "calls.vcf"),
+        help = "Output file or - for stdout"
     )]
     pub output: PathBuf,
 }

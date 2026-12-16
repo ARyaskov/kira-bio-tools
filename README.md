@@ -267,7 +267,10 @@ Commands: `query`, `cnv`.
   call. The default mode holds alignments in memory.
 
   Required inputs are `--aligner-ref <REF>` and `--aligner-r1 <R1>`. Use
-  `-o/--output <VCF>` for a local run or `--export-jobs <DIR>` to export jobs.
+  `-o FILE` for a local file (default stdout) or `--export-jobs DIR` to export jobs.
+  Select VCF with `-Ov` (default), BGZF VCF with `-Oz` or BCF with `-Ob`.
+  Add `-W` for CSI or `-W=tbi` for a BGZF VCF tabix index. Exported jobs
+  apply these options at collection. Workers produce uncompressed VCF shards.
 
   Aligner stage: `--aligner-r2`, `--aligner-index`, `--aligner-rg`,
   `--aligner-insert-size`, `--aligner-batch`.
@@ -279,8 +282,14 @@ Commands: `query`, `cnv`.
   emitted), `--mpileup-max-depth`, `--mpileup-min-mq` (default 0),
   `--mpileup-min-bq` (default 13), `--mpileup-nm-weight` and
   `--mpileup-indel-realign` (the `mpileup` extensions below, off by default).
-  `--mpileup-variants-only` is on in this build and cannot currently be
-  switched off, so ref-only positions are always skipped.
+  Output defaults to variants only. Use `-g 1,5,15` to include covered reference
+  sites as gVCF blocks split by depth, genotype, gaps and variant spans.
+  Sites below the first threshold retain their individual fields.
+
+  `--aligner-report report.json` records SHA-256 input checksums, pipeline
+  settings and counts of usable and rejected bases after read filtering.
+  It reads regular input files once more for checksums. Job export reports
+  stop before pileup and omit the base counts.
 
   Call stage: `--call` enables it (off by default, since it changes what the
   output VCF means), `--call-ploidy <0|1|2>`, `--call-ploidy-file`,

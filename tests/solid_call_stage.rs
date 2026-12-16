@@ -593,3 +593,141 @@ fn solid_likelihoods_match_bcftools_on_the_same_alignments() {
         assert_eq!(query("out.vcf"), expected);
     }
 }
+
+#[test]
+fn solid_pipeline_reports_input_checksums_and_rejected_bases() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let input = path.join("r1.fq");
+    let reads = std::fs::read_to_string(&input)
+        .unwrap()
+        .replacen("IIIIIIII", "!!!!!!!!", 1);
+    std::fs::write(input, &reads).unwrap();
+    let expected = mixed_calls(path, &[], false);
+    for (window, name) in [("0", "whole.json"), ("1", "windowed.json")] {
+        let actual = mixed_calls(
+            path,
+            &["--aligner-report", name, "--window-mb", window],
+            false,
+        );
+        assert_eq!(actual, expected);
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join(name)).unwrap()).unwrap();
+        let settings = &report["settings"];
+        assert_eq!(
+            settings["input_sha256"]["r1"],
+            Sha256::digest(reads.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join("")
+        );
+        assert_eq!(settings["pileup"]["min_bq"], 13);
+        assert_eq!(settings["caller"]["enabled"], true);
+        let counts = &report["observations"];
+        let rejected = counts["discarded_low_quality_or_ambiguous"]
+            .as_u64()
+            .unwrap();
+        assert!(rejected >= 8);
+        assert_eq!(
+            counts["after_read_filters"],
+            counts["usable_bases"].as_u64().unwrap() + rejected
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires bcftools"]
+fn solid_compressed_outputs_and_indexes_support_bcftools_region_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    mixed_depth_fixture(path);
+    let query = |file: &str| {
+        let result = std::process::Command::new(
+            std::env::var_os("BCFTOOLS").unwrap_or_else(|| "bcftools".into()),
+        )
+        .current_dir(path)
+        .args([
+            "query",
+            "-r",
+            "chrT:450-1050",
+            "-f",
+            "%POS\t%REF\t%ALT\t%END\t%MIN_DP[\t%GT\t%DP]\n",
+            file,
+        ])
+        .output()
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let mut baseline = None;
+    for (kind, index, file) in [
+        ("-Oz", "tbi", "out.vcf.gz"),
+        ("-Ob", "csi", "out.bcf"),
+        ("-Oz", "csi", "other.vcf.gz"),
+    ] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+            .current_dir(path)
+            .args([
+                "solid",
+                "--aligner-ref",
+                "ref.fa",
+                "--aligner-r1",
+                "r1.fq",
+                "--call",
+                "-t",
+                "2",
+                "--call-ploidy",
+                "1",
+                "-g",
+                "1,8",
+                "-o",
+                file,
+                kind,
+                "-W",
+                index,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(path.join(format!("{file}.{index}")).is_file());
+        let records = query(file);
+        assert!(
+            records.contains("<NON_REF>") && records.contains("\n1001\t"),
+            "{records}"
+        );
+        assert!(!records.contains("0/0"));
+        assert_eq!(&records, baseline.get_or_insert_with(|| records.clone()));
+    }
+}
+
+#[test]
+fn solid_rejects_invalid_output_options_before_alignment() {
+    for (opts, message) in [
+        (&["-W", "csi", "-Oz"][..], "requires an output file"),
+        (&["-o", "file.bcf", "-Ob", "-W", "tbi"], "TBI requires"),
+        (&["-o", "file.vcf", "-W"], "requires -Oz"),
+        (&["-g", "3,3"], "strictly increasing"),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bt"))
+            .args(["solid", "--aligner-ref", "absent", "--aligner-r1", "absent"])
+            .args(opts)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+}

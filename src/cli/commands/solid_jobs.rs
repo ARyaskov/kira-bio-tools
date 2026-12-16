@@ -16,6 +16,7 @@ use crate::cli::args::SolidArgs;
 use crate::threads;
 
 use super::solid::{PileupRange, build_call_config, run_exported_contig, write_exported_pileup};
+use super::solid_output::SolidOutput;
 use super::solid_windows::SpilledWindow;
 
 #[path = "solid_alignment_jobs.rs"]
@@ -619,7 +620,7 @@ fn fingerprint_fai(reference: &Path) -> Result<Option<String>> {
     .with_context(|| format!("fingerprint reference index {}", Path::new(&path).display()))
 }
 
-fn fingerprint_file(mut file: File) -> Result<String> {
+pub(super) fn fingerprint_file(mut file: File) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
     loop {
@@ -981,20 +982,21 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
-    {
-        let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
-        write_collected(root, &mut writer)?;
-        writer.flush().context("flush collected VCF")?;
+    if output == Path::new("-") {
+        write_collected(root, output)?;
+        return Ok(());
     }
+    let temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
+    let args = write_collected(root, temp.path())?;
     temp.as_file().sync_all().context("sync collected VCF")?;
     temp.persist_noclobber(output)
         .with_context(|| format!("publish collected VCF {}", output.display()))?;
-    Ok(())
+    SolidOutput::index(&args, output)
 }
 
-fn write_collected(root: &Path, writer: &mut impl Write) -> Result<()> {
+fn write_collected(root: &Path, output: &Path) -> Result<SolidArgs> {
     let (manifest, sam_header, _) = load_jobs(root)?;
+    let mut writer = SolidOutput::new(&manifest.settings, output)?;
     for task in 0..manifest.jobs.len() {
         ensure!(
             result_exists(&result_path(root, task))?,
@@ -1024,10 +1026,11 @@ fn write_collected(root: &Path, writer: &mut impl Write) -> Result<()> {
                 "header of solid job {task} differs from job 0"
             );
         }
-        copy_vcf_records::<false>(&mut reader, writer, name, job.range)
+        copy_vcf_records::<false>(&mut reader, &mut writer, name, job.range)
             .with_context(|| format!("collect solid job {task}"))?;
     }
-    Ok(())
+    writer.finish()?;
+    Ok(manifest.settings)
 }
 
 const MAX_VCF_HEADER_BYTES: usize = 16 << 20;

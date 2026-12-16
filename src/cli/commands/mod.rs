@@ -22,6 +22,7 @@ pub mod solid;
 mod solid_alignment;
 mod solid_fastq;
 pub mod solid_jobs;
+mod solid_output;
 pub mod solid_records;
 mod solid_sort;
 mod solid_window_archive;

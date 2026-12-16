@@ -927,32 +927,11 @@ fn validate_result(
 }
 
 fn verify_collected(root: &Path, output: &Path) -> Result<()> {
-    struct Verify(BufReader<File>);
-
-    impl Write for Verify {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let expected = self.0.fill_buf()?;
-            let count = bytes.len().min(expected.len());
-            if expected[..count] != bytes[..count] {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "different VCF content",
-                ));
-            }
-            self.0.consume(count);
-            Ok(count)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut output = Verify(BufReader::new(File::open(output)?));
-    write_collected(root, &mut output)?;
+    let expected = NamedTempFile::new()?;
+    write_collected(root, expected.path())?;
     ensure!(
-        output.0.fill_buf()?.is_empty(),
-        "unexpected data at the end of the VCF"
+        same_bytes(expected.as_file(), &File::open(output)?)?,
+        "different VCF content"
     );
     Ok(())
 }

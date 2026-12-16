@@ -35,11 +35,20 @@ pub(crate) enum PileupOutput {
     Call(Box<crate::call::CallConfig>),
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ObservationCounts {
+    pub raw: std::sync::atomic::AtomicU64,
+    pub usable: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
 pub struct MpileupArgs {
     #[arg(skip)]
     pub(crate) stage: PileupOutput,
+
+    #[arg(skip)]
+    pub(crate) observations: Option<ObservationCounts>,
 
     #[arg(long = "help", action = clap::ArgAction::Help, help = "Print help")]
     pub help: Option<bool>,

@@ -590,3 +590,44 @@ fn report_identifies_reference_and_captured_settings() {
     );
     assert!(!cmd.output().unwrap().status.success());
 }
+
+#[test]
+fn solid_gvcf_excludes_the_entire_deletion_and_preserves_shallow_sites() {
+    let fixture = Fixture::with_boundary_deletion();
+    let run = |window| {
+        require_success(
+            fixture
+                .command(window, "12")
+                .args(["-g", "10"])
+                .output()
+                .unwrap(),
+        )
+        .stdout
+    };
+    let bytes = run("0");
+    assert_eq!(bytes, run("1"));
+    let vcf = std::str::from_utf8(&bytes).unwrap();
+    let mut deletion = false;
+    let mut shallow = false;
+    let mut blocks = 0;
+    for line in vcf.lines().filter(|s| !s.starts_with('#')) {
+        let cols: Vec<_> = line.split('\t').collect();
+        let pos: usize = cols[1].parse().unwrap();
+        if cols[4] == "T" && cols[3] == "TGCC" && pos == BOUNDARY {
+            deletion = true;
+            continue;
+        }
+        let end = cols[7]
+            .split(';')
+            .find_map(|v| v.strip_prefix("END="))
+            .map(|v| v.parse().unwrap())
+            .unwrap_or(pos);
+        assert!(end < BOUNDARY || pos > BOUNDARY + 3, "{line}");
+        if cols[4] == "<NON_REF>" {
+            blocks += 1;
+        } else if cols[4] == "." {
+            shallow |= cols[7].contains("MIN_DP=") && cols[8].contains("AD");
+        }
+    }
+    assert!(deletion && shallow && blocks > 0, "{vcf}");
+}

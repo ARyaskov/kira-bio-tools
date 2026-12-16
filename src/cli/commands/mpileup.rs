@@ -570,6 +570,7 @@ fn engine_opts(args: &MpileupArgs, min_mq: u8, min_bq: u8, skip_indels: bool) ->
         o.delta_bq = args.delta_bq.map(clamp);
         o.max_depth = args.max_depth.filter(|&depth| depth > 0);
     }
+    o.emit_covered |= args.observations.is_some();
     o
 }
 
@@ -1337,6 +1338,7 @@ fn run_prepared<W: Write>(
     // does not depend on the thread count.
     let pos_filter = if read_source.is_none()
         && args.variants_only
+        && args.observations.is_none()
         && gvcf_blocker.is_none()
         && engine.max_depth.is_none()
     {
@@ -1802,7 +1804,7 @@ fn run_parallel<W: Write>(
     // The skip-list normally comes from the pre-scan; build it here only when
     // BAQ was off and reference-only sites are dropped anyway.
     let pos_filter = pos_filter.or_else(|| {
-        if !ctx.args.variants_only {
+        if !ctx.args.variants_only || ctx.args.observations.is_some() {
             return None;
         }
         ctx.fasta.map(|fa| {
@@ -2353,6 +2355,13 @@ fn emit_site(
     let pos1 = site.pos as u64 + 1;
     if !ctx.in_regions(chr, pos1) {
         return Ok(());
+    }
+    if let Some(counts) = &args.observations {
+        use std::sync::atomic::Ordering::Relaxed;
+        for sample in &site.per_sample {
+            counts.raw.fetch_add(u64::from(sample.raw_depth), Relaxed);
+            counts.usable.fetch_add(u64::from(sample.depth), Relaxed);
+        }
     }
     if args.bcftools_layout() {
         emit_site_bcftools(site, overlapping_reads, ctx, chr, pos1, out);

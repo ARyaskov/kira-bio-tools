@@ -40,6 +40,10 @@ struct GvcfBlock {
 
 impl GvcfBlocker {
     pub fn from_spec(spec: &str) -> Result<Self> {
+        Self::parse_bins(spec).map(Self::new)
+    }
+
+    pub(crate) fn parse_bins(spec: &str) -> Result<Vec<u32>> {
         let bins = spec
             .split(',')
             .map(|value| value.parse::<u32>().map_err(anyhow::Error::from))
@@ -48,7 +52,7 @@ impl GvcfBlocker {
             !bins.is_empty() && bins.windows(2).all(|pair| pair[0] < pair[1]),
             "gVCF depth thresholds must be strictly increasing"
         );
-        Ok(Self::new(bins))
+        Ok(bins)
     }
     pub fn new(bins: Vec<u32>) -> Self {
         let mut b = bins;

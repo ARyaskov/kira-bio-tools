@@ -200,6 +200,7 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
         args.aligner_report.is_none(),
         "--aligner-report is only available for local solid runs"
     );
+    super::SolidOutput::new(&args, &args.output)?;
     solid::build_call_config(&args)?;
     solid::build_mpileup_args(&args)?;
     let r2 = args
