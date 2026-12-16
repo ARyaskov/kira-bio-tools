@@ -1,6 +1,32 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+use crate::bam::baq::NmWeight;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum IndelRealignment {
+    Off,
+    Ins,
+    All,
+}
+
+impl IndelRealignment {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ins => "ins",
+            Self::All => "all",
+        }
+    }
+
+    pub(crate) fn confirms(self, insertion: bool) -> bool {
+        matches!(self, Self::All) || (insertion && matches!(self, Self::Ins))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) enum PileupOutput {
     #[default]
@@ -119,7 +145,7 @@ pub struct MpileupArgs {
     /// suspects): `off`, `auto`, or `FULL,SLOPE`. A kira extension, off by
     /// default. `KIRA_NM_WEIGHT` sets it when the flag is absent.
     #[arg(long = "nm-weight", env = "KIRA_NM_WEIGHT", default_value = "off")]
-    pub nm_weight: String,
+    pub nm_weight: NmWeight,
 
     /// Require more support for short indels inside homopolymer/STR tracts and
     /// lower their quality by run length. A kira extension, off by default.
@@ -134,10 +160,10 @@ pub struct MpileupArgs {
         env = "KIRA_INDEL_REALIGN",
         default_value = "off"
     )]
-    pub indel_realign: String,
+    pub indel_realign: IndelRealignment,
 
     /// Recover indels the aligner hid as mismatches by local assembly in active
-    /// regions; records may need sorting afterwards. A kira extension.
+    /// regions. A kira extension.
     #[arg(long = "assemble")]
     pub assemble: bool,
 

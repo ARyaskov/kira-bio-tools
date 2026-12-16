@@ -258,6 +258,24 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
         .as_object_mut()
         .unwrap()
         .remove("parameters_sha256");
+    for (field, value, diagnostic) in [
+        ("mpileup_nm_weight", "3,NaN", "finite nonnegative numbers"),
+        ("mpileup_indel_realign", "typo", "unknown variant"),
+    ] {
+        let mut malformed = manifest.clone();
+        malformed["settings"][field] = value.into();
+        fs::write(
+            legacy.join("manifest.json"),
+            serde_json::to_vec(&malformed).unwrap(),
+        )
+        .unwrap();
+        let result = worker(&legacy, &fixture.reference, "0");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+    assert_eq!(fs::read_dir(legacy.join("results")).unwrap().count(), 0);
+    manifest["settings"]["mpileup_nm_weight"] = "0".into();
     fs::write(
         legacy.join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),

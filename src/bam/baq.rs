@@ -192,39 +192,97 @@ thread_local! {
     pub(super) static NM_PROFILE: std::cell::Cell<Option<NmProfile>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn init_nm_profile(spec: &str, median_len: usize) {
-    NM_PROFILE.set(nm_profile(spec, median_len));
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "cli", serde(try_from = "String", into = "String"))]
+pub struct NmWeight(NmWeightMode);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NmWeightMode {
+    Off,
+    Auto,
+    Custom { full: f32, slope: f32 },
 }
 
-pub(crate) fn nm_profile(spec: &str, median_len: usize) -> Option<NmProfile> {
-    match spec.trim() {
-        "" | "off" | "0" => None,
-        s if s != "auto" && s.contains(',') => {
-            let mut it = s.split(',');
-            let full: f32 = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(3.0);
-            let slope: f32 = it
-                .next()
-                .and_then(|x| x.trim().parse().ok())
-                .unwrap_or(0.12);
-            let rl = median_len.max(1) as f32;
-            Some(NmProfile {
-                full_rate: full / rl,
-                slope: slope * rl,
+impl NmWeight {
+    pub const OFF: Self = Self(NmWeightMode::Off);
+
+    pub(crate) fn profile(self, read_len: usize) -> Option<NmProfile> {
+        match self.0 {
+            NmWeightMode::Off => None,
+            NmWeightMode::Auto if (1..=320).contains(&read_len) => Some(NmProfile {
+                full_rate: 0.02,
+                slope: 18.0,
                 floor: 0.12,
-            })
-        }
-        _ => {
-            if median_len == 0 || median_len > 320 {
-                None
-            } else {
+            }),
+            NmWeightMode::Auto => None,
+            NmWeightMode::Custom { full, slope } => {
+                let len = read_len.max(1) as f32;
                 Some(NmProfile {
-                    full_rate: 0.02,
-                    slope: 18.0,
+                    full_rate: full / len,
+                    slope: (slope * len).min(f32::MAX),
                     floor: 0.12,
                 })
             }
         }
     }
+}
+
+impl std::str::FromStr for NmWeight {
+    type Err = anyhow::Error;
+
+    fn from_str(spec: &str) -> anyhow::Result<Self> {
+        match spec.trim() {
+            "" | "off" | "0" => Ok(Self::OFF),
+            "auto" => Ok(Self(NmWeightMode::Auto)),
+            value => {
+                let pair = value.split_once(',').and_then(|(full, slope)| {
+                    Some((
+                        full.trim().parse::<f32>().ok()?,
+                        slope.trim().parse::<f32>().ok()?,
+                    ))
+                });
+                if let Some((full, slope)) = pair
+                    && [full, slope].iter().all(|v| v.is_finite() && *v >= 0.0)
+                {
+                    Ok(Self(NmWeightMode::Custom { full, slope }))
+                } else {
+                    anyhow::bail!(
+                        "expected off, auto, or FULL,SLOPE with two finite nonnegative numbers"
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for NmWeight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            NmWeightMode::Off => f.write_str("off"),
+            NmWeightMode::Auto => f.write_str("auto"),
+            NmWeightMode::Custom { full, slope } => write!(f, "{full},{slope}"),
+        }
+    }
+}
+
+impl TryFrom<String> for NmWeight {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> anyhow::Result<Self> {
+        value.parse()
+    }
+}
+
+impl From<NmWeight> for String {
+    fn from(value: NmWeight) -> Self {
+        value.to_string()
+    }
+}
+
+pub fn init_nm_profile(spec: &str, read_len: usize) -> anyhow::Result<()> {
+    NM_PROFILE.set(spec.parse::<NmWeight>()?.profile(read_len));
+    Ok(())
 }
 
 /// NM-aware quality down-weighting (rate-based). Reads whose mismatch rate vs the local reference

@@ -145,7 +145,7 @@ fn repeated_baq_runs_isolate_reference_and_nm_profile() {
             (&mismatches, "0,0.5", 4),
         ] {
             let mut batch = [read.clone(), read.clone()];
-            apply_hmm_baq_to_reads_masked(&mut batch, &names, fasta, None, profile, false);
+            apply_hmm_baq_to_reads_masked(&mut batch, &names, fasta, None, profile, false).unwrap();
             for actual in batch {
                 assert_eq!(actual.qual(), &[quality; 20], "{profile}");
             }

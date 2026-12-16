@@ -374,7 +374,7 @@ fn run_pileup<W: Write>(
 }
 
 pub(super) fn nm_weight_enabled(args: &SolidArgs) -> bool {
-    !matches!(args.mpileup_nm_weight.trim(), "" | "off" | "0")
+    args.mpileup_nm_weight != crate::bam::baq::NmWeight::OFF
 }
 
 #[derive(Default)]
@@ -480,9 +480,9 @@ pub(super) fn build_mpileup_args(args: &SolidArgs) -> Result<MpileupArgs> {
     argv.push("--min-BQ".to_string());
     argv.push(args.mpileup_min_bq.to_string());
     argv.push("--nm-weight".to_string());
-    argv.push(args.mpileup_nm_weight.clone());
+    argv.push(args.mpileup_nm_weight.to_string());
     argv.push("--indel-realign".to_string());
-    argv.push(args.mpileup_indel_realign.clone());
+    argv.push(args.mpileup_indel_realign.as_str().to_string());
     // run_mpileup_from_bams ignores `inputs`; satisfy the required positional.
     argv.push("<mem>".to_string());
     MpileupArgs::try_parse_from(&argv).context("assemble mpileup args")

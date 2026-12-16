@@ -1,4 +1,4 @@
-use crate::bam::baq::{self, NmProfile};
+use crate::bam::baq::{self, NmProfile, NmWeight};
 use crate::bam::pileup::{
     LiveRead, SampleResolver, build_live_from_bam_with, build_live_from_cram_with,
 };
@@ -54,7 +54,7 @@ pub fn apply_hmm_baq_to_reads(
     ref_names: &[String],
     fasta: &(impl FastaLike + Sync),
 ) {
-    apply_hmm_baq_to_reads_masked(reads, ref_names, fasta, None, "off", false);
+    apply_hmm_baq_with_profile(reads, ref_names, fasta, None, None, false);
 }
 
 /// Same as `apply_hmm_baq_to_reads`, but skips reads where `needs_baq[i] == false`.
@@ -68,11 +68,18 @@ pub fn apply_hmm_baq_to_reads_masked(
     needs_baq: Option<&[bool]>,
     nm_weight: &str,
     redo: bool,
-) {
+) -> Result<()> {
+    let profile = nm_weight
+        .parse::<NmWeight>()?
+        .profile(baq_mean_read_len(reads));
+    apply_hmm_baq_with_profile(reads, ref_names, fasta, needs_baq, profile, redo);
+    Ok(())
+}
+
+pub(crate) fn baq_mean_read_len(reads: &[LiveRead]) -> usize {
     let n = reads.len().min(1000);
     let sum: usize = reads.iter().take(n).map(|r| r.seq().len()).sum();
-    let profile = baq::nm_profile(nm_weight, sum.checked_div(n).unwrap_or(0));
-    apply_hmm_baq_with_profile(reads, ref_names, fasta, needs_baq, profile, redo);
+    sum.checked_div(n).unwrap_or(0)
 }
 
 pub(crate) fn apply_hmm_baq_with_profile(

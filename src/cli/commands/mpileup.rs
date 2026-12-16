@@ -1,3 +1,4 @@
+use crate::bam::baq::NmWeight;
 use crate::bam::bcf_layout::{self, LayoutCtx};
 use crate::bam::errmod::{Drand48, pack_base};
 use crate::bam::pileup::{
@@ -14,7 +15,7 @@ use crate::call::GvcfBlocker;
 use crate::call::haplotype::haplotype_pls;
 use crate::call::mcall::{CallResult, CallSite, Caller, CallerOpts, PL_MISSING};
 use crate::call::{CallMode, CallStream};
-use crate::cli::args::{MpileupArgs, PileupOutput};
+use crate::cli::args::{IndelRealignment, MpileupArgs, PileupOutput};
 use crate::fx::FxHashMap;
 use crate::regions::RegionSet;
 use anyhow::{Context, Result, bail};
@@ -128,25 +129,16 @@ fn prepare_bams(
                         }
                     }
                     let t1 = std::time::Instant::now();
-                    if let Some(len) = mean_read_len {
-                        crate::bam::reader::apply_hmm_baq_with_profile(
-                            &mut r.records_buf,
-                            &ref_names,
-                            fa,
-                            Some(&pre.needs_baq),
-                            crate::bam::baq::nm_profile(&args.nm_weight, len),
-                            args.redo_baq,
-                        );
-                    } else {
-                        crate::bam::reader::apply_hmm_baq_to_reads_masked(
-                            &mut r.records_buf,
-                            &ref_names,
-                            fa,
-                            Some(&pre.needs_baq),
-                            &args.nm_weight,
-                            args.redo_baq,
-                        );
-                    }
+                    let len = mean_read_len
+                        .unwrap_or_else(|| crate::bam::reader::baq_mean_read_len(&r.records_buf));
+                    crate::bam::reader::apply_hmm_baq_with_profile(
+                        &mut r.records_buf,
+                        &ref_names,
+                        fa,
+                        Some(&pre.needs_baq),
+                        args.nm_weight.profile(len),
+                        args.redo_baq,
+                    );
                     if timing {
                         eprintln!("[KIRA_BT] BAQ: {:.1}s", t1.elapsed().as_secs_f64());
                     }
@@ -232,12 +224,6 @@ pub fn cmd_mpileup(args: MpileupArgs) -> Result<()> {
     }
     if args.recal && args.fasta_ref.is_none() {
         bail!("mpileup: --recal needs the reference (-f)");
-    }
-    if !matches!(args.indel_realign.as_str(), "off" | "ins" | "all") {
-        bail!(
-            "mpileup: --indel-realign expects off, ins or all (got {:?})",
-            args.indel_realign
-        );
     }
     let regions = collect_regions(&args)?;
 
@@ -610,7 +596,7 @@ fn bcftools_realn_hook<'a>(
     kept: Vec<bool>,
     max_read_len: usize,
     redo: bool,
-    nm_weight: &'a str,
+    nm_weight: NmWeight,
     regions: Option<&'a RegionSet>,
     targets: Option<&'a RegionSet>,
 ) -> Box<SiteHook<'a>> {
@@ -732,7 +718,7 @@ fn bcftools_realn_hook<'a>(
                 }
             }
             baq.get_or_insert_with(|| {
-                let profile = crate::bam::baq::nm_profile(nm_weight, lr.seq().len());
+                let profile = nm_weight.profile(lr.seq().len());
                 BaqSession::new(fasta, profile, redo)
             })
             .apply(lr, ref_names);
@@ -837,7 +823,7 @@ fn run_streaming<W: Write>(
         let bam_id = *bam_id;
         let flags = flag_filters.clone();
         let fa = fasta.clone();
-        let nm_weight = args.nm_weight.clone();
+        let nm_weight = args.nm_weight;
         let mut baq = None;
         let hook: ReadHook = Box::new(move |lr: &mut LiveRead, ref_names: &[String]| -> bool {
             if flags.is_active() && !flags.passes(lr.flags) {
@@ -849,7 +835,7 @@ fn run_streaming<W: Write>(
             // Without a reference there is no BAQ, as in bcftools.
             if let Some(fa) = &fa {
                 baq.get_or_insert_with(|| {
-                    let profile = crate::bam::baq::nm_profile(&nm_weight, lr.seq().len());
+                    let profile = nm_weight.profile(lr.seq().len());
                     BaqSession::new(fa.clone(), profile, redo_baq)
                 })
                 .apply(lr, ref_names);
@@ -921,7 +907,7 @@ fn run_streaming<W: Write>(
         min_ireads,
         gap_frac,
         hp_indel: args.hp_indel,
-        realign: realign_level(args),
+        realign: args.indel_realign,
         assemble: args.assemble,
         regions,
         targets: None,
@@ -944,7 +930,7 @@ fn run_streaming<W: Write>(
                 sample_keep.clone(),
                 args.max_read_len,
                 args.redo_baq,
-                &args.nm_weight,
+                args.nm_weight,
                 ctx.regions,
                 ctx.targets,
             )),
@@ -1378,7 +1364,7 @@ fn run_prepared<W: Write>(
         min_ireads,
         gap_frac,
         hp_indel: args.hp_indel,
-        realign: realign_level(args),
+        realign: args.indel_realign,
         assemble: args.assemble,
         regions,
         targets,
@@ -1419,7 +1405,7 @@ fn run_prepared<W: Write>(
                 sample_keep.clone(),
                 args.max_read_len,
                 args.redo_baq,
-                &args.nm_weight,
+                args.nm_weight,
                 ctx.regions,
                 ctx.targets,
             )),
@@ -1680,8 +1666,7 @@ struct EmitCtx<'a> {
     gap_frac: f64,
     /// `--hp-indel`: homopolymer/STR-aware stringency and quality for short indels.
     hp_indel: bool,
-    /// `--indel-realign`: 0 off, 1 insertions, 2 insertions and deletions.
-    realign: u8,
+    realign: IndelRealignment,
     /// `--assemble`: local indel recovery in active regions.
     assemble: bool,
     /// Requested regions: only sites inside them are emitted.
@@ -1690,14 +1675,6 @@ struct EmitCtx<'a> {
     targets: Option<&'a RegionSet>,
     /// The pileup pass' filters, for the bcftools layout's quality rules.
     engine: EngineOpts,
-}
-
-fn realign_level(args: &MpileupArgs) -> u8 {
-    match args.indel_realign.as_str() {
-        "ins" => 1,
-        "all" => 2,
-        _ => 0,
-    }
 }
 
 /// The caller shared by every site: θ from `--prior`, Watterson-scaled over

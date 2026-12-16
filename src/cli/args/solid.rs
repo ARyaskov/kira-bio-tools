@@ -2,8 +2,11 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use super::IndelRealignment;
+use crate::bam::baq::NmWeight;
+
 /// Fused single-binary pipeline: align → coordinate-sort → markdup → mpileup →
-/// call, entirely in memory. The ONLY file written to disk is the output VCF.
+/// call.
 ///
 /// Aligner-stage options use the `--aligner-*` prefix (mirroring kira-ls-aligner
 /// `mem`), the in-memory BAM stage uses `--bam-*`, mpileup uses `--mpileup-*`,
@@ -91,7 +94,7 @@ pub struct SolidArgs {
         env = "KIRA_NM_WEIGHT",
         default_value = "off"
     )]
-    pub mpileup_nm_weight: String,
+    pub mpileup_nm_weight: NmWeight,
 
     /// Pair-HMM realignment of indel candidates in the mpileup stage: `off`,
     /// `ins` or `all`. `KIRA_INDEL_REALIGN` sets it when the flag is absent.
@@ -100,7 +103,7 @@ pub struct SolidArgs {
         env = "KIRA_INDEL_REALIGN",
         default_value = "off"
     )]
-    pub mpileup_indel_realign: String,
+    pub mpileup_indel_realign: IndelRealignment,
 
     /// Run the variant caller on the pileup, in-stream, so the pipeline emits a
     /// called VCF instead of the pileup's per-site maximum-likelihood genotypes.

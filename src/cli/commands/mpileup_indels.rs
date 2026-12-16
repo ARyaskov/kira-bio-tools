@@ -106,7 +106,7 @@ pub(super) fn emit_indels(
         if !passes(count) {
             continue;
         }
-        if ctx.realign >= if is_ins { 1 } else { 2 } {
+        if ctx.realign.confirms(is_ins) {
             let support = if is_ins {
                 realign_ins_support(overlapping_reads, chr, pos1, seq, ctx)
             } else {
