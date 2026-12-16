@@ -218,6 +218,40 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     let wrong_index = worker(&jobs_dir, &other_reference, "1");
     assert!(!wrong_index.status.success());
     assert!(String::from_utf8_lossy(&wrong_index.stderr).contains("reference .fai does not match"));
+    let first_path = jobs_dir.join("results/00000000.vcf");
+    let receipt = first_path.with_extension("sha256");
+    let original_receipt = fs::read(&receipt).unwrap();
+    fs::copy(jobs_dir.join("results/00000001.sha256"), &receipt).unwrap();
+    assert!(!collect(&jobs_dir, &merged).status.success());
+    fs::write(&receipt, original_receipt).unwrap();
+    let mut changed = String::new();
+    let mut changed_qual = false;
+    for line in worker_zero.lines() {
+        if !changed_qual && !line.starts_with('#') {
+            let mut columns: Vec<_> = line.split('\t').collect();
+            columns[5] = if columns[5] == "99" { "98" } else { "99" };
+            changed.push_str(&columns.join("\t"));
+            changed_qual = true;
+        } else {
+            changed.push_str(line);
+        }
+        changed.push('\n');
+    }
+    assert!(changed_qual);
+    fs::write(&first_path, changed).unwrap();
+    let failed = collect(&jobs_dir, &merged);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("missing or changed result"));
+    let first_window = tasks[0]["windows"][0]["index"].as_u64().unwrap();
+    let window = jobs_dir.join(format!("w_0_{first_window}.bam"));
+    let original = fs::read(&window).unwrap();
+    let mut changed = original.clone();
+    changed.push(0);
+    fs::write(&window, changed).unwrap();
+    let failed = worker(&jobs_dir, &fixture.reference, "0");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("BAM window SHA-256 mismatch"));
+    fs::write(&window, original).unwrap();
     require_success(jobs(
         "run",
         &jobs_dir,
@@ -228,6 +262,7 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
             OsStr::new("0"),
         ],
     ));
+    assert_eq!(fs::read_to_string(first_path).unwrap(), worker_zero);
     require_success(collect(&jobs_dir, &merged));
     assert_eq!(fs::read(merged).unwrap(), baseline.as_bytes());
 
@@ -286,6 +321,41 @@ fn two_workers_reproduce_the_whole_capped_solid_vcf() {
     let legacy_vcf = dir.join("legacy.vcf");
     require_success(collect(&legacy, &legacy_vcf));
     assert_eq!(fs::read(legacy_vcf).unwrap(), baseline.as_bytes());
+}
+
+#[test]
+fn collecting_again_repairs_a_missing_or_stale_index() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let jobs_dir = dir.join("jobs");
+    let merged = dir.join("merged.vcf.gz");
+    let index = dir.join("merged.vcf.gz.csi");
+    require_success(
+        fixture
+            .solid_command("12")
+            .args([
+                "--window-mb",
+                "1",
+                "-Oz",
+                "--write-index=csi",
+                "--export-jobs",
+            ])
+            .arg(&jobs_dir)
+            .output()
+            .unwrap(),
+    );
+    require_success(worker(&jobs_dir, &fixture.reference, "0"));
+    require_success(worker(&jobs_dir, &fixture.reference, "1"));
+    require_success(collect(&jobs_dir, &merged));
+    let expected_vcf = fs::read(&merged).unwrap();
+    let expected_index = fs::read(&index).unwrap();
+    fs::remove_file(&index).unwrap();
+    require_success(collect(&jobs_dir, &merged));
+    assert_eq!(fs::read(&index).unwrap(), expected_index);
+    fs::write(&index, b"stale").unwrap();
+    require_success(collect(&jobs_dir, &merged));
+    assert_eq!(fs::read(&index).unwrap(), expected_index);
+    assert_eq!(fs::read(&merged).unwrap(), expected_vcf);
 }
 
 #[test]

@@ -24,7 +24,7 @@ use kira_ls_aligner::index::{Index, IndexConfig};
 use kira_ls_aligner::io::read_reference;
 
 /// Fused align → sort/markdup → mpileup → call pipeline in a single process.
-pub fn cmd_solid(args: SolidArgs) -> Result<()> {
+pub fn cmd_solid(mut args: SolidArgs) -> Result<()> {
     if let Some(dir) = &args.export_jobs {
         anyhow::ensure!(
             args.window_mb > 0 && args.mpileup_max_depth > 0,
@@ -36,8 +36,9 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
             dir.display()
         );
     }
-    let mut out = SolidOutput::new(&args, &args.output)?;
     let call_cfg = build_call_config(&args)?;
+    let mut out = SolidOutput::local(&args)?;
+    args.load_mapq_profile()?;
     eprintln!(
         "[KIRA_SOLID] fused pipeline: align -> sort/markdup -> mpileup{}",
         if call_cfg.is_some() { " -> call" } else { "" }
@@ -142,7 +143,9 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
                 "coordinate".into(),
             );
         }
-        let f = File::create(&dump).context("create dump BAM")?;
+        let path = std::path::Path::new(&dump);
+        let temp = SolidOutput::temporary(path)?;
+        let f = temp.reopen().context("create dump BAM")?;
         let mut w = bam::io::Writer::new(f);
         w.write_header(&sorted_header)
             .context("write dump BAM header")?;
@@ -151,6 +154,9 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
                 .context("write dump BAM record")?;
         }
         w.try_finish().context("finish dump BAM")?;
+        drop(w);
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
         eprintln!("[KIRA_SOLID] dumped post-markdup BAM -> {}", dump);
     }
 
@@ -178,8 +184,7 @@ pub fn cmd_solid(args: SolidArgs) -> Result<()> {
         lengths.mean(),
         &mut out,
     )?;
-    out.finish()?;
-    SolidOutput::index(&args, &args.output)?;
+    out.finish_local(&args)?;
     finish_report(report, model, &mp_args, aligned as u64)?;
     eprintln!(
         "[KIRA_SOLID] mpileup{} -> {} in {:.1}s",
@@ -709,8 +714,7 @@ fn run_windowed(
         None,
         &mut out,
     )?;
-    out.finish()?;
-    SolidOutput::index(args, &args.output)?;
+    out.finish_local(args)?;
     finish_report(report, model, mp_args, total)?;
     eprintln!(
         "[KIRA_SOLID] called {} window(s) -> {} in {:.1}s",

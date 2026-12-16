@@ -173,6 +173,8 @@ struct Manifest {
     parameters_sha256: Option<String>,
     reference_sha256: String,
     reference_fai_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header_sha256: Option<String>,
     settings: SolidArgs,
     sample: String,
     mean_read_len: Option<usize>,
@@ -361,6 +363,8 @@ struct ContigJob {
 struct WindowFile {
     index: u32,
     records: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
 }
 
 pub fn cmd_solid_jobs(args: SolidJobsArgs) -> Result<()> {
@@ -491,6 +495,7 @@ pub(super) fn export_jobs(
             files.push(WindowFile {
                 index: window.id.1,
                 records: window.records,
+                sha256: Some(fingerprint_file(File::open(&expected)?)?),
             });
         }
         let length = usize::from(
@@ -517,6 +522,7 @@ pub(super) fn export_jobs(
         parameters_sha256: None,
         reference_sha256,
         reference_fai_sha256,
+        header_sha256: Some(hex_digest(&Sha256::digest(sam_header_bytes))?),
         settings,
         sample: sample.to_owned(),
         mean_read_len,
@@ -664,8 +670,14 @@ fn load_jobs(root: &Path) -> Result<(Manifest, sam::Header, Option<Preflight>)> 
         manifest.settings.window_mb > 0 && manifest.settings.mpileup_max_depth > 0,
         "solid job manifest must use windowed capped pileup"
     );
-    let header_file = File::open(root.join(HEADER_NAME)).context("open exported SAM header")?;
-    let header = sam::io::Reader::new(BufReader::new(header_file))
+    let header_bytes = fs::read(root.join(HEADER_NAME)).context("read exported SAM header")?;
+    if let Some(expected) = &manifest.header_sha256 {
+        ensure!(
+            hex_digest(&Sha256::digest(&header_bytes))? == *expected,
+            "SOLID SAM header SHA-256 mismatch"
+        );
+    }
+    let header = sam::io::Reader::new(header_bytes.as_slice())
         .read_header()
         .context("parse exported SAM header")?;
     let width = u64::from(manifest.settings.window_mb.saturating_mul(1_000_000));
@@ -786,6 +798,7 @@ fn run_worker(
     );
     let (manifest, header, _) = load_jobs(root)?;
     validate_worker_reference(&manifest, reference)?;
+    let batch = ResultBatch::load(root)?;
     let mut args = manifest.settings;
     args.aligner_ref = reference.to_path_buf();
     args.call_ploidy_file = manifest.has_ploidy_file.then(|| root.join(PLOIDY_NAME));
@@ -801,11 +814,11 @@ fn run_worker(
     for task in tasks.step_by(workers) {
         let job = &manifest.jobs[task];
         let path = result_path(root, task);
-        if result_exists(&path)? {
+        if batch.valid(task, &path)? {
             eprintln!("[KIRA_SOLID] job {task} already complete");
             continue;
         }
-        let windows = exported_windows(root, &args, job);
+        let windows = exported_windows(root, &args, job)?;
         eprintln!("[KIRA_SOLID] worker {worker_index} running job {task}");
         args.output.clone_from(&path);
         let mut temp =
@@ -826,16 +839,10 @@ fn run_worker(
             .with_context(|| format!("run solid job {task}"))?;
             writer.flush().context("flush solid job VCF")?;
         }
-        temp.as_file().sync_all().context("sync solid job VCF")?;
-        match temp.persist_noclobber(&path) {
-            Ok(_) => eprintln!("[KIRA_SOLID] completed job {task}"),
-            Err(err)
-                if err.error.kind() == io::ErrorKind::AlreadyExists && result_exists(&path)? =>
-            {
-                eprintln!("[KIRA_SOLID] job {task} already complete");
-            }
-            Err(err) => return Err(err).with_context(|| format!("publish solid job {task}")),
-        }
+        batch
+            .publish(task, temp, &path)
+            .with_context(|| format!("publish solid job {task}"))?;
+        eprintln!("[KIRA_SOLID] completed job {task}");
     }
     Ok(())
 }
@@ -852,21 +859,37 @@ fn validate_worker_reference(manifest: &Manifest, reference: &Path) -> Result<()
     Ok(())
 }
 
-fn exported_windows(root: &Path, args: &SolidArgs, job: &ContigJob) -> Vec<SpilledWindow> {
+fn validate_window(path: &Path, window: &WindowFile) -> Result<()> {
+    if let Some(expected) = &window.sha256 {
+        ensure!(
+            fingerprint_file(
+                File::open(path).with_context(|| format!("open {}", path.display()))?
+            )? == *expected,
+            "SOLID BAM window SHA-256 mismatch: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn exported_windows(root: &Path, args: &SolidArgs, job: &ContigJob) -> Result<Vec<SpilledWindow>> {
     let window_len = args.window_mb.saturating_mul(1_000_000);
-    job.ref_id.map_or_else(Vec::new, |ref_id| {
-        job.windows
-            .iter()
-            .map(|window| {
-                SpilledWindow::from_export(
-                    (ref_id, window.index),
-                    window_path(root, args.bam_markdup, ref_id, window.index),
-                    window.records,
-                    window_len,
-                )
-            })
-            .collect()
-    })
+    let Some(ref_id) = job.ref_id else {
+        return Ok(Vec::new());
+    };
+    job.windows
+        .iter()
+        .map(|window| {
+            let path = window_path(root, args.bam_markdup, ref_id, window.index);
+            validate_window(&path, window)?;
+            Ok(SpilledWindow::from_export(
+                (ref_id, window.index),
+                path,
+                window.records,
+                window_len,
+            ))
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -951,7 +974,7 @@ pub(super) fn prepare_browser_window(
         &args,
         &header,
         &manifest.sample,
-        &exported_windows(root, &args, job),
+        &exported_windows(root, &args, job)?,
         manifest.mean_read_len,
         PileupRange { emit, starts },
         &mut pileup,
@@ -960,20 +983,66 @@ pub(super) fn prepare_browser_window(
     Ok((pileup.0, options))
 }
 
-fn result_exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file() && metadata.len() > 0,
-                "invalid solid job result {}",
-                path.display()
-            );
-            Ok(true)
+#[derive(Clone)]
+struct ResultBatch(String);
+
+impl ResultBatch {
+    fn load(root: &Path) -> Result<Self> {
+        let mut identities = vec![
+            env!("CARGO_PKG_VERSION").to_owned(),
+            fingerprint_file(File::open(root.join(MANIFEST_NAME))?)?,
+            fingerprint_file(File::open(root.join(HEADER_NAME))?)?,
+        ];
+        match File::open(root.join(PLOIDY_NAME)) {
+            Ok(file) => identities.push(fingerprint_file(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => {
-            Err(err).with_context(|| format!("inspect solid job result {}", path.display()))
+        Ok(Self(hex_digest(&Sha256::digest(identities.join("\n")))?))
+    }
+
+    fn valid(&self, task: usize, path: &Path) -> Result<bool> {
+        let receipt = path.with_extension("sha256");
+        let receipt = match File::open(receipt) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let mut stamp = String::new();
+        if receipt.take(256).read_to_string(&mut stamp).is_err() {
+            return Ok(false);
         }
+        let prefix = format!("{} {task} ", self.0);
+        let Some(expected) = stamp
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix('\n'))
+        else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                Ok(fingerprint_file(File::open(path)?)? == expected)
+            }
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn publish(&self, task: usize, result: NamedTempFile, path: &Path) -> Result<()> {
+        let mut receipt = NamedTempFile::new_in(path.parent().unwrap())?;
+        let sha256 = fingerprint_file(result.reopen()?)?;
+        writeln!(receipt, "{} {task} {sha256}", self.0)?;
+        receipt.as_file().sync_all()?;
+        result.as_file().sync_all()?;
+        result.persist(path)?;
+        receipt.persist(path.with_extension("sha256"))?;
+        Ok(())
+    }
+
+    fn vote_stamp(&self, task: usize, content: File) -> Result<String> {
+        let sha256 = fingerprint_file(content)?;
+        hex_digest(&Sha256::digest(format!("{} {task} {sha256}", self.0)))
     }
 }
 
@@ -988,19 +1057,33 @@ fn collect(root: &Path, output: &Path) -> Result<()> {
     }
     let temp = NamedTempFile::new_in(directory).context("create temporary collected VCF")?;
     let args = write_collected(root, temp.path())?;
-    temp.as_file().sync_all().context("sync collected VCF")?;
-    temp.persist_noclobber(output)
-        .with_context(|| format!("publish collected VCF {}", output.display()))?;
-    SolidOutput::index(&args, output)
+    if output.try_exists()? {
+        let _lock = SolidOutput::publication_lock(output)?;
+        ensure!(
+            output.is_file(),
+            "collected VCF {} is not a file",
+            output.display()
+        );
+        ensure!(
+            server::same_bytes(temp.as_file(), &File::open(output)?)?,
+            "existing VCF {} does not match the batch",
+            output.display()
+        );
+        SolidOutput::index(&args, output)
+    } else {
+        SolidOutput::publish(&args, temp, output, false)
+            .with_context(|| format!("publish collected VCF {}", output.display()))
+    }
 }
 
 fn write_collected(root: &Path, output: &Path) -> Result<SolidArgs> {
     let (manifest, sam_header, _) = load_jobs(root)?;
+    let batch = ResultBatch::load(root)?;
     let mut writer = SolidOutput::new(&manifest.settings, output)?;
     for task in 0..manifest.jobs.len() {
         ensure!(
-            result_exists(&result_path(root, task))?,
-            "missing result for solid job {task}; finish all workers before collecting"
+            batch.valid(task, &result_path(root, task))?,
+            "missing or changed result for solid job {task}; finish all workers before collecting"
         );
     }
     let mut combined_header = Vec::new();
@@ -1118,7 +1201,11 @@ mod range_tests {
             read_starts: Some((1, 200)),
             windows: windows
                 .iter()
-                .map(|&index| WindowFile { index, records: 5 })
+                .map(|&index| WindowFile {
+                    index,
+                    records: 5,
+                    sha256: None,
+                })
                 .collect(),
         }
     }
@@ -1165,6 +1252,7 @@ mod range_tests {
             .map(|w| WindowFile {
                 index: w.id.1,
                 records: w.records,
+                sha256: None,
             })
             .collect::<Vec<_>>();
         let jobs = coordinate_jobs(&windows, &files, 12800)?;

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::{RESULTS_NAME, same_bytes};
+use super::{RESULTS_NAME, ResultBatch, same_bytes};
 
 const POLICY: &str = "server-verification.json";
 const VOTES: &str = "verification";
@@ -149,11 +149,18 @@ struct Ballot {
 
 pub(super) struct Verification {
     root: PathBuf,
+    results: ResultBatch,
     ballots: Vec<Option<Ballot>>,
 }
 
 impl Verification {
-    pub(super) fn open(root: &Path, batch: &str, policy: &Policy, tasks: usize) -> Result<Self> {
+    pub(super) fn open(
+        root: &Path,
+        batch: &str,
+        results: ResultBatch,
+        policy: &Policy,
+        tasks: usize,
+    ) -> Result<Self> {
         let root = root.join(VOTES);
         fs::create_dir_all(&root)?;
         let mut ballots: Vec<Option<Ballot>> = (0..tasks).map(|_| None).collect();
@@ -179,10 +186,9 @@ impl Verification {
                 .to_str()
                 .and_then(|name| name.parse::<usize>().ok())
                 .context("invalid saved SOLID verification range")?;
-            let ballot = ballots
-                .get_mut(task)
-                .and_then(Option::as_mut)
-                .context("saved SOLID verification vote for unsampled range")?;
+            let Some(ballot) = ballots.get_mut(task).and_then(Option::as_mut) else {
+                continue;
+            };
             for entry in fs::read_dir(dir.path())? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -191,14 +197,21 @@ impl Verification {
                     .and_then(|name| name.strip_suffix(".vcf"))
                     .and_then(|name| name.split_once('_'))
                     .context("invalid saved SOLID verification vote")?;
+                let Some((token, stamp)) = token.split_once('_') else {
+                    continue;
+                };
+                if !entry.file_type()?.is_file()
+                    || results.vote_stamp(task, File::open(entry.path())?)? != stamp
+                {
+                    continue;
+                }
                 let worker = worker.parse::<usize>()?;
                 ensure!(
                     worker < policy.settings.workers
                         && token.len() == 32
                         && token.bytes().all(|byte| byte.is_ascii_hexdigit())
                         && ballot.votes.len() < 3
-                        && ballot.votes.iter().all(|vote| vote.worker != worker)
-                        && entry.file_type()?.is_file(),
+                        && ballot.votes.iter().all(|vote| vote.worker != worker),
                     "invalid or duplicate saved SOLID verification vote"
                 );
                 ballot.votes.push(Vote {
@@ -209,7 +222,11 @@ impl Verification {
             }
             ballot.decision = Some(decide(&ballot.votes)?);
         }
-        Ok(Self { root, ballots })
+        Ok(Self {
+            root,
+            results,
+            ballots,
+        })
     }
 
     pub(super) fn sampled(&self, task: usize) -> bool {
@@ -258,7 +275,8 @@ impl Verification {
         } else {
             let dir = self.root.join(task.to_string());
             fs::create_dir_all(&dir)?;
-            let path = dir.join(format!("{worker}_{token}.vcf"));
+            let stamp = self.results.vote_stamp(task, file.reopen()?)?;
+            let path = dir.join(format!("{worker}_{token}_{stamp}.vcf"));
             file.persist_noclobber(&path)?;
             ballot.votes.push(Vote {
                 worker,
@@ -271,9 +289,15 @@ impl Verification {
         Ok(decision)
     }
 
-    pub(super) fn publish(&self, task: usize, winner: usize, destination: &Path) -> Result<()> {
+    pub(super) fn publish(
+        &self,
+        batch: &ResultBatch,
+        task: usize,
+        winner: usize,
+        destination: &Path,
+    ) -> Result<()> {
         let source = &self.votes(task)[winner].path;
-        if destination.try_exists()? {
+        if batch.valid(task, destination)? {
             ensure!(
                 same_bytes(&File::open(source)?, &File::open(destination)?)?,
                 "saved SOLID range {task} differs from the verification majority"
@@ -281,8 +305,7 @@ impl Verification {
         } else {
             let mut result = NamedTempFile::new_in(destination.parent().unwrap())?;
             io::copy(&mut File::open(source)?, result.as_file_mut())?;
-            result.as_file().sync_all()?;
-            result.persist_noclobber(destination)?;
+            batch.publish(task, result, destination)?;
         }
         Ok(())
     }

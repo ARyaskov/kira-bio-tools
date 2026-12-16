@@ -28,7 +28,15 @@ pub struct SolidArgs {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aligner_mixed_lengths: bool,
 
-    #[arg(long, value_name = "TSV", value_parser = read_profile, help = "Empirical MAPQ profile from aligner eval")]
+    #[arg(
+        long = "aligner-mapq-calibration",
+        value_name = "TSV",
+        help = "Empirical MAPQ profile from aligner eval"
+    )]
+    #[serde(skip)]
+    pub aligner_mapq_file: Option<PathBuf>,
+
+    #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aligner_mapq_calibration: Option<String>,
 
@@ -199,8 +207,17 @@ pub struct SolidArgs {
     pub output: PathBuf,
 }
 
-fn read_profile(value: &str) -> Result<String, String> {
-    std::fs::read_to_string(value).map_err(|e| e.to_string())
+impl SolidArgs {
+    pub(crate) fn load_mapq_profile(&mut self) -> anyhow::Result<()> {
+        if let Some(path) = &self.aligner_mapq_file {
+            use anyhow::Context;
+            self.aligner_mapq_calibration =
+                Some(std::fs::read_to_string(path).with_context(|| {
+                    format!("read --aligner-mapq-calibration {}", path.display())
+                })?);
+        }
+        Ok(())
+    }
 }
 
 fn legacy_manifest() -> bool {

@@ -14,9 +14,9 @@ use tempfile::NamedTempFile;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
 use super::{
-    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, Preflight, RESULTS_NAME, collect,
-    copy_vcf_records, load_jobs, new_batch_id, result_exists, result_path, vcf_header, window_path,
-    write_collected,
+    HEADER_NAME, MANIFEST_NAME, PLOIDY_NAME, PloidyInput, Preflight, RESULTS_NAME, ResultBatch,
+    collect, copy_vcf_records, load_jobs, new_batch_id, result_path, validate_window, vcf_header,
+    window_path,
 };
 
 const BATCH_NAME: &str = "server-batch-id";
@@ -85,6 +85,7 @@ struct Batch {
     preflight: Option<Preflight>,
     authorization: String,
     sample: String,
+    results: ResultBatch,
     tasks: Vec<PileupTask>,
     windows: BTreeMap<String, WindowInput>,
     shared_files: BTreeMap<&'static str, PathBuf>,
@@ -404,6 +405,7 @@ impl Batch {
         let mut shards = vec![Vec::new(); workers];
         let mut tasks = Vec::with_capacity(manifest.jobs.len());
         let mut windows = BTreeMap::new();
+        let results = ResultBatch::load(&root)?;
         let mut progress = Progress {
             leases: None,
             complete: vec![false; manifest.jobs.len()],
@@ -419,7 +421,7 @@ impl Batch {
                 bytes.to_vec()
             });
             let path = result_path(&root, task);
-            if result_exists(&path)? {
+            if results.valid(task, &path)? {
                 let header = validate_result(
                     &File::open(path)?,
                     name.as_deref(),
@@ -444,12 +446,16 @@ impl Batch {
                 } else {
                     file
                 };
-                let input = windows
-                    .entry(relative.clone())
-                    .or_insert_with(|| WindowInput {
-                        path,
-                        static_workers: BTreeSet::new(),
-                    });
+                let input = match windows.entry(relative.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        validate_window(&path, window)?;
+                        entry.insert(WindowInput {
+                            path,
+                            static_workers: BTreeSet::new(),
+                        })
+                    }
+                };
                 input.static_workers.insert(task % workers);
                 inputs.push(relative);
             }
@@ -461,7 +467,8 @@ impl Batch {
         }
         let identifier = batch_id(&root)?;
         if let Some(policy) = policy {
-            let verification = Verification::open(&root, &identifier, policy, tasks.len())?;
+            let verification =
+                Verification::open(&root, &identifier, results.clone(), policy, tasks.len())?;
             for (task, input) in tasks.iter().enumerate() {
                 if !verification.sampled(task) {
                     continue;
@@ -479,7 +486,7 @@ impl Batch {
                 }
                 let destination = result_path(&root, task);
                 if let Decision::Winner(winner) = verification.decision(task) {
-                    verification.publish(task, winner, &destination)?;
+                    verification.publish(&results, task, winner, &destination)?;
                     let header = validate_result(
                         &File::open(destination)?,
                         input.contig.as_deref(),
@@ -530,15 +537,8 @@ impl Batch {
             }
             progress.leases = Some(queue);
         }
-        if output.try_exists()? {
-            ensure!(
-                output.is_file() && progress.complete.iter().all(|&done| done),
-                "collected VCF {} already exists before all jobs completed",
-                output.display()
-            );
-            verify_collected(&root, &output).with_context(|| {
-                format!("existing VCF {} does not match the batch", output.display())
-            })?;
+        if output.try_exists()? && progress.complete.iter().all(|&done| done) {
+            collect(&root, &output)?;
             progress.published = true;
         }
         let batch = Self {
@@ -549,6 +549,7 @@ impl Batch {
             preflight,
             authorization: format!("Bearer {token}"),
             sample: manifest.sample,
+            results,
             tasks,
             windows,
             shared_files,
@@ -582,7 +583,7 @@ impl Batch {
                             .is_none_or(|known| *known == header),
                         "SOLID verification majority header for range {task} differs from the batch"
                     );
-                    verification.publish(task, winner, &destination)?;
+                    verification.publish(&self.results, task, winner, &destination)?;
                     choose_header(&mut progress.header, task, header)?;
                     progress.complete[task] = true;
                 }
@@ -701,7 +702,8 @@ impl Batch {
         }
         let destination = result_path(&self.root, task);
         match request.method() {
-            Method::Get => download(&destination),
+            Method::Get if self.progress.lock().unwrap().complete[task] => download(&destination),
+            Method::Get => Ok(text(404, "result is not complete")),
             Method::Put => self.upload(request, worker, task, &destination, None),
             _ => Ok(text(405, "result requires GET or PUT")),
         }
@@ -837,7 +839,7 @@ impl Batch {
             drop(progress);
             return replay_upload(&mut temporary, destination);
         }
-        if result_exists(destination)? {
+        if self.results.valid(task, destination)? {
             temporary.as_file_mut().rewind()?;
             if !same_bytes(temporary.as_file(), &File::open(destination)?)? {
                 return Ok(text(
@@ -846,8 +848,8 @@ impl Batch {
                 ));
             }
         } else {
-            temporary
-                .persist_noclobber(destination)
+            self.results
+                .publish(task, temporary, destination)
                 .context("publish uploaded SOLID result")?;
         }
         progress.record(task, uploaded_header)?;
@@ -926,16 +928,6 @@ fn validate_result(
     Ok(header)
 }
 
-fn verify_collected(root: &Path, output: &Path) -> Result<()> {
-    let expected = NamedTempFile::new()?;
-    write_collected(root, expected.path())?;
-    ensure!(
-        same_bytes(expected.as_file(), &File::open(output)?)?,
-        "different VCF content"
-    );
-    Ok(())
-}
-
 fn replay_upload(file: &mut NamedTempFile, destination: &Path) -> Result<ResponseBox> {
     file.as_file_mut().rewind()?;
     if same_bytes(file.as_file(), &File::open(destination)?)? {
@@ -948,7 +940,7 @@ fn replay_upload(file: &mut NamedTempFile, destination: &Path) -> Result<Respons
     }
 }
 
-fn same_bytes(left: &File, right: &File) -> io::Result<bool> {
+pub(super) fn same_bytes(left: &File, right: &File) -> io::Result<bool> {
     if left.metadata()?.len() != right.metadata()?.len() {
         return Ok(false);
     }
@@ -1173,6 +1165,13 @@ mod tests {
                 assert_eq!(claim(&service, 0, "first")?.1["finished"], true);
                 assert!(fs::read_to_string(&output)?.contains("chr1\t1\t.\tA\tC\t"));
                 assert_eq!(upload(&service, 0, lease, "C")?, 204);
+                let result = result_path(root, 0);
+                let original = fs::read(&result)?;
+                fs::write(&result, b"damaged result")?;
+                drop(service);
+                service = open(None)?;
+                assert_eq!(claim(&service, 0, "first")?.1["finished"], true);
+                assert_eq!(fs::read(&result)?, original);
             }
         }
         Ok(())
@@ -1211,6 +1210,7 @@ mod tests {
             preflight: None,
             authorization: "Bearer test-token".into(),
             sample: "sample".into(),
+            results: ResultBatch("test".into()),
             tasks: vec![
                 PileupTask {
                     contig: Some(b"chr1".to_vec()),

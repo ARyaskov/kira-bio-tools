@@ -212,6 +212,7 @@ pub(super) fn prepare(root: &Path, size: NonZeroUsize, mut args: SolidArgs) -> R
     super::SolidOutput::new(&args, &args.output)?;
     solid::build_call_config(&args)?;
     solid::build_mpileup_args(&args)?;
+    args.load_mapq_profile()?;
     let r2 = args
         .aligner_r2
         .as_deref()

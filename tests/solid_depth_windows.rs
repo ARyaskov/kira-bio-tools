@@ -704,3 +704,105 @@ fn solid_gvcf_preserves_variant_filters_and_sample_fields() {
         assert_eq!(plain, run(&["-g", "1"]), "{mode:?}");
     }
 }
+
+#[test]
+fn solid_preserves_inputs_and_stages_output_before_replacing_indexes() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let original = fs::read(&fixture.reads).unwrap();
+    let alias = dir.join("alias");
+    fs::hard_link(&fixture.reads, &alias).unwrap();
+    for path in [&fixture.reads, &alias, &fixture.reference] {
+        let run = fixture
+            .command("0", "0")
+            .arg("-o")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        assert_eq!(fs::read(&fixture.reads).unwrap(), original);
+    }
+    #[cfg(unix)]
+    {
+        let link = dir.join("sym");
+        std::os::unix::fs::symlink(&fixture.reference, &link).unwrap();
+        assert!(
+            !fixture
+                .command("0", "0")
+                .arg("-o")
+                .arg(&link)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let output = dir.join("calls.vcf.gz");
+    let csi = dir.join("calls.vcf.gz.csi");
+    let tbi = dir.join("calls.vcf.gz.tbi");
+    let run = |extra: &[&str]| {
+        fixture
+            .command("0", "0")
+            .arg("-o")
+            .arg(&output)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    require_success(run(&["-Oz", "-Wcsi"]));
+    let previous = fs::read(&output).unwrap();
+    let index = fs::read(&csi).unwrap();
+    assert!(!index.is_empty());
+    fs::create_dir(&tbi).unwrap();
+    assert!(!run(&["-Oz", "-Wtbi"]).status.success());
+    assert_eq!(fs::read(&output).unwrap(), previous);
+    assert_eq!(fs::read(&csi).unwrap(), index);
+    fs::remove_dir(&tbi).unwrap();
+    require_success(run(&["-Oz", "-Wtbi"]));
+    assert!(!csi.exists() && tbi.is_file());
+    require_success(run(&["-Ov"]));
+    assert!(!csi.exists() && !tbi.exists());
+    assert!(
+        fs::read_to_string(&output)
+            .unwrap()
+            .starts_with("##fileformat")
+    );
+}
+
+#[test]
+fn solid_keeps_calibration_input_separate_and_embeds_profile_in_jobs() {
+    let fixture = Fixture::new();
+    let dir = fixture.directory.path();
+    let calibration = dir.join("identity.tsv");
+    let mut profile = String::from("# kira-mapq-calibration v1\n");
+    for q in 0..255 {
+        profile.push_str(&format!("{q}\t{q}\n"));
+    }
+    fs::write(&calibration, &profile).unwrap();
+    let mut cmd = fixture.command("0", "0");
+    let output = cmd
+        .arg("--aligner-mapq-calibration")
+        .arg(&calibration)
+        .arg("-o")
+        .arg(&calibration)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be separate"));
+    assert_eq!(fs::read_to_string(&calibration).unwrap(), profile);
+    let jobs = dir.join("jobs");
+    require_success(
+        fixture
+            .command("1", "12")
+            .arg("--aligner-mapq-calibration")
+            .arg(&calibration)
+            .arg("--export-jobs")
+            .arg(&jobs)
+            .output()
+            .unwrap(),
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(jobs.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["settings"]["aligner_mapq_calibration"], profile);
+    assert!(manifest["settings"].get("aligner_mapq_file").is_none());
+}

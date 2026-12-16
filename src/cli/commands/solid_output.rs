@@ -1,14 +1,18 @@
+use crate::csi::{BinIndex, IndexKind, build_index};
+use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 use anyhow::{Context, Result, ensure};
 
 use crate::call::GvcfBlocker;
 use crate::cli::args::SolidArgs;
-use crate::vcf::sink::{OutputKind, StreamingVcfSink, parse_output_type, write_output_index};
+use crate::vcf::sink::{OutputKind, StreamingVcfSink, parse_output_type};
 
 pub(super) struct SolidOutput {
     sink: StreamingVcfSink,
+    staged: Option<NamedTempFile>,
     blocks: Option<Blocks>,
     partial: Vec<u8>,
 }
@@ -44,6 +48,7 @@ impl SolidOutput {
             });
         Ok(Self {
             sink: StreamingVcfSink::new(Some(path), kind),
+            staged: None,
             blocks,
             partial: Vec::new(),
         })
@@ -57,12 +62,225 @@ impl SolidOutput {
         self.sink.finish()
     }
 
-    pub(super) fn index(args: &SolidArgs, path: &Path) -> Result<()> {
-        if let Some(format) = &args.write_index {
-            write_output_index(Some(path), format)?;
+    pub(super) fn temporary(path: &Path) -> Result<NamedTempFile> {
+        Ok(NamedTempFile::new_in(directory(path))?)
+    }
+
+    pub(super) fn publication_lock(path: &Path) -> Result<fs::File> {
+        #[cfg(unix)]
+        let lock = fs::File::open(directory(path))?;
+        #[cfg(not(unix))]
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(with_suffix(path, "lock"))?;
+        lock.lock().context("lock SOLID output for publication")?;
+        Ok(lock)
+    }
+
+    pub(super) fn local(args: &SolidArgs) -> Result<Self> {
+        let path = &args.output;
+        if args.export_jobs.is_some() {
+            return Self::new(args, path);
+        }
+        validate_paths(args)?;
+        if path == Path::new("-") {
+            return Self::new(args, path);
+        }
+        let temp = Self::temporary(path)?;
+        let mut out = Self::new(args, temp.path())?;
+        out.staged = Some(temp);
+        Ok(out)
+    }
+
+    pub(super) fn finish_local(mut self, args: &SolidArgs) -> Result<()> {
+        let staged = self.staged.take();
+        self.finish()?;
+        if let Some(temp) = staged {
+            Self::publish(args, temp, &args.output, true)?;
         }
         Ok(())
     }
+
+    pub(super) fn publish(
+        args: &SolidArgs,
+        temp: NamedTempFile,
+        path: &Path,
+        replace: bool,
+    ) -> Result<()> {
+        temp.as_file().sync_all()?;
+        let index = stage_index(args, temp.path())?;
+        let _lock = Self::publication_lock(path)?;
+        check_target(path)?;
+        let existing = path.try_exists()?;
+        ensure!(
+            replace || !existing,
+            "output already exists: {}",
+            path.display()
+        );
+        for sidecar in index_paths(path) {
+            check_target(&sidecar)?;
+            ensure!(
+                existing || !sidecar.try_exists()?,
+                "orphan index already exists: {}",
+                sidecar.display()
+            );
+        }
+        if existing {
+            for sidecar in index_paths(path) {
+                if sidecar.try_exists()? {
+                    BinIndex::load(&sidecar).with_context(|| {
+                        format!(
+                            "refusing to remove unrecognized index {}",
+                            sidecar.display()
+                        )
+                    })?;
+                }
+            }
+            clear_indexes(path, None)?;
+            temp.persist(path)?;
+        } else {
+            temp.persist_noclobber(path)?;
+        }
+        if let Some((file, ext)) = index {
+            file.persist_noclobber(with_suffix(path, ext))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn index(args: &SolidArgs, path: &Path) -> Result<()> {
+        check_target(path)?;
+        if let Some((file, ext)) = stage_index(args, path)? {
+            let dest = with_suffix(path, ext);
+            check_target(&dest)?;
+            clear_indexes(path, Some(&dest))?;
+            file.persist(dest)?;
+        }
+        Ok(())
+    }
+}
+
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+fn index_paths(path: &Path) -> [PathBuf; 2] {
+    [with_suffix(path, "csi"), with_suffix(path, "tbi")]
+}
+
+fn check_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "expected a regular output file: {}",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    meta.nlink() == 1,
+                    "refusing a hard-linked output: {}",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn normalized(path: &Path) -> Result<PathBuf> {
+    if path.try_exists()? {
+        return Ok(path.canonicalize()?);
+    }
+    Ok(directory(path)
+        .canonicalize()?
+        .join(path.file_name().context("missing filename")?))
+}
+
+fn validate_paths(args: &SolidArgs) -> Result<()> {
+    let mut targets = Vec::new();
+    if args.output != Path::new("-") {
+        targets.push(args.output.clone());
+        targets.extend(index_paths(&args.output));
+    }
+    if args.window_mb == 0 {
+        targets.extend(std::env::var_os("KIRA_SOLID_DUMP_BAM").map(PathBuf::from));
+    }
+    targets.extend(args.aligner_report.clone());
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let fai = with_suffix(&args.aligner_ref, "fai");
+    let inputs = [
+        Some(&args.aligner_ref),
+        Some(&fai),
+        Some(&args.aligner_r1),
+        args.aligner_r2.as_ref(),
+        args.aligner_index.as_ref(),
+        args.aligner_mapq_file.as_ref(),
+        args.call_ploidy_file.as_ref(),
+    ];
+    let mut paths = std::collections::HashSet::new();
+    for input in inputs.into_iter().flatten() {
+        paths.insert(normalized(input)?);
+    }
+    for target in targets {
+        check_target(&target)?;
+        ensure!(
+            paths.insert(normalized(&target)?),
+            "SOLID input and output paths must be separate: {}",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+fn clear_indexes(path: &Path, keep: Option<&Path>) -> Result<()> {
+    for index in index_paths(path) {
+        if Some(index.as_path()) != keep && index.try_exists()? {
+            check_target(&index)?;
+            if keep.is_some() {
+                BinIndex::load(&index)
+                    .context("refusing to remove unrecognized alternate index")?;
+            }
+            fs::remove_file(index)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_index<'a>(args: &'a SolidArgs, data: &Path) -> Result<Option<(NamedTempFile, &'a str)>> {
+    let Some(ext) = args.write_index.as_deref() else {
+        return Ok(None);
+    };
+    let kind = match ext {
+        "csi" => IndexKind::Csi,
+        "tbi" => IndexKind::Tbi,
+        _ => anyhow::bail!("invalid index type"),
+    };
+    let index = NamedTempFile::new_in(directory(data))?;
+    let built = build_index(data, index.path(), kind, None)?;
+    index.as_file().sync_all()?;
+    let loaded = BinIndex::load(index.path())?;
+    ensure!(
+        loaded.to_bytes() == built.to_bytes(),
+        "SOLID index verification failed"
+    );
+    Ok(Some((index, ext)))
 }
 
 impl Write for SolidOutput {
