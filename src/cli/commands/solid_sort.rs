@@ -4,93 +4,6 @@ use anyhow::Result;
 use noodles_sam::alignment::RecordBuf;
 use rayon::prelude::*;
 
-#[cfg(test)]
-macro_rules! record_conversion {
-    ($convert:ident, $source:ident, $destination:ident) => {
-        fn $convert(
-            mut record: $source::alignment::RecordBuf,
-        ) -> $destination::alignment::RecordBuf {
-            use $destination::alignment::{
-                RecordBuf,
-                record::{Flags, MappingQuality, cigar::Op, cigar::op::Kind, data::field::Tag},
-                record_buf::data::field::{Value, value::Array},
-            };
-            use $source::alignment::{
-                record::cigar::op::Kind as SourceKind,
-                record_buf::data::field::{Value as SourceValue, value::Array as SourceArray},
-            };
-
-            let mut converted = RecordBuf::default();
-            *converted.name_mut() = record.name_mut().take();
-            *converted.flags_mut() = Flags::from_bits_retain(record.flags().bits());
-            *converted.reference_sequence_id_mut() = record.reference_sequence_id();
-            *converted.alignment_start_mut() = record.alignment_start();
-            *converted.mapping_quality_mut() = record
-                .mapping_quality()
-                .and_then(|mq| MappingQuality::new(mq.get()));
-            *converted.mate_reference_sequence_id_mut() = record.mate_reference_sequence_id();
-            *converted.mate_alignment_start_mut() = record.mate_alignment_start();
-            *converted.template_length_mut() = record.template_length();
-            *converted.sequence_mut() = Vec::<u8>::from(mem::take(record.sequence_mut())).into();
-            *converted.quality_scores_mut() =
-                Vec::<u8>::from(mem::take(record.quality_scores_mut())).into();
-            *converted.cigar_mut() = record
-                .cigar()
-                .as_ref()
-                .iter()
-                .map(|op| {
-                    let kind = match op.kind() {
-                        SourceKind::Match => Kind::Match,
-                        SourceKind::Insertion => Kind::Insertion,
-                        SourceKind::Deletion => Kind::Deletion,
-                        SourceKind::Skip => Kind::Skip,
-                        SourceKind::SoftClip => Kind::SoftClip,
-                        SourceKind::HardClip => Kind::HardClip,
-                        SourceKind::Pad => Kind::Pad,
-                        SourceKind::SequenceMatch => Kind::SequenceMatch,
-                        SourceKind::SequenceMismatch => Kind::SequenceMismatch,
-                    };
-                    Op::new(kind, op.len())
-                })
-                .collect();
-            *converted.data_mut() = record
-                .data()
-                .iter()
-                .map(|(tag, value)| {
-                    let value = match value {
-                        SourceValue::Character(value) => Value::Character(*value),
-                        SourceValue::Int8(value) => Value::Int8(*value),
-                        SourceValue::UInt8(value) => Value::UInt8(*value),
-                        SourceValue::Int16(value) => Value::Int16(*value),
-                        SourceValue::UInt16(value) => Value::UInt16(*value),
-                        SourceValue::Int32(value) => Value::Int32(*value),
-                        SourceValue::UInt32(value) => Value::UInt32(*value),
-                        SourceValue::Float(value) => Value::Float(*value),
-                        SourceValue::String(value) => Value::String(value.clone()),
-                        SourceValue::Hex(value) => Value::Hex(value.clone()),
-                        SourceValue::Array(array) => Value::Array(match array {
-                            SourceArray::Int8(values) => Array::Int8(values.clone()),
-                            SourceArray::UInt8(values) => Array::UInt8(values.clone()),
-                            SourceArray::Int16(values) => Array::Int16(values.clone()),
-                            SourceArray::UInt16(values) => Array::UInt16(values.clone()),
-                            SourceArray::Int32(values) => Array::Int32(values.clone()),
-                            SourceArray::UInt32(values) => Array::UInt32(values.clone()),
-                            SourceArray::Float(values) => Array::Float(values.clone()),
-                        }),
-                    };
-                    (Tag::from(*tag.as_ref()), value)
-                })
-                .collect();
-            converted
-        }
-    };
-}
-
-#[cfg(test)]
-record_conversion!(to_sort_record, noodles_sam, noodles_sam_kira_bam);
-#[cfg(test)]
-record_conversion!(from_sort_record, noodles_sam_kira_bam, noodles_sam);
-
 pub(super) fn sort_and_markdup(
     mut records: Vec<RecordBuf>,
     markdup: bool,
@@ -232,17 +145,8 @@ mod tests {
             record("sole", 10, 30),
         ];
         let sorted = sort_and_markdup(input.clone(), false)?;
-        let expected = kira_bam::sort::sort_and_markdup_in_memory(
-            input.into_iter().map(super::to_sort_record).collect(),
-            false,
-        )?;
-        assert_eq!(
-            sorted,
-            expected
-                .into_iter()
-                .map(super::from_sort_record)
-                .collect::<Vec<_>>(),
-        );
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(input, false)?;
+        assert_eq!(sorted, expected,);
         assert_eq!(sorted[1].name().unwrap(), b"first-tie" as &[u8]);
         assert_eq!(sorted[2].name().unwrap(), b"second-tie" as &[u8]);
         assert_eq!(sorted[5], other_contig);
@@ -269,22 +173,9 @@ mod tests {
                 records.push(rec);
             }
         }
-        let expected = kira_bam::sort::sort_and_markdup_in_memory(
-            records
-                .clone()
-                .into_iter()
-                .map(super::to_sort_record)
-                .collect(),
-            true,
-        )?;
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(records.clone(), true)?;
         let got = sort_and_markdup(records, true)?;
-        assert_eq!(
-            got,
-            expected
-                .into_iter()
-                .map(super::from_sort_record)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(got, expected);
         assert_eq!(got.iter().filter(|r| !r.flags().is_duplicate()).count(), 3);
         Ok(())
     }
@@ -301,14 +192,7 @@ mod tests {
             record("same", 10, 40),
             record("other", 10, 30),
         ];
-        let expected = kira_bam::sort::sort_and_markdup_in_memory(
-            records
-                .clone()
-                .into_iter()
-                .map(super::to_sort_record)
-                .collect(),
-            true,
-        )?;
+        let expected = kira_bam::sort::sort_and_markdup_in_memory(records.clone(), true)?;
         let actual = sort_and_markdup(records, true)?;
         let flags = |records: &[RecordBuf]| {
             records
@@ -317,13 +201,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(flags(&actual), [false, true, false, false, false, true]);
-        assert_eq!(
-            actual,
-            expected
-                .into_iter()
-                .map(super::from_sort_record)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(actual, expected);
         Ok(())
     }
 
@@ -351,7 +229,7 @@ mod tests {
                     .insert(Tag::new(b'm', b's'), Value::Int32(score));
             }
             let expected = kira_bam::markdup::mark_duplicates_in_memory_strict(
-                &mut [super::to_sort_record(rec.clone())],
+                &mut [rec.clone()],
                 &Default::default(),
             );
             let actual = sort_and_markdup(vec![rec.clone()], true);

@@ -1169,22 +1169,22 @@ dependencies = [
 
 [[package]]
 name = "kira-bam"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6625582a7ae790a9087e8bbe81bfab2721a04b77cc205cb55a7411f8d096747"
+checksum = "fe8e83f76934173c0e2b152fae14a2ddd377c840f9e384ce9f2860b3fc7cef5d"
 dependencies = [
  "anyhow",
  "bstr",
  "clap",
  "flate2",
  "memmap2",
- "noodles-bam 0.98.0",
- "noodles-bgzf 0.52.0",
+ "noodles-bam",
+ "noodles-bgzf",
  "noodles-core",
- "noodles-cram 0.102.0",
- "noodles-csi 0.62.0",
- "noodles-fasta 0.68.0",
- "noodles-sam 0.93.0",
+ "noodles-cram",
+ "noodles-csi",
+ "noodles-fasta",
+ "noodles-sam",
  "rayon",
  "rustc-hash",
  "same-file",
@@ -1215,14 +1215,13 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
- "noodles-bam 0.101.0",
- "noodles-bgzf 0.55.0",
+ "noodles-bam",
+ "noodles-bgzf",
  "noodles-core",
- "noodles-cram 0.105.0",
- "noodles-csi 0.65.0",
- "noodles-fasta 0.71.0",
- "noodles-sam 0.93.0",
- "noodles-sam 0.96.0",
+ "noodles-cram",
+ "noodles-csi",
+ "noodles-fasta",
+ "noodles-sam",
  "percent-encoding",
  "proptest",
  "rand",
@@ -1242,9 +1241,9 @@ dependencies = [
 
 [[package]]
 name = "kira-fastq"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "136c3b3bad334671c1cfa71b648104c792df30fbcfa7cc14e5a7155bcbb4caa1"
+checksum = "225cb35cf77d115d0f9f9523d7bcca46ad8082c9a2569adb9cfcfdf1e1c90b2a"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1254,9 +1253,9 @@ dependencies = [
 
 [[package]]
 name = "kira-ls-aligner"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c42a7f47573392e1f6d1f35b3aafafe74c46d3051e9ede046552b1c98ff2c5ed"
+checksum = "78dc1d46e629fdee3bf576cc6b78d77a8dcb54c54c65dd07ffef8f6495691e2d"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1272,13 +1271,13 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "needletail",
- "noodles-sam 0.93.0",
+ "noodles-sam",
  "rayon",
  "rustc-hash",
  "sysinfo 0.40.5",
  "tempfile",
  "thiserror",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1471,15 +1470,6 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lzma-rust2"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "490750560fa7851fbbf5d3ab1a8750f09350ed361ed8aed85b1e1e40587812ee"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "lzma-rust2"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
@@ -1588,21 +1578,6 @@ dependencies = [
 
 [[package]]
 name = "noodles-bam"
-version = "0.98.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9695fd6594a78ecfaaa0c2c365412fed0f69388479504a588a6ba330db82923e"
-dependencies = [
- "bstr",
- "indexmap",
- "memchr",
- "noodles-bgzf 0.52.0",
- "noodles-core",
- "noodles-csi 0.62.0",
- "noodles-sam 0.93.0",
-]
-
-[[package]]
-name = "noodles-bam"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b4aaabf73700acdd67484c094527891235fc3fd64dd37c66e1d2528b78d4c04"
@@ -1610,23 +1585,10 @@ dependencies = [
  "bstr",
  "indexmap",
  "memchr",
- "noodles-bgzf 0.55.0",
+ "noodles-bgzf",
  "noodles-core",
- "noodles-csi 0.65.0",
- "noodles-sam 0.96.0",
-]
-
-[[package]]
-name = "noodles-bgzf"
-version = "0.52.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "950a8570bb43a68697bb34ba39a44f1171faacceb852104d4a35701b86d7ef29"
-dependencies = [
- "bytes",
- "crossbeam-channel",
- "libdeflater",
- "rayon",
- "zlib-rs",
+ "noodles-csi",
+ "noodles-sam",
 ]
 
 [[package]]
@@ -1653,26 +1615,6 @@ dependencies = [
 
 [[package]]
 name = "noodles-cram"
-version = "0.102.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa3bac67d31e91e981c73da2fcd3a9b676ee27de1d42e7b7b08d083d8db0f74"
-dependencies = [
- "bitflags 2.13.2",
- "bstr",
- "bzip2",
- "flate2",
- "indexmap",
- "lexical-core",
- "lzma-rust2 0.24.0",
- "md-5",
- "noodles-bam 0.98.0",
- "noodles-core",
- "noodles-fasta 0.68.0",
- "noodles-sam 0.93.0",
-]
-
-[[package]]
-name = "noodles-cram"
 version = "0.105.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8e750e5de14311afaf800926c16a212e848feebf02ad951de176f8279c0fa7b9"
@@ -1683,25 +1625,12 @@ dependencies = [
  "flate2",
  "indexmap",
  "lexical-core",
- "lzma-rust2 0.26.1",
+ "lzma-rust2",
  "md-5",
- "noodles-bam 0.101.0",
+ "noodles-bam",
  "noodles-core",
- "noodles-fasta 0.71.0",
- "noodles-sam 0.96.0",
-]
-
-[[package]]
-name = "noodles-csi"
-version = "0.62.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a08a8df410c420e7282328537e003de1bf4d88f45de891e7acfd2be80171a33"
-dependencies = [
- "bit-vec",
- "bstr",
- "indexmap",
- "noodles-bgzf 0.52.0",
- "noodles-core",
+ "noodles-fasta",
+ "noodles-sam",
 ]
 
 [[package]]
@@ -1713,19 +1642,7 @@ dependencies = [
  "bit-vec",
  "bstr",
  "indexmap",
- "noodles-bgzf 0.55.0",
- "noodles-core",
-]
-
-[[package]]
-name = "noodles-fasta"
-version = "0.68.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d1b38e048d6cca1588172581f1aac9bfeba784d93da4b671c456aac96e26c16"
-dependencies = [
- "bstr",
- "memchr",
- "noodles-bgzf 0.52.0",
+ "noodles-bgzf",
  "noodles-core",
 ]
 
@@ -1737,24 +1654,8 @@ checksum = "8460e75dc8d6f47c359368ffd3765a4f2292aafd231a982c015bde8093f79e73"
 dependencies = [
  "bstr",
  "memchr",
- "noodles-bgzf 0.55.0",
+ "noodles-bgzf",
  "noodles-core",
-]
-
-[[package]]
-name = "noodles-sam"
-version = "0.93.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a562af0b8f8e82a939fa4ce311cdddea95cf7f265917e474d75ba0827e09a9a"
-dependencies = [
- "bitflags 2.13.2",
- "bstr",
- "indexmap",
- "lexical-core",
- "memchr",
- "noodles-bgzf 0.52.0",
- "noodles-core",
- "noodles-csi 0.62.0",
 ]
 
 [[package]]
@@ -1768,9 +1669,9 @@ dependencies = [
  "indexmap",
  "lexical-core",
  "memchr",
- "noodles-bgzf 0.55.0",
+ "noodles-bgzf",
  "noodles-core",
- "noodles-csi 0.65.0",
+ "noodles-csi",
 ]
 
 [[package]]
