@@ -10,10 +10,12 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow = "1.0.104"
-indexmap = "2.14.0"
-memchr = "2.8.0"
-sha2 = "0.11.1"
+anyhow = "1.0.105"
+indexmap = "2.15.0"
+memchr = "2.8.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+sha2 = "0.11.3"
 
 [dev-dependencies]
 fxhash = "0.2.1"

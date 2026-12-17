@@ -5,6 +5,8 @@ use std::process::{Child, Command};
 use std::ptr::null_mut;
 use std::time::Instant;
 
+use mach2::mach_time::mach_timebase_info;
+
 use super::{Limits, mach_ticks_to_ns};
 
 pub(super) const DESCRIPTION: &str = "macOS sampled CPU and process memory";
@@ -41,7 +43,7 @@ pub(super) fn command(_: Limits, executable: &Path) -> Command {
 
 pub(super) struct Guard {
     limits: Limits,
-    timebase: libc::mach_timebase_info,
+    timebase: mach_timebase_info,
     last_sample_at: Instant,
     last_cpu: u64,
     debt: u128,
@@ -103,8 +105,8 @@ impl Guard {
 }
 
 pub(super) fn spawn(limits: Limits, mut command: Command) -> io::Result<(Child, Guard)> {
-    let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
-    if unsafe { libc::mach_timebase_info(&mut timebase) } != 0
+    let mut timebase = mach_timebase_info { numer: 0, denom: 0 };
+    if unsafe { mach_timebase_info(&mut timebase) } != 0
         || timebase.numer == 0
         || timebase.denom == 0
     {
