@@ -302,4 +302,4 @@ For issues or questions:
 
 ## License
 
-kira-bt is released under the MIT License
+kira-bt is released under the Apache License 2.0. See [LICENSE](LICENSE).
